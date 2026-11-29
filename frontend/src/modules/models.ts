@@ -292,6 +292,27 @@ export interface ApprovalAction {
   created_at: string;
 }
 
+export interface ContactEmailEntry {
+  email: string;
+  name?: string;
+  title?: string;
+  source?: string;
+  verifiedStatus?: string;
+  bouncedAt?: string;
+  repliedAt?: string;
+}
+
+export interface CandidateEmailOption {
+  email: string;
+  isPrimary: boolean;
+  name?: string;
+  title?: string;
+  source?: string;
+  verifiedStatus?: string;
+  bouncedAt?: string;
+  repliedAt?: string;
+}
+
 export interface Customer {
   id: string;
   company: string;
@@ -314,6 +335,7 @@ export interface Customer {
   contactRemark?: string;
   phone?: string;
   email?: string;
+  extraEmails?: ContactEmailEntry[];
   website?: string;
   defaultPortDischarge?: string;
   defaultIncoterm?: string;
@@ -377,6 +399,7 @@ export interface BackgroundResearch {
   entityId: string;
   company: string;
   country: string;
+  website?: string;
   score: number;
   verdict: string;
   summary: string;
@@ -385,6 +408,7 @@ export interface BackgroundResearch {
   talkTracks?: string[];
   risks: Array<{ level: "high" | "medium" | "low"; title: string; detail: string }>;
   contacts: Array<{ channel: string; value: string }>;
+  keyPeople?: Array<{ name: string; title: string; email: string; phone: string; sourceUrl: string }>;
   sources: Array<{ title: string; url: string; observedAt: string; detail?: string; authority?: string }>;
   sourceChecks?: Array<{ providerId: string; providerName: string; status: "matched" | "empty" | "failed" | "skipped"; matchCount: number; message: string }>;
   nextAction: string;
@@ -518,6 +542,7 @@ export interface TradeDocumentOcrProviderConfig {
 export type ResearchEngineSource = "crm" | "ai" | "cli";
 export type EmailEngineSource = "template" | "ai" | "cli";
 type AiEngineAdapter = "workbuddy" | "codex" | "claude";
+export type CliResearchMode = "fast" | "deep";
 
 export interface TeamAiEngineSettings {
   teamId: string;
@@ -538,9 +563,23 @@ export interface TeamAiEngineSettings {
   claudeEffort?: string;
   cliWorkspace: string;
   cliTimeoutSeconds: number;
+  /** CLI 背调档位：fast（快速模式，约 35-50 秒）| deep（深度模式） */
+  cliResearchMode?: CliResearchMode;
   runnerId: string;
   updatedBy: string;
   updatedAt: string;
+}
+
+export interface EngineCliQueueStatus {
+  taskId: string;
+  status: string;
+  queuePosition: number;
+  queuedTotal: number;
+  runningCount: number;
+  aheadElapsedSeconds: number;
+  elapsedSeconds: number;
+  runnerOnline: boolean;
+  label: string;
 }
 
 /** 后端给的 CLI 模型清单（单一真源，前端不再硬编码） */
@@ -564,7 +603,7 @@ export interface AiEngineRunnerSummary {
 
 export interface AiEngineJobView {
   id: string;
-  kind: "research" | "email";
+  kind: "research" | "email" | "search" | "tender";
   entityType: string;
   entityId: string;
   source: string;
@@ -585,6 +624,7 @@ export interface DevelopmentEmailDraft {
   recipientCompany: string;
   recipientName: string;
   to: string;
+  candidateEmails?: CandidateEmailOption[];
   subject: string;
   body: string;
   from: string;
@@ -1906,7 +1946,16 @@ export interface WebsiteOpportunity {
     enterpriseConfidence: ProspectScoreComponentApi;
     icpMatch: ProspectScoreComponentApi;
     contactReadiness: ProspectScoreComponentApi;
+    purchaseSignal?: ProspectScoreComponentApi;
     actionPriority: ProspectScoreComponentApi;
+    researchSnapshot?: {
+      score: number;
+      verdict: string;
+      engine: string;
+      sourcesCount: number;
+      crmOnly: boolean;
+      completedAt: string;
+    };
     vqa: { qualified: boolean; reasonCodes: string[] };
   };
   confidence?: number;
@@ -3085,6 +3134,7 @@ export interface Lead {
   contact: string;
   country: string;
   email: string;
+  extraEmails?: ContactEmailEntry[];
   phone: string;
   wechat: string;
   source: string;

@@ -19,6 +19,7 @@ import { getAppSetting, setAppSetting } from "./app-settings.js";
 export type ResearchEngineSource = "crm" | "ai" | "cli";
 export type EmailEngineSource = "template" | "ai" | "cli";
 export type AiEngineAdapter = "workbuddy" | "codex" | "claude";
+export type CliResearchMode = "fast" | "deep";
 
 // ---------------------------------------------------------------------------
 // CLI 模型与思考档位
@@ -79,6 +80,9 @@ export const AI_ENGINE_CLI_MODEL_DEFAULT = "deepseek-v4.1-flash";
 // 也接受符合安全字符规则的自定义名（Runner 侧按同样的规则再挡一道）。
 // ---------------------------------------------------------------------------
 export const AI_ENGINE_CODEX_MODELS: AiEngineCliModelOption[] = [
+  { id: "gpt-6.2-sol", label: "gpt-6.2-sol · VPS 推荐", note: "新一代高性价比推理模型，联网背调速度快、准确度高" },
+  { id: "gpt-6.2-astra", label: "gpt-6.2-astra · 深度推理", note: "适合复杂客户背调与深度分析" },
+  { id: "gpt-6.1-sol", label: "gpt-6.1-sol", note: "稳定均衡档" },
   { id: "gpt-5.6-sol", label: "gpt-5.6-sol · 系统默认", note: "团队指定的 Codex 默认模型；未配置时即用它" }
 ];
 export const AI_ENGINE_CODEX_MODEL_DEFAULT = "gpt-5.6-sol";
@@ -143,6 +147,8 @@ export interface TeamAiEngineSettings {
   cliWorkspace: string;
   /** 走 CLI 时的最长执行时间（秒） */
   cliTimeoutSeconds: number;
+  /** CLI 背调档位：fast（快速模式，约 35-50 秒，限制轮次与无关探索）| deep（深度模式，更多检索轮次） */
+  cliResearchMode: CliResearchMode;
   /** 指定 Runner；留空表示自动挑选一台在线且带该 CLI 能力的 Runner */
   runnerId: string;
   updatedBy: string;
@@ -152,6 +158,7 @@ export interface TeamAiEngineSettings {
 export const RESEARCH_ENGINE_SOURCES: ResearchEngineSource[] = ["crm", "ai", "cli"];
 export const EMAIL_ENGINE_SOURCES: EmailEngineSource[] = ["template", "ai", "cli"];
 export const AI_ENGINE_ADAPTERS: AiEngineAdapter[] = ["workbuddy", "codex", "claude"];
+export const AI_ENGINE_CLI_RESEARCH_MODES: CliResearchMode[] = ["fast", "deep"];
 
 /** CLI 任务的默认与边界（秒）：默认 15 分钟，最长 24 小时，与 Runner 任务上限一致 */
 export const AI_ENGINE_CLI_TIMEOUT_DEFAULT = 900;
@@ -194,6 +201,7 @@ export function defaultTeamAiEngineSettings(teamId: string): TeamAiEngineSetting
     claudeEffort: "",
     cliWorkspace: "",
     cliTimeoutSeconds: AI_ENGINE_CLI_TIMEOUT_DEFAULT,
+    cliResearchMode: "fast",
     runnerId: "",
     updatedBy: "",
     updatedAt: ""
@@ -255,6 +263,9 @@ export function sanitizeTeamAiEngineSettings(
   const cliTimeoutSeconds = typeof raw.cliTimeoutSeconds === "number"
     ? clampAiEngineTimeout(raw.cliTimeoutSeconds)
     : fallback.cliTimeoutSeconds;
+  const cliResearchMode: CliResearchMode = AI_ENGINE_CLI_RESEARCH_MODES.includes(raw.cliResearchMode as CliResearchMode)
+    ? raw.cliResearchMode as CliResearchMode
+    : (fallback.cliResearchMode || "fast");
   return {
     teamId,
     researchSource,
@@ -268,6 +279,7 @@ export function sanitizeTeamAiEngineSettings(
     claudeEffort,
     cliWorkspace,
     cliTimeoutSeconds,
+    cliResearchMode,
     runnerId,
     updatedBy: typeof raw.updatedBy === "string" ? raw.updatedBy.slice(0, 64) : fallback.updatedBy,
     updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt.slice(0, 40) : fallback.updatedAt

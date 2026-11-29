@@ -6,9 +6,10 @@
  */
 import { activateNavView, closeModal, openBackgroundResearch, openModal, renderProspectList, state } from "../prototype-api";
 import {
-  type Customer, type Deal, type DealRecommendation, type Lead, type LeadActivity, type LeadConversionMatch,
-  type LeadSourceEvent, type ProcurementContext
+  type BackgroundResearch, type Customer, type Deal, type DealRecommendation, type Lead, type LeadActivity, type LeadConversionMatch,
+  type LeadSourceEvent, type ProcurementContext, type ResearchEngineSource
 } from "./models";
+import { effectiveResearchSource, engineSourceSelectHtml, ensureAiEngineSettings } from "./ai-engine-settings";
 import {
   LEAD_ACTIVITY_LABEL, LEAD_PAGE_SIZE, LEAD_STAGES, LEAD_STATUS_LABEL, LEAD_STATUS_TONE, leadFollowState,
   leadSourceLabel, leadStageTone, refreshDashboardOnly
@@ -20,7 +21,8 @@ import {
 } from "./prospecting";
 import { amount, badge, escapeHtml, qs, qsa } from "./shared";
 import { countryFlag, isContactDockRowAction, leadContactDockSubject, refreshContactDock, selectLeadForContact } from "./customer-detail";
-import { openDevelopmentEmail, openWhatsAppForContact, researchButtonIcon } from "./development-email";
+import { openDecisionMakerLookupModal, openDevelopmentEmail, openWebsiteInvestigateModal, openWhatsAppForContact, researchButtonIcon, setBackgroundResearchSourceOverride } from "./development-email";
+import { bindEmailVerifyControls, emailVerifyControlHtml } from "./email-verification";
 import { whatsAppEntryAttrs, whatsAppEntryClass } from "./whatsapp";
 import { api, toast } from "./ui";
 import { defaultFutureDate, renderPipeline } from "./deals";
@@ -86,8 +88,11 @@ export function renderLeads() {
   };
   const rowCheck = (lead: Lead) =>
     `<input type="checkbox" class="lead-row-check" data-lead-check="${escapeHtml(lead.id)}" ${state.selectedLeadIds.includes(lead.id) ? "checked" : ""} aria-label="选择 ${escapeHtml(lead.company)}" title="勾选加入发信批次">`;
-  const contactSummary = (lead: Lead) =>
-    [lead.contact || "联系人待补充", lead.country || "国家待补充", lead.email].filter(Boolean).map(escapeHtml).join(" · ");
+  const contactSummary = (lead: Lead) => {
+    const extraCount = lead.extraEmails?.length || 0;
+    const emailLabel = lead.email ? `${lead.email}${extraCount ? ` (+${extraCount})` : ""}` : (extraCount ? `${lead.extraEmails![0].email}${extraCount > 1 ? ` (+${extraCount - 1})` : ""}` : "");
+    return [lead.contact || "联系人待补充", lead.country || "国家待补充", emailLabel].filter(Boolean).map(escapeHtml).join(" · ");
+  };
   tbody.innerHTML = pageRows.length ? pageRows.map((lead) => `<tr data-lead-id="${lead.id}" class="${lead.id === state.selectedLeadId ? "selected" : ""}">
     <td><div class="company">${rowCheck(lead)}${countryFlag(lead.country)}<div class="lead-company-details"><div class="lead-company-title"><button class="lead-name" data-open-lead="${lead.id}">${escapeHtml(lead.company)}</button>${replyFlag(lead)}</div><span class="lead-company-meta">${contactSummary(lead)}</span></div></div></td>
     <td><div class="lead-decision-cell">${badge("意向" + lead.intent, lead.intent === "高" ? "red" : lead.intent === "中" ? "amber" : "gray")}${badge(lead.stage, leadStageTone(lead.stage))}</div></td>
@@ -210,6 +215,27 @@ function sourceTypeText(value?: string) {
   return labels[value || ""] || value || "未标注";
 }
 
+function leadWebsiteUrl(lead: Pick<Lead, "sourceUrl" | "company">, sourceEvent?: LeadSourceEvent) {
+  const candidates = [lead.sourceUrl, sourceEvent?.sourceUrl, lead.company];
+  for (const raw of candidates) {
+    const value = String(raw || "").trim();
+    if (!value) continue;
+    const url = /^https?:\/\//iu.test(value)
+      ? value
+      : /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?:\/[^\s]*)?$/iu.test(value)
+        ? `https://${value}`
+        : "";
+    if (!url) continue;
+    try {
+      const parsed = new URL(url);
+      if (["http:", "https:"].includes(parsed.protocol) && parsed.hostname.includes(".")) return parsed.toString();
+    } catch {
+      continue;
+    }
+  }
+  return "";
+}
+
 function renderLeadDrawer(
   lead: Lead,
   activities: LeadActivity[],
@@ -221,7 +247,9 @@ function renderLeadDrawer(
   const sourceProspect = state.websiteOpportunities.find((item) => item.leadId === lead.id);
   const inTrash = Boolean(lead.deletedAt);
   const sourceEvent = sourceEvents[0];
-  const fields: Array<[string, string]> = [
+  const website = leadWebsiteUrl(lead, sourceEvent);
+  const fields: Array<[string, string, boolean?]> = [
+    ["公司官网", website || "—", Boolean(website)],
     ["联系人", lead.contact || "—"], ["国家/地区", lead.country || "—"], ["邮箱", lead.email || "—"],
     ["电话", lead.phone || "—"], ["微信", lead.wechat || "—"], ["预估金额", amount(lead.estimatedAmount || 0)]
   ];
@@ -237,10 +265,11 @@ function renderLeadDrawer(
   const dedupeBasis = sourceEvent?.externalId
     ? `按业务员 + ${sourceEvent.channel} + ${sourceEvent.externalId} 去重`
     : "未提供平台外部编号，本次以系统线索编号留档";
+  const currentSource = effectiveResearchSource();
   drawer.innerHTML = `
     <div class="drawer-head">
       <div><h2>${escapeHtml(lead.company)}</h2><p>${escapeHtml(lead.country || "—")} · ${escapeHtml(lead.contact || "—")}</p></div>
-      <div class="lead-drawer-head-actions">${inTrash ? "" : `<button class="${whatsAppEntryClass(lead.phone || "")}" id="leadWhatsAppButton" ${whatsAppEntryAttrs(lead.phone || "", "该线索未维护电话 / WhatsApp 号码，补齐后再联系")}>WhatsApp</button><button class="btn" id="leadDevelopmentEmailButton">写开发信</button><button class="btn primary ai-entry-button" id="leadAiResearchButton">${researchButtonIcon()}AI 背调</button>`}${badge(inTrash ? "垃圾箱" : (LEAD_STATUS_LABEL[lead.status] || lead.status), inTrash ? "red" : (LEAD_STATUS_TONE[lead.status] || ""))}<button class="btn icon-only" id="leadDrawerClose" title="关闭">×</button></div>
+      <div class="lead-drawer-head-actions">${inTrash ? "" : `<button class="${whatsAppEntryClass(lead.phone || "")}" id="leadWhatsAppButton" ${whatsAppEntryAttrs(lead.phone || "", "该线索未维护电话 / WhatsApp 号码，补齐后再联系")}>WhatsApp</button><button class="btn" id="leadDevelopmentEmailButton">写开发信</button><button class="btn primary ai-entry-button" id="leadAiResearchButton">${researchButtonIcon()}背景调查</button>`}${badge(inTrash ? "垃圾箱" : (LEAD_STATUS_LABEL[lead.status] || lead.status), inTrash ? "red" : (LEAD_STATUS_TONE[lead.status] || ""))}<button class="btn icon-only" id="leadDrawerClose" title="关闭">×</button></div>
     </div>
     ${lead.remark ? `<p class="lead-remark">${escapeHtml(lead.remark)}</p>` : ""}
     ${inTrash ? `
@@ -270,7 +299,43 @@ function renderLeadDrawer(
       </div>
     `}
     ${sourceProspect ? renderProcurementContextPanel(procurement, sourceProspect) : ""}
-    <section class="lead-detail-section"><div class="lead-section-head"><h3>联系与需求</h3>${inTrash ? "" : `<button class="btn tiny" type="button" id="leadEditContactButton">编辑联系方式</button>`}</div><div class="info-grid">${fields.map(([label, value]) => `<div class="info"><span>${label}</span><b>${escapeHtml(value)}</b></div>`).join("")}</div></section>
+    ${inTrash ? "" : `
+    <section class="lead-detail-section" id="leadResearchSection">
+      <div class="lead-section-head">
+        <h3>背景调查</h3>
+        <div class="inline-actions">
+          ${engineSourceSelectHtml("leadDrawerResearchSource", "research", currentSource)}
+          <button class="btn tiny primary" type="button" id="leadDrawerRunResearchButton">开始调查</button>
+          ${website ? `<button class="btn tiny" type="button" id="leadDrawerProbeInvestigateButton" title="重新探测官网并执行背调">探测官网</button>` : ""}
+        </div>
+      </div>
+      <div id="leadDrawerResearchBody" class="lead-dev-email-loading">正在读取历史背调记录…</div>
+    </section>`}
+    <section class="lead-detail-section"><div class="lead-section-head"><h3>联系与需求</h3>${inTrash ? "" : `<div class="inline-actions"><button class="btn tiny" type="button" id="leadLookupDecisionMakerButton">查决策人邮箱</button><button class="btn tiny" type="button" id="leadEditContactButton">编辑基础与联系方式</button></div>`}</div><div class="info-grid">${fields.map(([label, value, isLink]) => `<div class="info"><span>${label}</span><b>${isLink ? `<a href="${escapeHtml(value)}" target="_blank" rel="noopener noreferrer">${escapeHtml(value)}</a>` : escapeHtml(value)}</b></div>`).join("")}</div>
+    ${(() => {
+      const allEmails: Array<{ email: string; isPrimary: boolean; name?: string; title?: string; source?: string; bouncedAt?: string }> = [
+        ...(lead.email ? [{ email: lead.email, isPrimary: true }] : []),
+        ...(lead.extraEmails || []).map((item) => ({ ...item, isPrimary: false }))
+      ];
+      if (!allEmails.length) return "";
+      return `<div class="lead-emails-panel" style="margin-top:10px;border-top:1px solid var(--line-soft,#eef1f6);padding-top:10px">
+        <div style="font-size:12px;color:var(--text-2,#666);margin-bottom:6px">已保存邮箱（共 ${allEmails.length} 个，支持验证真伪与切换主邮箱）</div>
+        <div style="display:flex;flex-direction:column;gap:6px">${allEmails.map((entry) => `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:6px 8px;border:1px solid var(--line,#e2e8f0);border-radius:8px;font-size:12.5px">
+            <div style="min-width:0">
+              <b>${escapeHtml(entry.email)}</b>
+              ${entry.isPrimary ? badge("主邮箱", "green") : badge("备用", "gray")}
+              ${entry.bouncedAt ? badge("已退信", "red") : ""}
+              ${entry.name || entry.title || entry.source ? `<small style="display:block;color:var(--text-2,#666)">${escapeHtml([entry.name, entry.title, entry.source].filter(Boolean).join(" · "))}</small>` : ""}
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              ${emailVerifyControlHtml(entry.email)}
+              ${!inTrash && !entry.isPrimary ? `<button class="btn tiny" type="button" data-lead-promote-email="${escapeHtml(entry.email)}">设为主邮箱</button><button class="btn tiny danger subtle" type="button" data-lead-remove-email="${escapeHtml(entry.email)}">移除</button>` : ""}
+            </div>
+          </div>`).join("")}</div>
+      </div>`;
+    })()}
+    </section>
     <section class="lead-detail-section lead-inquiry-section"><div class="lead-section-head"><h3>询盘内容</h3><span>保存客户发来的原始需求，和内部备注分开管理</span></div><textarea id="leadInquiryContentInput" rows="7" placeholder="粘贴客户发来的询盘、邮件或平台留言">${escapeHtml(lead.inquiryContent || "")}</textarea><div class="lead-section-actions"><button class="btn" id="leadInquiryContentSaveButton">保存询盘内容</button></div></section>
     <section class="lead-detail-section">
       <h3>来源证据</h3>
@@ -292,8 +357,67 @@ function renderLeadDrawer(
     void openWhatsAppForContact({ phone: lead.phone || "", displayName: lead.contact || lead.company });
   });
   qs<HTMLButtonElement>("#leadDevelopmentEmailButton", drawer)?.addEventListener("click", () => openDevelopmentEmail("lead", lead.id, lead.company, "leads", lead.phone || ""));
-  qs<HTMLButtonElement>("#leadEditContactButton", drawer)?.addEventListener("click", () => openLeadContactModal(lead));
+  qs<HTMLButtonElement>("#leadEditContactButton", drawer)?.addEventListener("click", () => openLeadContactModal(lead, website));
+  qs<HTMLButtonElement>("#leadLookupDecisionMakerButton", drawer)?.addEventListener("click", () => {
+    openDecisionMakerLookupModal({
+      entityType: "lead",
+      entityId: lead.id,
+      company: lead.company,
+      domain: website || (lead.email?.split("@")[1] || ""),
+      contactName: lead.contact || "",
+      onSaved: async () => { await openLead(lead.id); }
+    });
+  });
+  qsa<HTMLButtonElement>("[data-lead-promote-email]", drawer).forEach((btn) => btn.addEventListener("click", async () => {
+    const targetEmail = btn.dataset.leadPromoteEmail || "";
+    if (!targetEmail) return;
+    const prevPrimary = lead.email || "";
+    const remaining = (lead.extraEmails || []).filter((item) => item.email.toLowerCase() !== targetEmail.toLowerCase());
+    if (prevPrimary && prevPrimary.toLowerCase() !== targetEmail.toLowerCase()) {
+      remaining.unshift({ email: prevPrimary, source: "原主邮箱" });
+    }
+    try {
+      await api(`/api/leads/${encodeURIComponent(lead.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ email: targetEmail, extraEmails: remaining })
+      });
+      await reloadLeads();
+      await openLead(lead.id);
+      toast(`已将 ${targetEmail} 设为主邮箱`, "success");
+    } catch (error) {
+      toast(error instanceof Error ? error.message : "切换主邮箱失败", "error");
+    }
+  }));
+  qsa<HTMLButtonElement>("[data-lead-remove-email]", drawer).forEach((btn) => btn.addEventListener("click", async () => {
+    const targetEmail = btn.dataset.leadRemoveEmail || "";
+    if (!targetEmail) return;
+    const remaining = (lead.extraEmails || []).filter((item) => item.email.toLowerCase() !== targetEmail.toLowerCase());
+    try {
+      await api(`/api/leads/${encodeURIComponent(lead.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ extraEmails: remaining })
+      });
+      await reloadLeads();
+      await openLead(lead.id);
+      toast(`已移除备用邮箱 ${targetEmail}`);
+    } catch (error) {
+      toast(error instanceof Error ? error.message : "移除失败", "error");
+    }
+  }));
+  void bindEmailVerifyControls(drawer);
   qs<HTMLButtonElement>("#leadAiResearchButton", drawer)?.addEventListener("click", () => openBackgroundResearch("lead", lead.id, lead.company, "leads"));
+  qs<HTMLSelectElement>("#leadDrawerResearchSource", drawer)?.addEventListener("change", (event) => {
+    setBackgroundResearchSourceOverride((event.currentTarget as HTMLSelectElement).value as ResearchEngineSource);
+  });
+  qs<HTMLButtonElement>("#leadDrawerRunResearchButton", drawer)?.addEventListener("click", () => {
+    const selected = (qs<HTMLSelectElement>("#leadDrawerResearchSource", drawer)?.value || effectiveResearchSource()) as ResearchEngineSource;
+    setBackgroundResearchSourceOverride(selected);
+    openBackgroundResearch("lead", lead.id, lead.company, "leads", { forceRun: true, source: selected });
+  });
+  qs<HTMLButtonElement>("#leadDrawerProbeInvestigateButton", drawer)?.addEventListener("click", () => {
+    const selected = (qs<HTMLSelectElement>("#leadDrawerResearchSource", drawer)?.value || effectiveResearchSource()) as ResearchEngineSource;
+    openWebsiteInvestigateModal({ url: website, country: lead.country || "", target: "lead", source: selected });
+  });
   qs<HTMLSelectElement>("#leadStageSelect", drawer)?.addEventListener("change", (event) => {
     void changeLeadStage(lead.id, (event.target as HTMLSelectElement).value);
   });
@@ -314,7 +438,73 @@ function renderLeadDrawer(
   if (sourceProspect) {
     bindProcurementContextActions(drawer, sourceProspect, procurement);
   }
+  if (!inTrash) void loadLeadResearchHistory(lead);
   void loadLeadDevEmailHistory(lead);
+}
+
+async function loadLeadResearchHistory(lead: Lead) {
+  const box = qs<HTMLElement>("#leadDrawerResearchBody");
+  if (!box) return;
+  try {
+    await ensureAiEngineSettings();
+    const select = qs<HTMLSelectElement>("#leadDrawerResearchSource");
+    if (select && select.isConnected) select.value = effectiveResearchSource();
+    const [data, taskRes] = await Promise.all([
+      api<{
+        research: BackgroundResearch | null;
+        completedAt: string | null;
+        engine: string;
+      }>(`/api/ai-background-research/lead/${encodeURIComponent(lead.id)}`),
+      api<{ tasks: Array<{ status: string; stageText: string; probeEmails?: string[] }> }>(
+        `/api/website-investigate/tasks?entityType=lead&entityId=${encodeURIComponent(lead.id)}`
+      ).catch(() => ({ tasks: [] }))
+    ]);
+    if (!box.isConnected || state.selectedLeadId !== lead.id) return;
+    const runningTask = taskRes.tasks.find((item) => ["queued", "probing", "researching"].includes(item.status));
+    const runningBadge = runningTask?.status === "queued"
+      ? badge("排队等待中", "amber")
+      : badge("后台调查中", "blue");
+    const runningBanner = runningTask
+      ? `<div class="lead-research-summary-card" style="margin-bottom:8px;border-color:#93c5fd;background:#eff6ff">
+          <div class="lead-research-summary-head">${runningBadge}<b>${escapeHtml(runningTask.stageText)}</b></div>
+          <div class="inline-actions"><button class="btn tiny" type="button" id="leadDrawerRefreshResearchButton">刷新进度</button></div>
+        </div>`
+      : "";
+    if (runningTask) {
+      // 后台任务尚未完成时自动定时刷新一次排队位置与结果，避免用户误以为卡住
+      window.setTimeout(() => {
+        if (box.isConnected && state.selectedLeadId === lead.id) {
+          void loadLeadResearchHistory(lead);
+        }
+      }, 5_000);
+    }
+    if (!data.research) {
+      box.innerHTML = runningBanner || `<div class="lead-dev-email-empty">暂无已保存背调记录。选择上方调查方式后点「开始调查」即可自动留档。</div>`;
+      qs<HTMLButtonElement>("#leadDrawerRefreshResearchButton", box)?.addEventListener("click", () => void openLead(lead.id));
+      return;
+    }
+    const report = data.research;
+    const tone = report.score >= 78 ? "green" : report.score >= 60 ? "amber" : "red";
+    box.innerHTML = `${runningBanner}
+      <div class="lead-research-summary-card">
+        <div class="lead-research-summary-head">
+          ${badge(`可信度 ${report.score}`, tone)}
+          <b>${escapeHtml(report.verdict || "已完成背调")}</b>
+          <small>${escapeHtml(report.engine || data.engine || "")} · ${escapeHtml(formatLeadDate(report.completedAt || data.completedAt || ""))}</small>
+        </div>
+        <p>${escapeHtml(report.summary || "")}</p>
+        <div class="inline-actions">
+          <button class="btn tiny primary" type="button" id="leadDrawerViewResearchButton">审阅完整报告 / 调整写回</button>
+        </div>
+      </div>`;
+    qs<HTMLButtonElement>("#leadDrawerRefreshResearchButton", box)?.addEventListener("click", () => void openLead(lead.id));
+    qs<HTMLButtonElement>("#leadDrawerViewResearchButton", box)?.addEventListener("click", () => {
+      openBackgroundResearch("lead", lead.id, lead.company, "leads", { forceRun: false });
+    });
+  } catch {
+    if (!box.isConnected || state.selectedLeadId !== lead.id) return;
+    box.innerHTML = `<div class="lead-dev-email-empty">选择调查方式后点「开始调查」发起背景调查。</div>`;
+  }
 }
 
 // ── 线索抽屉里的「开发信历史」：与客户详情同一口径（/api/outreach-journey）──
@@ -651,29 +841,42 @@ async function addLeadActivity(id: string) {
   }
 }
 
-function openLeadContactModal(lead: Lead) {
-  openModal("编辑联系方式", `
+function openLeadContactModal(lead: Lead, resolvedWebsite = "") {
+  const existingExtras = (lead.extraEmails || []).map((item) => item.email).join("\n");
+  openModal("编辑基础与联系方式", `
     <form id="leadEditContactForm" class="form-grid">
+      <label class="form-field full">客户/公司名<input name="company" value="${escapeHtml(lead.company || "")}" required></label>
+      <label class="form-field full">公司官网<input name="website" placeholder="https://example.com" value="${escapeHtml(resolvedWebsite || lead.sourceUrl || "")}"></label>
+      <label class="form-field">国家/地区<input name="country" value="${escapeHtml(lead.country || "")}"></label>
       <label class="form-field">联系人<input name="contact" value="${escapeHtml(lead.contact || "")}"></label>
-      <label class="form-field">邮箱<input name="email" type="email" value="${escapeHtml(lead.email || "")}"></label>
+      <label class="form-field">主邮箱<input name="email" type="email" value="${escapeHtml(lead.email || "")}"></label>
       <label class="form-field">电话 / WhatsApp<input name="phone" type="tel" value="${escapeHtml(lead.phone || "")}"></label>
       <label class="form-field">微信<input name="wechat" value="${escapeHtml(lead.wechat || "")}"></label>
-    </form>`, `<button class="btn" data-modal-close>取消</button><button class="btn primary" type="submit" form="leadEditContactForm">保存联系方式</button>`);
+      <label class="form-field full">备用邮箱（每行一个，可同时保存多个）<textarea name="extraEmailsText" rows="3" placeholder="例如 info@company.com&#10;sales@company.com">${escapeHtml(existingExtras)}</textarea></label>
+      <label class="form-field full">需求备注<textarea name="remark" rows="2">${escapeHtml(lead.remark || "")}</textarea></label>
+    </form>`, `<button class="btn" data-modal-close>取消</button><button class="btn primary" type="submit" form="leadEditContactForm">保存信息</button>`);
   const form = qs<HTMLFormElement>("#leadEditContactForm")!;
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     const button = qs<HTMLButtonElement>('button[form="leadEditContactForm"]')!;
     if (button.disabled) return;
     button.disabled = true;
-    const body = Object.fromEntries([...new FormData(form)].map(([key, value]) => [key, String(value).trim()]));
+    const raw = Object.fromEntries([...new FormData(form)].map(([key, value]) => [key, String(value).trim()]));
+    const { extraEmailsText, ...rest } = raw;
+    const prevMeta = new Map((lead.extraEmails || []).map((item) => [item.email.toLowerCase(), item]));
+    const extraEmails = (extraEmailsText || "")
+      .split(/[\n,;]+/)
+      .map((item) => item.trim())
+      .filter((item) => item.includes("@"))
+      .map((email) => prevMeta.get(email.toLowerCase()) || { email, source: "手动添加" });
     try {
-      await api(`/api/leads/${encodeURIComponent(lead.id)}`, { method: "PATCH", body: JSON.stringify(body) });
+      await api(`/api/leads/${encodeURIComponent(lead.id)}`, { method: "PATCH", body: JSON.stringify({ ...rest, extraEmails }) });
       if (form.isConnected && qs("#appModal")?.classList.contains("active")) closeModal();
       await reloadLeads();
       if (state.selectedLeadId === lead.id && qs("#leadDrawer")?.classList.contains("open")) await openLead(lead.id);
-      toast("联系方式已保存");
+      toast("线索信息已保存");
     } catch (error) {
-      toast(error instanceof Error ? error.message : "联系方式保存失败", "error");
+      toast(error instanceof Error ? error.message : "保存失败", "error");
     } finally {
       button.disabled = false;
     }
@@ -882,10 +1085,23 @@ async function confirmLeadConversion(lead: Lead, prospectId: string) {
 
 export async function createLead(form: HTMLFormElement) {
   const data = new FormData(form);
-  const company = String(data.get("company") || "").trim();
-  if (!company) { toast("请填写客户/公司名", "error"); return; }
+  const rawWebsite = String(data.get("website") || "").trim();
+  const normalizedWebsite = rawWebsite
+    ? (/^https?:\/\//iu.test(rawWebsite) ? rawWebsite : `https://${rawWebsite}`)
+    : "";
+  let company = String(data.get("company") || "").trim();
+  if (!company && normalizedWebsite) {
+    try {
+      company = new URL(normalizedWebsite).hostname.replace(/^www\./iu, "");
+    } catch {
+      company = rawWebsite;
+    }
+  }
+  if (!company) { toast("请填写客户/公司名或公司官网", "error"); return; }
+  const sourceUrl = String(data.get("sourceUrl") || "").trim() || normalizedWebsite;
   const payload = {
     company,
+    website: normalizedWebsite,
     contact: String(data.get("contact") || ""),
     country: String(data.get("country") || ""),
     email: String(data.get("email") || ""),
@@ -896,7 +1112,7 @@ export async function createLead(form: HTMLFormElement) {
     sourceChannel: String(data.get("sourceChannel") || "manual"),
     sourceCampaign: String(data.get("sourceCampaign") || ""),
     externalId: String(data.get("externalId") || ""),
-    sourceUrl: String(data.get("sourceUrl") || ""),
+    sourceUrl,
     intent: String(data.get("intent") || "中"),
     estimatedAmount: Number(data.get("estimatedAmount") || 0),
     nextFollowAt: String(data.get("nextFollowAt") || ""),

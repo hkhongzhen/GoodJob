@@ -7,7 +7,8 @@ import type {
   LocalRunnerAdapter,
   LocalRunnerExecutionMode,
   LocalRunnerTask,
-  LocalRunnerTaskEvent
+  LocalRunnerTaskEvent,
+  LocalRunnerTaskQueueStatus
 } from "./local-runner-types.js";
 
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -220,11 +221,28 @@ export class LocalRunnerService {
     return this.repository.listTaskBriefs(runnerId, limit);
   }
 
-  /** 该 Runner 当前是否有任务在跑（Runner 同时只执行一个任务，排队时长基本由它决定） */
+  /** 该 Runner 当前正在执行的任务数量 */
   async activeTaskCount(actor: SessionUser, runnerId: string) {
     const runner = await this.repository.getRunner(runnerId);
     if (!runner || runner.status !== "active" || !this.canAccess(actor, runner.ownerId, runner.teamId)) return 0;
     return this.repository.countActiveTasks(runnerId);
+  }
+
+  /** 查询单个任务在 Runner 队列里的精确位置与前方耗时 */
+  async taskQueueStatus(actor: SessionUser, taskId: string): Promise<LocalRunnerTaskQueueStatus | null> {
+    const task = await this.repository.getTask(taskId);
+    if (!task || !this.canAccess(actor, task.ownerId, task.teamId)) return null;
+    await this.repository.recoverStaleTasks(task.runnerId);
+    const status = await this.repository.getTaskQueueStatus(taskId);
+    if (!status) return null;
+    const runner = await this.repository.getRunner(task.runnerId);
+    const runnerOnline = Boolean(
+      runner
+      && runner.status === "active"
+      && runner.lastSeenAt
+      && Date.now() - new Date(runner.lastSeenAt).getTime() < 30_000
+    );
+    return { ...status, runnerOnline };
   }
 
   async cancel(actor: SessionUser, id: string) {
@@ -241,15 +259,16 @@ export class LocalRunnerService {
     return publicTask(updated);
   }
 
-  async claim(runner: LocalRunner) {
+  async claim(runner: LocalRunner, options?: { maxConcurrency?: number }) {
     await this.repository.touchRunner(runner.id, {});
     await this.repository.recoverStaleTasks(runner.id);
+    const maxConcurrency = Math.max(1, Math.min(5, Number.isFinite(options?.maxConcurrency) ? Math.floor(options!.maxConcurrency!) : 1));
     const leaseToken = randomBytes(32).toString("base64url");
-    const task = await this.repository.claimTask(runner.id, sha256(leaseToken), future(30_000));
+    const task = await this.repository.claimTask(runner.id, sha256(leaseToken), future(30_000), maxConcurrency);
     if (!task) return null;
     await this.repository.appendEvent({
       taskId: task.id, runnerId: task.runnerId, teamId: task.teamId, ownerId: task.ownerId,
-      eventType: "status", message: "本地 Runner 已领取任务", payload: { attempt: task.attemptCount }, createdAt: now()
+      eventType: "status", message: "本地 Runner 已领取任务", payload: { attempt: task.attemptCount, maxConcurrency }, createdAt: now()
     });
     return { task: publicTask(task), leaseToken };
   }

@@ -3,6 +3,34 @@ import { homedir } from "node:os";
 import path from "node:path";
 import type { RunnerConfig } from "./types.js";
 
+export const RUNNER_CONCURRENCY_DEFAULT = 2;
+export const RUNNER_CONCURRENCY_MIN = 1;
+export const RUNNER_CONCURRENCY_MAX = 5;
+
+export function clampRunnerConcurrency(value: unknown, fallback = RUNNER_CONCURRENCY_DEFAULT): number {
+  const num = typeof value === "number" ? value : Number(String(value ?? "").trim());
+  if (!Number.isFinite(num) || num <= 0) return fallback;
+  return Math.max(RUNNER_CONCURRENCY_MIN, Math.min(RUNNER_CONCURRENCY_MAX, Math.floor(num)));
+}
+
+/**
+ * 解析当前 Runner 并发上限：
+ * 优先级：命令行参数 --concurrency > 环境变量 GOODJOB_RUNNER_CONCURRENCY > runner.json 的 concurrency > 默认值 2。
+ */
+export function resolveRunnerConcurrency(config?: Partial<RunnerConfig> | null, explicit?: number | string): number {
+  if (explicit !== undefined && String(explicit).trim() !== "") {
+    return clampRunnerConcurrency(explicit, RUNNER_CONCURRENCY_DEFAULT);
+  }
+  const envRaw = process.env.GOODJOB_RUNNER_CONCURRENCY;
+  if (envRaw !== undefined && envRaw.trim() !== "") {
+    return clampRunnerConcurrency(envRaw, RUNNER_CONCURRENCY_DEFAULT);
+  }
+  if (config?.concurrency !== undefined) {
+    return clampRunnerConcurrency(config.concurrency, RUNNER_CONCURRENCY_DEFAULT);
+  }
+  return RUNNER_CONCURRENCY_DEFAULT;
+}
+
 export function runnerConfigPath() {
   return process.env.GOODJOB_RUNNER_CONFIG || path.join(homedir(), ".goodjob", "runner.json");
 }

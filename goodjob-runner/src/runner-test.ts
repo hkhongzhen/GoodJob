@@ -9,7 +9,8 @@ import { codexCodeModeHost, executeCodexTask, parseCodexCliProfile, resolveCodex
 import { execFileSync } from "node:child_process";
 import { claudeModelAllowed, claudePermissionArgs, claudeProcessEnvironment, executeClaudeTask, parseClaudeCliProfile, resolveClaudeBinary } from "./claude-adapter.js";
 import { executeWorkbuddyTask, parseWorkbuddyCliProfile, resolveWorkbuddyBinary, workbuddyProcessEnvironment, workbuddySkillDirs, STRIPPED_ENVIRONMENT_PREFIXES } from "./workbuddy-adapter.js";
-import { cachedRunnerIdentity, cliDetectionSnapshot, detectRunnerClis, resetRunnerCliCache, runnerCliIssue, runnerIdentity } from "./runner.js";
+import { clampRunnerConcurrency, resolveRunnerConcurrency } from "./config.js";
+import { cachedRunnerIdentity, cliDetectionSnapshot, detectRunnerClis, resetRunnerCliCache, runnerCliIssue, runnerIdentity, startRunner } from "./runner.js";
 
 const root = await mkdtemp(path.join(tmpdir(), "goodjob-runner-test-"));
 const fakeCodex = path.join(root, "fake-codex.mjs");
@@ -650,5 +651,65 @@ const claudeDetection = await detectRunnerClis({ detectCodex: async () => "", de
 assert.deepEqual(claudeDetection, { codexVersion: "", workbuddyVersion: "", claudeVersion: "2.1.322 (Claude Code)" });
 resetRunnerCliCache();
 
+// —— 多并发开关 + 4 个排队任务并发领取与全部完成 ——
+{
+  const savedEnvConcurrency = process.env.GOODJOB_RUNNER_CONCURRENCY;
+  delete process.env.GOODJOB_RUNNER_CONCURRENCY;
+  assert.equal(resolveRunnerConcurrency({}), 2, "默认并发数应为 2");
+  assert.equal(resolveRunnerConcurrency({ concurrency: 3 }), 3, "应读取 runner.json 的 concurrency");
+  process.env.GOODJOB_RUNNER_CONCURRENCY = "4";
+  assert.equal(resolveRunnerConcurrency({ concurrency: 3 }), 4, "环境变量应优先于配置文件");
+  assert.equal(resolveRunnerConcurrency({ concurrency: 3 }, 5), 5, "命令行 --concurrency 应优先于环境变量");
+  assert.equal(clampRunnerConcurrency(99), 5, "并发上限应被限制在 5 以内");
+  assert.equal(clampRunnerConcurrency(0), 2, "非法并发数应回落到默认值 2");
+  if (savedEnvConcurrency === undefined) delete process.env.GOODJOB_RUNNER_CONCURRENCY;
+  else process.env.GOODJOB_RUNNER_CONCURRENCY = savedEnvConcurrency;
+
+  // 4 个排队任务在 concurrency=2 下运行：必须出现 2 个并发执行，且排在后面的任务全部完成后返回结果
+  await detectRunnerClis({ detectCodex: async () => "", detectWorkbuddy: async () => "2.185.0", detectClaude: async () => "" });
+  const queue = ["task-1", "task-2", "task-3", "task-4"];
+  const completed = new Map<string, string>();
+  let active = 0;
+  let peakActive = 0;
+  const reportedMaxConcurrency: number[] = [];
+  const controller = new AbortController();
+
+  await startRunner(
+    {
+      serverUrl: "http://127.0.0.1:9",
+      runnerId: "runner_test",
+      token: "gjr_test",
+      displayName: "Test Runner",
+      workspaces: [root],
+      concurrency: 2,
+      createdAt: new Date().toISOString()
+    },
+    controller.signal,
+    {
+      concurrency: 2,
+      pollIntervalMs: 50,
+      async runClaim(_cfg, _sig, _browserUrl, maxConcurrency) {
+        reportedMaxConcurrency.push(maxConcurrency);
+        const nextId = queue.shift();
+        if (!nextId) return false;
+        active += 1;
+        if (active > peakActive) peakActive = active;
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        completed.set(nextId, `result:${nextId}`);
+        active -= 1;
+        if (completed.size === 4) controller.abort();
+        return true;
+      }
+    }
+  );
+  assert.equal(peakActive, 2, "concurrency=2 时必须同时并发执行 2 个任务");
+  assert.equal(completed.size, 4, "4 个排队任务必须全部执行完成并返回结果");
+  for (const id of ["task-1", "task-2", "task-3", "task-4"]) {
+    assert.equal(completed.get(id), `result:${id}`, `${id} 结果必须完整返回`);
+  }
+  assert.ok(reportedMaxConcurrency.every((n) => n === 2), "每次 claim 都必须带上 maxConcurrency=2");
+  resetRunnerCliCache();
+}
+
 await rm(root, { recursive: true, force: true });
-console.log(JSON.stringify({ ok: true, fakeCodexClosedLoop: true, structuredSpawn: true, browserMcpInjected: true, browserServiceLoopbackOnly: true, liveWorkflowCaptured: true, finalReplyIsLatestMessage: true, completedTurnStopsPromptly: true, workbuddyStreamJson: true, workbuddyPermissionMode: true, workbuddyEnvIsolation: true, workbuddySkillDirsInjected: true, workbuddyFailureSurfaced: true, workbuddyGuards: true, cliDetectionCachedAndSticky: true, browserFailureDegrades: true }, null, 2));
+console.log(JSON.stringify({ ok: true, fakeCodexClosedLoop: true, structuredSpawn: true, browserMcpInjected: true, browserServiceLoopbackOnly: true, liveWorkflowCaptured: true, finalReplyIsLatestMessage: true, completedTurnStopsPromptly: true, workbuddyStreamJson: true, workbuddyPermissionMode: true, workbuddyEnvIsolation: true, workbuddySkillDirsInjected: true, workbuddyFailureSurfaced: true, workbuddyGuards: true, cliDetectionCachedAndSticky: true, browserFailureDegrades: true, multiConcurrencyQueuedCompletion: true }, null, 2));

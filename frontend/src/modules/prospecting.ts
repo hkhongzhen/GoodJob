@@ -119,6 +119,16 @@ export function leadFinderScore(item: WebsiteOpportunity) {
   )));
 }
 
+/** 鼠标悬停在评分上时展示四维加权明细，让人一眼看懂分数来源 */
+export function prospectScoreTooltip(item: WebsiteOpportunity): string {
+  const sc = item.scorecard;
+  const total = leadFinderScore(item);
+  if (!sc) return `综合评分 ${total} 分`;
+  const sig = sc.purchaseSignal?.score ?? 0;
+  const researchPart = sc.researchSnapshot ? ` · AI背调 ${sc.researchSnapshot.score} 分` : "";
+  return `综合评分 ${total} 分 = 企业可信 ${sc.enterpriseConfidence.score}×25% + 背调/ICP ${sc.icpMatch.score}×35% + 联系就绪 ${sc.contactReadiness.score}×25% + 互动信号 ${sig}×15%${researchPart}`;
+}
+
 export function leadFinderDuplicateState(item: WebsiteOpportunity) {
   const domain = websiteDomain(item.website);
   const duplicatedCustomer = state.customers.find((customer) => {
@@ -133,6 +143,8 @@ export function leadFinderDuplicateState(item: WebsiteOpportunity) {
 
 export function leadFinderFilteredRows(opportunities: WebsiteOpportunity[]) {
   return opportunities.filter((item) => {
+    if (state.leadFinderFilter === "excluded") return item.status === "excluded";
+    if (item.status === "excluded") return false;
     const duplicate = leadFinderDuplicateState(item);
     const score = leadFinderScore(item);
     if (state.leadFinderFilter === "pending") return !item.shortlistedAt;
@@ -2234,26 +2246,32 @@ export async function runProspectBackgroundResearch(
       engineJob?: AiEngineJobView;
       runnerName?: string;
       engine?: string;
+      queue?: import("./models").EngineCliQueueStatus | null;
     }>("/api/ai-background-research", {
       method: "POST",
       body: JSON.stringify({ entityType: "prospect", entityId: item.id, source })
     });
     let research: ProspectBackgroundResearchView["research"] | null = result.research;
     if (!research && result.pending && result.engineJob) {
-      // 后端约 10 秒就返回 202+jobId：立即亮出 CLI 等待动画（点按钮即出现，不等响应），
+      // 后端约 10 秒就返回 202+jobId：立即亮出 CLI 等待动画与排队位置，
       // 轮询到终态再渲染证据卡；期间可切换页面，作业结果由后端落档不会丢。
       if (box) {
         box.innerHTML = `${cliWaitPanelHtml("research", result.engine || "本机 CLI")}
-          <p class="research-progress-note">已派给 ${escapeHtml(result.runnerName || "本机 Runner")}，正在调研 ${escapeHtml(item.company)}…</p>`;
+          <p class="research-progress-note">${escapeHtml(result.queue?.label || `已派给 ${result.runnerName || "本机 Runner"}，正在调研 ${item.company}…`)}</p>`;
         startCliWaitTicker("research");
       }
-      toast("已形成后台任务，本机 CLI 正在调研；期间可以切换页面，结果不会丢", "info");
-      const payload = await awaitAiEngineJob(result.engineJob, (job) => {
+      toast(result.queue?.label ? `已入队：${result.queue.label}` : "已形成后台任务，本机 CLI 正在调研；期间可以切换页面，结果不会丢", "info");
+      const payload = await awaitAiEngineJob(result.engineJob, (job, queue) => {
+        qsa<HTMLElement>(".research-progress-note", box || undefined).forEach((node) => {
+          if (queue?.label) node.textContent = queue.label;
+        });
         qsa<HTMLElement>(".cli-wait-found", box || undefined).forEach((node) => {
-          node.textContent = job.status === "running" ? `本机 CLI 执行中 · 作业号 ${job.id.slice(-8)}` : "";
+          node.textContent = queue?.label
+            ? `${queue.label} · 作业号 ${job.id.slice(-8)}`
+            : (job.status === "running" ? `本机 CLI 执行中 · 作业号 ${job.id.slice(-8)}` : "");
           node.toggleAttribute("hidden", !node.textContent);
         });
-      });
+      }, result.queue || null);
       research = (payload.research || null) as ProspectBackgroundResearchView["research"] | null;
     }
     if (!research) {
@@ -2274,7 +2292,136 @@ export async function runProspectBackgroundResearch(
       // 终态：撤掉本会话「背调中」标记并刷新列表（徽章由后端 researchRunning=false 接管，历史结果卡从缓存回填）
       localResearchRunningIds.delete(item.id);
       item.researchRunning = false;
-      void refreshCandidatesAfterAcquire();
+    }
+    // 无论走 CLI / AI API / CRM 本地，背调完成后都刷新候选列表以立即同步最新综合评分
+    void refreshCandidatesAfterAcquire();
+  }
+}
+
+let prospectBatchCliResearchRunning = false;
+
+/**
+ * 搜客清单「批量 CLI 背调」：
+ * 把勾选的候选依次派发到 CLI 队列（由本机/VPS 多并发 Runner 并行消化），
+ * 顶部状态条实时显示完成进度与排队位置，每完成一家立刻刷新其综合评分与背调缓存。
+ */
+export async function batchCliResearchSelectedProspects(button?: HTMLButtonElement) {
+  if (prospectBatchCliResearchRunning) {
+    toast("已有批量 CLI 背调正在执行中，请等待本批完成", "info");
+    return;
+  }
+  const targets = state.websiteOpportunities.filter((item) =>
+    state.selectedProspectIds.includes(item.id)
+    && item.status !== "excluded"
+  );
+  if (!targets.length) {
+    toast("请先勾选需要执行 CLI 背调的候选", "error");
+    return;
+  }
+  if (targets.length > 20) {
+    toast(`单批最多支持 20 家候选，当前勾选了 ${targets.length} 家，请缩小范围后重试`, "error");
+    return;
+  }
+  prospectBatchCliResearchRunning = true;
+  const statusBar = qs<HTMLElement>("#prospectBatchCliResearchStatus");
+  const originalLabel = button?.textContent || "批量 CLI 背调";
+  if (button) {
+    button.disabled = true;
+    button.textContent = `CLI 背调中 (0/${targets.length})`;
+  }
+  const perItemQueue = new Map<string, string>();
+  let completedCount = 0;
+  let failedCount = 0;
+  const updateStatusBar = () => {
+    const remaining = targets.length - completedCount - failedCount;
+    if (button) {
+      button.textContent = remaining > 0
+        ? `CLI 背调中 (${completedCount + failedCount}/${targets.length})`
+        : originalLabel;
+    }
+    if (!statusBar) return;
+    if (remaining <= 0) {
+      statusBar.hidden = false;
+      statusBar.innerHTML = `<b>批量 CLI 背调已完成</b>：成功 ${completedCount} 家${failedCount ? `，失败 ${failedCount} 家` : ""}，综合评分与背调记录已自动刷新。`;
+      return;
+    }
+    const queuePreview = [...perItemQueue.entries()]
+      .slice(0, 2)
+      .map(([name, label]) => `${name}：${label}`)
+      .join(" ｜ ");
+    statusBar.hidden = false;
+    statusBar.innerHTML = `<b>批量 CLI 背调进行中</b>：已完成 ${completedCount} / ${targets.length}${failedCount ? `（失败 ${failedCount}）` : ""} · 剩余 ${remaining} 家${queuePreview ? `<div style="margin-top:4px;font-size:12px;color:#1d4ed8">${escapeHtml(queuePreview)}</div>` : ""}`;
+  };
+
+  targets.forEach((item) => {
+    localResearchRunningIds.add(item.id);
+    item.researchRunning = true;
+  });
+  renderProspectList();
+  updateStatusBar();
+  toast(`已提交 ${targets.length} 家候选执行批量 CLI 背调，完成后将自动更新评分`, "info");
+
+  try {
+    const tasks = targets.map((item, index) => (async () => {
+      // 轻微错峰入队，保证队列顺序与勾选顺序一致
+      if (index > 0) await new Promise((resolve) => setTimeout(resolve, index * 150));
+      try {
+        const result = await api<ProspectBackgroundResearchView & {
+          pending?: boolean;
+          engineJob?: AiEngineJobView;
+          queue?: import("./models").EngineCliQueueStatus | null;
+        }>("/api/ai-background-research", {
+          method: "POST",
+          body: JSON.stringify({ entityType: "prospect", entityId: item.id, source: "cli" })
+        });
+        let research: ProspectBackgroundResearchView["research"] | null = result.research;
+        if (!research && result.pending && result.engineJob) {
+          if (result.queue?.label) {
+            perItemQueue.set(item.company, result.queue.label);
+            updateStatusBar();
+          }
+          const payload = await awaitAiEngineJob(result.engineJob, (_job, queue) => {
+            if (queue?.label) {
+              perItemQueue.set(item.company, queue.label);
+              updateStatusBar();
+            }
+          }, result.queue || null);
+          research = (payload.research || null) as ProspectBackgroundResearchView["research"] | null;
+        }
+        perItemQueue.delete(item.company);
+        if (research) {
+          prospectResearchCache.set(item.id, { at: Date.now(), research });
+          prospectResearchDismissed.delete(item.id);
+          completedCount += 1;
+        } else {
+          failedCount += 1;
+        }
+      } catch {
+        perItemQueue.delete(item.company);
+        failedCount += 1;
+      } finally {
+        localResearchRunningIds.delete(item.id);
+        item.researchRunning = false;
+        updateStatusBar();
+        void refreshCandidatesAfterAcquire();
+      }
+    })());
+
+    await Promise.all(tasks);
+    await refreshCandidatesAfterAcquire();
+    if (failedCount) {
+      toast(`批量 CLI 背调结束：成功 ${completedCount} 家，失败 ${failedCount} 家`, "error");
+    } else {
+      toast(`批量 CLI 背调全部完成：${completedCount} 家已更新综合评分与背调记录`, "success");
+    }
+    window.setTimeout(() => {
+      if (!prospectBatchCliResearchRunning && statusBar) statusBar.hidden = true;
+    }, 10_000);
+  } finally {
+    prospectBatchCliResearchRunning = false;
+    if (button) {
+      button.disabled = false;
+      button.textContent = originalLabel;
     }
   }
 }

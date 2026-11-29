@@ -24,6 +24,7 @@ import {
   asyncRoute,
   createLeadFromSource,
   engineJobRepositoryOrNull,
+  latestProspectResearchSnapshots,
   notifyNewLead,
   persistCandidateChanges,
   persistProviderOpportunities,
@@ -211,10 +212,14 @@ export function registerOrganizationsRoutes(app: Express) {
     // 默认免费预筛：搜出的候选邮箱先做语法 / MX / 一次性检查；最多等 3 秒，没跑完的留到下次刷新
     const visible = store.websiteOpportunities.filter((item) => canSeeOwner(req.user!, item.ownerId, item.teamId));
     const precheck = autoPrecheckEmails(req.user!.teamId, visible.flatMap((item) => candidateEmailAddresses(item)));
-    await Promise.race([precheck, new Promise((resolve) => setTimeout(resolve, 3000))]);
+    const [researchSnapshots] = await Promise.all([
+      latestProspectResearchSnapshots(req.user!.teamId).catch(() => new Map()),
+      Promise.race([precheck, new Promise((resolve) => setTimeout(resolve, 3000))])
+    ]);
     const scoped = visible
       .map((item) => {
-        const scored = refreshProspectScorecard(store, { ...item });
+        const snapshot = item.scorecard?.researchSnapshot || researchSnapshots.get(item.id);
+        const scored = refreshProspectScorecard(store, { ...item }, undefined, snapshot);
         const verified = ensureProspectVerificationReport(scored);
         return {
         ...verified,

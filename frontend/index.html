@@ -6335,14 +6335,16 @@
       right: 0;
       bottom: 0;
       z-index: 92;
-      width: min(520px, calc(100vw - 64px));
-      padding: 18px;
+      width: min(1040px, calc(100vw - 48px));
+      padding: 26px 28px 36px;
       border-left: 1px solid #dfe6ef;
       background: var(--surface);
-      box-shadow: -20px 0 44px rgba(24, 35, 58, .14);
+      box-shadow: -24px 0 56px rgba(24, 35, 58, .18);
       overflow: auto;
       transform: translateX(102%);
       transition: transform .2s ease;
+      font-size: 14px;
+      line-height: 1.65;
     }
 
     .lead-verification-drawer.open {
@@ -6357,38 +6359,42 @@
       display: grid;
       grid-template-columns: minmax(0, 1fr) auto;
       align-items: start;
-      gap: 12px;
-      margin-bottom: 14px;
+      gap: 16px;
+      margin-bottom: 18px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid #e6ecf4;
     }
 
     .lead-verification-drawer-head h2 {
-      margin: 2px 0 4px;
+      margin: 4px 0 6px;
       color: #172033;
-      font-size: 20px;
-      line-height: 1.3;
+      font-size: 24px;
+      line-height: 1.32;
       overflow-wrap: anywhere;
     }
 
     .lead-verification-drawer-head p,
     .lead-verification-kicker {
       margin: 0;
-      color: #6b778c;
-      font-size: 11px;
-      line-height: 1.5;
+      color: #5b697f;
+      font-size: 13.5px;
+      line-height: 1.6;
     }
 
     .lead-verification-kicker {
       color: #0f766e;
+      font-size: 12.5px;
       font-weight: 800;
+      letter-spacing: .02em;
     }
 
     .lead-report-summary {
       display: grid;
       grid-template-columns: minmax(0, 1fr) auto;
-      gap: 10px;
-      padding: 14px;
+      gap: 12px;
+      padding: 18px 20px;
       border: 1px solid #dfe7f2;
-      border-radius: 8px;
+      border-radius: 10px;
       background: #f8fbff;
     }
 
@@ -6399,15 +6405,15 @@
 
     .lead-report-summary > p {
       margin: 0;
-      color: #344156;
-      font-size: 12px;
-      line-height: 1.6;
+      color: #2f3d52;
+      font-size: 14px;
+      line-height: 1.7;
     }
 
     .lead-report-level {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 10px;
       min-width: 0;
     }
 
@@ -6418,24 +6424,24 @@
 
     .lead-report-level b {
       color: #172033;
-      font-size: 14px;
+      font-size: 16px;
     }
 
     .lead-report-level small {
-      margin-top: 2px;
-      color: #7a8699;
-      font-size: 10px;
+      margin-top: 3px;
+      color: #6b778c;
+      font-size: 12.5px;
     }
 
     .lead-report-policy {
       display: grid;
       grid-template-columns: auto minmax(0, 1fr);
-      gap: 8px;
-      padding-top: 10px;
+      gap: 10px;
+      padding-top: 12px;
       border-top: 1px solid #e1e8f2;
-      color: #526178;
-      font-size: 11px;
-      line-height: 1.5;
+      color: #4b5a72;
+      font-size: 13px;
+      line-height: 1.65;
     }
 
     .lead-report-policy b {
@@ -6445,16 +6451,16 @@
     .lead-report-checks {
       display: grid;
       gap: 0;
-      margin: 14px 0;
-      padding: 12px 14px;
+      margin: 18px 0;
+      padding: 16px 20px;
       border: 1px solid #e2e8f0;
-      border-radius: 8px;
+      border-radius: 10px;
     }
 
     .lead-report-check {
       display: grid;
-      gap: 4px;
-      padding: 10px 0;
+      gap: 6px;
+      padding: 12px 0;
       border-bottom: 1px solid #edf1f6;
     }
 
@@ -6466,35 +6472,36 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
+      gap: 10px;
     }
 
     .lead-report-check b {
-      color: #25324a;
-      font-size: 12px;
+      color: #1f2d42;
+      font-size: 14px;
     }
 
     .lead-report-check p,
     .lead-report-check small,
     .lead-report-empty {
       margin: 0;
-      color: #66758b;
-      font-size: 11px;
-      line-height: 1.5;
+      color: #4f5f77;
+      font-size: 13.5px;
+      line-height: 1.65;
     }
 
     .lead-report-check small {
-      color: #8a95a6;
+      color: #7c899c;
+      font-size: 12px;
     }
 
     .lead-lookup-diagnosis {
       display: grid;
-      gap: 10px;
-      margin: 14px 0;
-      padding: 13px 14px;
+      gap: 12px;
+      margin: 16px 0;
+      padding: 16px 18px;
       border: 1px solid #f0d8b7;
-      border-left: 3px solid #c87916;
-      border-radius: 8px;
+      border-left: 4px solid #c87916;
+      border-radius: 10px;
       background: #fffaf3;
       scroll-margin-top: 16px;
     }
@@ -6510,7 +6517,7 @@
       display: flex;
       align-items: flex-start;
       justify-content: space-between;
-      gap: 10px;
+      gap: 12px;
     }
 
     .lead-lookup-diagnosis-head b,
@@ -6519,16 +6526,137 @@
     }
 
     .lead-lookup-diagnosis-head b {
-      color: #263247;
-      font-size: 13px;
-      line-height: 1.45;
+      color: #1f2d42;
+      font-size: 15px;
+      line-height: 1.5;
     }
 
     .lead-lookup-diagnosis-head span,
     .lead-lookup-diagnosis li,
     .lead-lookup-diagnosis-facts span {
-      color: #66758b;
-      font-size: 11px;
+      color: #4f5f77;
+      font-size: 13.5px;
+      line-height: 1.65;
+    }
+
+    /* 宽抽屉内排版与字号增强：双列信息卡、舒展字距与易读背调正文 */
+    .lead-verification-drawer .prospect-scorecard {
+      margin: 18px 0;
+      padding: 16px 18px;
+      border-radius: 10px;
+    }
+
+    .lead-verification-drawer .prospect-scorecard-head b {
+      font-size: 15px;
+    }
+
+    .lead-verification-drawer .prospect-score-grid {
+      gap: 12px;
+    }
+
+    .lead-verification-drawer .prospect-score-grid > div {
+      padding: 12px 14px;
+      border-radius: 8px;
+    }
+
+    .lead-verification-drawer .prospect-score-grid span {
+      font-size: 12.5px;
+    }
+
+    .lead-verification-drawer .prospect-score-grid b {
+      margin: 5px 0 6px;
+      font-size: 26px;
+    }
+
+    .lead-verification-drawer .prospect-score-grid i {
+      height: 5px;
+      margin-bottom: 6px;
+    }
+
+    .lead-verification-drawer .prospect-score-grid small {
+      font-size: 12px;
+    }
+
+    .lead-verification-drawer .prospect-scorecard > p {
+      margin-top: 12px;
+      font-size: 13px;
+      line-height: 1.65;
+    }
+
+    .lead-verification-drawer .lead-detail-stack {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+      margin: 16px 0;
+    }
+
+    .lead-verification-drawer .lead-detail-card {
+      padding: 12px 14px;
+    }
+
+    .lead-verification-drawer .lead-detail-card span {
+      font-size: 12px;
+    }
+
+    .lead-verification-drawer .lead-detail-card b {
+      font-size: 13.5px;
+      line-height: 1.55;
+    }
+
+    .lead-verification-drawer .lead-verification-grid {
+      gap: 12px 16px;
+    }
+
+    .lead-verification-drawer .lead-verification-grid label span {
+      font-size: 13px;
+    }
+
+    .lead-verification-drawer .lead-verification-grid input,
+    .lead-verification-drawer .lead-verification-grid textarea {
+      font-size: 14px;
+      line-height: 1.55;
+      padding: 9px 12px;
+    }
+
+    .lead-verification-drawer .lead-evidence-head span,
+    .lead-verification-drawer .lead-evidence-head b {
+      font-size: 14px;
+    }
+
+    .lead-verification-drawer .lead-evidence-row b {
+      font-size: 14px;
+    }
+
+    .lead-verification-drawer .lead-evidence-row p,
+    .lead-verification-drawer .lead-evidence-row small,
+    .lead-verification-drawer .lead-evidence-row a,
+    .lead-verification-drawer .prospect-research-body {
+      font-size: 13.5px;
+      line-height: 1.7;
+    }
+
+    .lead-verification-drawer .lead-search-links a {
+      padding: 11px 14px;
+      font-size: 13.5px;
+    }
+
+    .lead-verification-drawer .lead-search-links a b {
+      font-size: 14px;
+    }
+
+    .lead-verification-drawer .lead-search-links a span {
+      font-size: 12.5px;
+      line-height: 1.55;
+    }
+
+    .prospect-batch-research-status {
+      margin: 8px 0 10px;
+      padding: 10px 14px;
+      border: 1px solid #bfdbfe;
+      border-radius: 8px;
+      background: #eff6ff;
+      color: #1e3a8a;
+      font-size: 13px;
       line-height: 1.55;
     }
 
@@ -10740,7 +10868,9 @@
     }
 
     .lead-bulkbar.is-empty #leadFinderTodoButton,
-    .lead-bulkbar.is-empty #leadFinderSyncButton {
+    .lead-bulkbar.is-empty #leadFinderSyncButton,
+    .lead-bulkbar.is-empty #leadFinderExcludeButton,
+    .lead-bulkbar.is-empty #leadFinderRestoreButton {
       display: none;
     }
 
@@ -26397,7 +26527,7 @@ body.platform-mode .workspace-tabs { display:none !important; }
         <div class="view" id="lead-finder">
           <div class="page-head prospect-page-head">
             <div><h1>搜客</h1><p>搜客、验证与清洗实时协作</p></div>
-            <div class="head-actions"><button class="btn primary" id="leadFinderCliAcquireButton" data-permission="prospect.execute" type="button">CLI 获客</button><button class="btn" id="leadFinderLfindButton" data-permission="prospect.execute" type="button">Lfind 深入查询</button><button class="btn primary" id="leadFinderStartButton" data-permission="prospect.execute">新建搜客任务</button></div>
+            <div class="head-actions"><button class="btn" id="leadFinderWebsiteInvestigateButton" data-permission="prospect.execute" type="button">网址一键调查</button><button class="btn primary" id="leadFinderCliAcquireButton" data-permission="prospect.execute" type="button">CLI 获客</button><button class="btn" id="leadFinderLfindButton" data-permission="prospect.execute" type="button">Lfind 深入查询</button><button class="btn primary" id="leadFinderStartButton" data-permission="prospect.execute">新建搜客任务</button></div>
           </div>
 
           <div class="lead-workbench">
@@ -26562,7 +26692,7 @@ body.platform-mode .workspace-tabs { display:none !important; }
             <section class="panel section lead-results-panel">
               <div class="section-head">
                 <div class="section-title"><div><h2>搜索结果</h2><p id="leadFinderResultScope">候选入池后自动更新</p></div></div>
-                <div class="lead-bulkbar" id="leadFinderBulkbar"><span id="leadFinderSelectedCount">已选 0 条</span><button class="btn primary" id="leadFinderSyncButton" data-permission="prospect.execute">加入搜客清单</button></div>
+                <div class="lead-bulkbar" id="leadFinderBulkbar"><button class="btn" id="leadFinderSelectAllButton" type="button">一键全选</button><span id="leadFinderSelectedCount">已选 0 条</span><button class="btn danger subtle" id="leadFinderExcludeButton" type="button" data-permission="prospect.execute">手动去除</button><button class="btn" id="leadFinderRestoreButton" type="button" data-permission="prospect.execute" hidden>批量恢复</button><button class="btn primary" id="leadFinderSyncButton" data-permission="prospect.execute">加入搜客清单</button></div>
               </div>
               <div class="lead-result-view-tabs" role="tablist" aria-label="实时结果视图">
                 <button class="active" type="button" role="tab" aria-selected="true" data-lead-result-view="candidates">候选入池</button>
@@ -26576,11 +26706,12 @@ body.platform-mode .workspace-tabs { display:none !important; }
                 <button data-lead-filter="high">高匹配</button>
                 <button data-lead-filter="duplicate">可能重复</button>
                 <button data-lead-filter="shortlisted">已入清单</button>
+                <button data-lead-filter="excluded">已去除 <span id="leadFinderExcludedTabCount">0</span></button>
               </div>
               <div class="lead-table-wrap">
                 <table class="lead-table">
                   <colgroup><col class="col-pick"><col class="col-company"><col class="col-source"><col class="col-business"><col class="col-report"><col class="col-contact"><col class="col-contact-info"><col class="col-score"><col class="col-status"></colgroup>
-                  <thead><tr><th aria-label="选择"></th><th>客户</th><th>来源</th><th>市场 / 业务</th><th>搜索报告</th><th>联系人</th><th>联系方式</th><th>资料核验</th><th>状态</th></tr></thead>
+                  <thead><tr><th aria-label="选择"><input type="checkbox" id="leadFinderSelectPageCheckbox" aria-label="全选当前页" title="全选当前页"></th><th>客户</th><th>来源</th><th>市场 / 业务</th><th>搜索报告</th><th>联系人</th><th>联系方式</th><th>资料核验</th><th>状态</th></tr></thead>
                   <tbody id="leadFinderResultRows"><tr><td colspan="9" class="empty-cell">暂无候选客户</td></tr></tbody>
                 </table>
               </div>
@@ -26788,6 +26919,7 @@ body.platform-mode .workspace-tabs { display:none !important; }
               <div class="prospect-bulkbar">
                 <label><input id="prospectSelectPage" type="checkbox">本页全选</label>
                 <span id="prospectSelectedCount">已选 0 条</span>
+                <button class="btn" id="prospectBatchCliResearchButton" data-permission="prospect.execute" title="使用本机/VPS CLI 对勾选候选批量执行背景调查，自动排队并发处理并刷新综合评分">批量 CLI 背调</button>
                 <button class="btn" id="prospectEnrichContactsButton" data-permission="prospect.execute">批量查联系方式</button>
                 <button class="btn" id="prospectVerifyEmailsButton" data-permission="prospect.execute" title="验证勾选候选的邮箱：无效、一次性邮箱会在发信资格灯上标红，发信时自动拦截">验证邮箱</button>
                 <button class="btn" id="prospectBatchCreateButton" data-permission="prospect.execute" title="把勾选的候选生成一个发信批次，确认后按计划自动发送">生成发信批次</button>
@@ -26796,6 +26928,7 @@ body.platform-mode .workspace-tabs { display:none !important; }
                 <select id="prospectAssigneeSelect" hidden aria-label="选择业务员"><option value="">选择业务员</option></select>
                 <button class="btn" id="prospectAssignButton" data-permission="prospect.execute" hidden>分配</button>
               </div>
+              <div id="prospectBatchCliResearchStatus" class="prospect-batch-research-status" hidden></div>
               <div class="prospect-list" id="prospectListRows">
                 <div class="empty-cell">暂无搜客清单</div>
               </div>
@@ -28022,7 +28155,7 @@ body.platform-mode .workspace-tabs { display:none !important; }
               </div>
               <div class="form-grid">
                 <div class="form-field full"><label class="checkbox-inline"><input type="checkbox" id="emailVerifyEnabled"> 启用发信前邮箱验证</label></div>
-                <div class="form-field"><label>第三方验证服务</label><select id="emailVerifyProvider"><option value="" disabled hidden>选择验证服务</option><option value="zerobounce">ZeroBounce</option><option value="neverbounce">NeverBounce</option><option value="reoon">Reoon（emailverifier.reoon.com）</option></select><small>预筛只能挡明显无效的地址，查不出邮箱是否真实存在；接入第三方后才能确认，按次计费。Reoon 使用 Power 模式逐个检查收件箱，单次可能需要数秒到约一分钟。</small></div>
+                <div class="form-field"><label>第三方验证服务</label><select id="emailVerifyProvider"><option value="" disabled hidden>选择验证服务</option><option value="clearout">Clearout.io（实时验证 + 找邮箱）</option><option value="hunter">Hunter.io（Email Verifier）</option><option value="zerobounce">ZeroBounce</option><option value="neverbounce">NeverBounce</option><option value="reoon">Reoon（emailverifier.reoon.com）</option></select><small>预筛只能挡明显无效的地址，查不出邮箱是否真实存在；接入 Clearout / Hunter / ZeroBounce 等第三方后才能确认，按次计费。</small></div>
                 <div class="form-field"><label>API Key</label><input id="emailVerifyApiKey" type="password" autocomplete="new-password" maxlength="300" placeholder="第三方验证服务的 API Key"><small>加密保存，页面不会回显。</small></div>
                 <div class="form-field"><label>验证有效期（天）</label><input id="emailVerifyStaleDays" type="number" min="1" max="365" placeholder="30"><small>有效期内同一邮箱不重复验证，节省费用。</small></div>
                 <div class="form-field full"><label>拦截以下结果</label><div class="checkbox-row"><label class="checkbox-inline"><input type="checkbox" data-email-verify-block="INVALID"> 邮箱无效</label> <label class="checkbox-inline"><input type="checkbox" data-email-verify-block="DISPOSABLE"> 一次性邮箱</label> <label class="checkbox-inline"><input type="checkbox" data-email-verify-block="CATCH_ALL"> 全收域名</label> <label class="checkbox-inline"><input type="checkbox" data-email-verify-block="UNKNOWN"> 无法确认</label> <label class="checkbox-inline"><input type="checkbox" data-email-verify-block="ROLE"> 角色邮箱</label></div></div>
@@ -28038,6 +28171,7 @@ body.platform-mode .workspace-tabs { display:none !important; }
               <label><span>CLI 适配器</span><select id="aiEngineCliAdapter"><option value="workbuddy">WorkBuddy CLI</option><option value="codex">Codex CLI</option><option value="claude">Claude Code CLI</option></select></label>
               <label><span>CLI 模型</span><select id="aiEngineCliModel" title="系统默认 deepseek-v4.1-flash；选「跟随 CLI 默认」则改由 CLI 当前登录账号决定（会随切账号变化）"></select></label>
               <label><span>思考档位</span><select id="aiEngineCliEffort" title="留空 = 跟随 CLI 默认"></select></label>
+              <label><span>CLI 背调档位</span><select id="aiEngineCliResearchMode" title="快速模式禁掉仓库探索并限制轮次，约 35-50 秒完成；深度模式放开检索轮次"><option value="fast">快速模式（推荐 · 约 35-50 秒）</option><option value="deep">深度模式（约 90-150 秒）</option></select></label>
               <label><span>CLI 超时（分钟）</span><input id="aiEngineCliTimeout" type="number" min="1" max="1440" step="1" value="15"></label>
               <label class="wide"><span>CLI 工作目录（留空自动用 Runner 的首个授权目录）</span><input id="aiEngineCliWorkspace" placeholder="/Users/you/Desktop/GoodJob_private"></label>
               <label class="wide"><span>指定 Runner（留空自动选择在线机器）</span><select id="aiEngineRunner"><option value="">自动选择在线的 Runner</option></select></label>
@@ -28966,6 +29100,11 @@ body.platform-mode .workspace-tabs { display:none !important; }
           #leads .lead-dev-email-row small { color: var(--muted); font-size: 11px; text-align: right; }
           #leads .lead-dev-email-row span { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px; }
           #leads .lead-dev-email-empty, #leads .lead-dev-email-loading { padding: 10px 12px; border: 1px dashed var(--line); border-radius: 8px; color: var(--muted); font-size: 12px; }
+          #leads .lead-research-summary-card { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-2); }
+          #leads .lead-research-summary-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+          #leads .lead-research-summary-head b { font-size: 12.5px; color: var(--ink); }
+          #leads .lead-research-summary-head small { font-size: 11px; color: var(--muted); margin-left: auto; }
+          #leads .lead-research-summary-card p { margin: 0; font-size: 12.5px; line-height: 1.55; color: var(--ink); }
           #leads .lead-delete-audit { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 12px; border: 1px solid #f1cccc; border-radius: 8px; background: var(--rose-tint); }
           #leads .lead-delete-audit div, #leads .lead-dedupe { display: grid; gap: 3px; }
           #leads .lead-delete-audit span, #leads .lead-dedupe span { color: var(--muted); font-size: 11px; }
@@ -29606,11 +29745,13 @@ body.platform-mode .workspace-tabs { display:none !important; }
               <div class="lead-workspace-tabs"><button class="active" id="leadActiveTab">处理中 <b id="leadActiveCount">0</b></button><button id="leadTrashTab">垃圾箱 <b id="leadTrashCount">0</b></button></div>
               <button class="btn" id="leadRefreshButton" type="button" aria-label="刷新线索">刷新</button>
               <button class="btn" id="leadAssignmentsButton" type="button" data-permission="lead.assign" title="查看已指派的线索并改派">指派一览</button>
+              <button class="btn" id="leadWebsiteInvestigateButton" type="button" data-permission="lead.create" title="粘贴客户网址，自动完成登记、官网探测与背调">网址一键调查</button>
               <button class="btn primary" id="leadNewButton" data-permission="lead.create">新增线索</button>
             </div>
           </div>
           <form class="lead-create-form is-hidden" id="leadCreateForm">
-            <input name="company" placeholder="客户/公司名 *" required />
+            <input name="company" placeholder="客户/公司名（或只填右侧官网）" />
+            <input name="website" placeholder="公司官网，如 https://example.com" />
             <input name="contact" placeholder="联系人" />
             <input name="country" placeholder="国家/地区" />
             <input name="email" placeholder="邮箱" />

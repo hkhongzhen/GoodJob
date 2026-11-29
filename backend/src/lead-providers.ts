@@ -1506,6 +1506,280 @@ interface HunterDomainResponse {
   };
 }
 
+const clearout = defineProvider({
+  id: "clearout",
+  name: "Clearout.io",
+  tier: "paid",
+  category: "email",
+  requiresKey: true,
+  capabilities: ["email", "enrich"],
+  docsUrl: "https://docs.clearout.io/",
+  keyHint: "在 Clearout.io 后台 API Token 页面获取 API Key（同时支持找决策人邮箱和验证邮箱）。",
+  defaultBaseUrl: "https://api.clearout.io/v2",
+  costNote: "按域名/姓名精准查找邮箱并验证真伪，按额度计费。",
+  networkPolicy: {
+    allowedHosts: ["api.clearout.io"],
+    allowedPathPrefixes: ["/v2/"],
+    allowedMethods: ["GET", "POST"]
+  },
+  async search() {
+    return providerPage([], { requestCount: 0 });
+  },
+  async health(cred, tools) {
+    const base = (cred.baseUrl || this.defaultBaseUrl || "https://api.clearout.io/v2").replace(/\/+$/, "");
+    const response = await tools.http.fetch(`${base}/email_verify/getcredits`, {
+      method: "GET",
+      headers: { Authorization: cred.apiKey, accept: "application/json" }
+    });
+    if (!response.ok) throw providerHttpStatusError(response, "Clearout");
+    const data = (await response.json().catch(() => ({}))) as { data?: { available_credits?: number } };
+    const credits = data.data?.available_credits;
+    return {
+      ok: true,
+      message: "Clearout 连接通过",
+      usage: usage(typeof credits === "number" ? `剩余额度 ${credits}` : "")
+    };
+  },
+  async enrich({ domain }, cred, tools) {
+    const base = (cred.baseUrl || this.defaultBaseUrl || "https://api.clearout.io/v2").replace(/\/+$/, "");
+    const response = await tools.http.fetch(`${base}/email_finder/instant`, {
+      method: "POST",
+      headers: { Authorization: cred.apiKey, "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({ domain, name: "sales" })
+    });
+    if (!response.ok) throw providerHttpStatusError(response, "Clearout");
+    const data = (await response.json()) as ClearoutFinderResponse;
+    const found = extractClearoutEmails(data)[0];
+    if (!found?.email) return null;
+    return {
+      contact: found.name || undefined,
+      contactInfo: found.email,
+      officialWebsite: `https://${domain}`,
+      sourceUrl: `${base}/email_finder/instant`,
+      providerRecordId: `${domain}:${found.email.toLowerCase()}`,
+      evidenceSummary: `Clearout 查得邮箱 ${found.email}${found.confidence ? `（置信度 ${found.confidence}%）` : ""}`,
+      matchedFields: ["officialWebsite", "contactInfo"],
+      confidence: Math.min(100, Math.max(60, found.confidence || 75))
+    };
+  }
+});
+
+interface ClearoutFinderResponse {
+  status?: string;
+  data?: {
+    email?: string;
+    email_address?: string;
+    first_name?: string;
+    last_name?: string;
+    name?: string;
+    confidence_score?: number;
+    confidence?: number;
+    status?: string;
+    emails?: Array<{
+      email_address?: string;
+      email?: string;
+      first_name?: string;
+      last_name?: string;
+      name?: string;
+      title?: string;
+      position?: string;
+      confidence_score?: number;
+      confidence?: number;
+      status?: string;
+    }>;
+  };
+}
+
+function extractClearoutEmails(payload: ClearoutFinderResponse): Array<{
+  email: string;
+  name: string;
+  title: string;
+  confidence: number;
+  verificationHint: string;
+}> {
+  const out: Array<{ email: string; name: string; title: string; confidence: number; verificationHint: string }> = [];
+  const seen = new Set<string>();
+  const push = (entry: { email?: string; name?: string; title?: string; confidence?: number; verificationHint?: string }) => {
+    const email = String(entry.email || "").trim();
+    const key = email.toLowerCase();
+    if (!email || !email.includes("@") || seen.has(key)) return;
+    seen.add(key);
+    out.push({
+      email,
+      name: String(entry.name || "").trim(),
+      title: String(entry.title || "").trim(),
+      confidence: Number(entry.confidence || 75),
+      verificationHint: String(entry.verificationHint || "").trim()
+    });
+  };
+  const d = payload?.data;
+  if (!d) return out;
+  for (const item of d.emails || []) {
+    push({
+      email: item.email_address || item.email,
+      name: item.name || contactName(item.first_name, item.last_name),
+      title: item.title || item.position || "",
+      confidence: item.confidence_score ?? item.confidence ?? 75,
+      verificationHint: item.status || ""
+    });
+  }
+  if (d.email_address || d.email) {
+    push({
+      email: d.email_address || d.email,
+      name: d.name || contactName(d.first_name, d.last_name),
+      title: "",
+      confidence: d.confidence_score ?? d.confidence ?? 75,
+      verificationHint: d.status || ""
+    });
+  }
+  return out;
+}
+
+export interface DecisionMakerLookupContact {
+  name: string;
+  title: string;
+  email: string;
+  phone?: string;
+  confidence: number;
+  source: "hunter" | "apollo" | "clearout";
+  verificationHint?: string;
+}
+
+let decisionMakerFetchImpl: typeof fetch = fetch;
+
+export function setDecisionMakerLookupFetchForTest(fn: typeof fetch | null) {
+  decisionMakerFetchImpl = fn || fetch;
+}
+
+/**
+ * 手动按需调用 Hunter.io / Apollo.io / Clearout.io 查找指定企业域名下的决策人邮箱列表。
+ * 只在用户显式点击按钮时触发，不会自动消耗付费额度。
+ */
+export async function lookupDecisionMakerContacts(
+  providerId: "hunter" | "apollo" | "clearout",
+  cred: { apiKey: string; baseUrl?: string },
+  input: { domain: string; company?: string; contactName?: string }
+): Promise<DecisionMakerLookupContact[]> {
+  const domain = input.domain.trim().toLowerCase().replace(/^https?:\/\//u, "").replace(/^www\./u, "").split("/")[0] || "";
+  if (!domain || !domain.includes(".")) return [];
+  const timeoutFetch = async (url: string, init: RequestInit = {}) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20_000);
+    try {
+      return await decisionMakerFetchImpl(url, { ...init, signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  if (providerId === "hunter") {
+    const base = (cred.baseUrl || "https://api.hunter.io/v2").replace(/\/+$/, "");
+    const results: DecisionMakerLookupContact[] = [];
+    const seen = new Set<string>();
+    const res = await timeoutFetch(
+      `${base}/domain-search?domain=${encodeURIComponent(domain)}&limit=10&api_key=${encodeURIComponent(cred.apiKey)}`
+    );
+    if (!res.ok) throw new Error(`Hunter 请求失败（HTTP ${res.status}）`);
+    const data = (await res.json()) as HunterDomainResponse;
+    for (const item of hunterRankEmails(data.data?.emails || [])) {
+      const email = String(item.value || "").trim();
+      if (!email || seen.has(email.toLowerCase())) continue;
+      seen.add(email.toLowerCase());
+      results.push({
+        name: contactName(item.first_name, item.last_name),
+        title: item.position || "",
+        email,
+        confidence: typeof item.confidence === "number" ? item.confidence : 72,
+        source: "hunter",
+        verificationHint: item.verification?.status || ""
+      });
+    }
+    if (input.contactName?.trim()) {
+      const finderRes = await timeoutFetch(
+        `${base}/email-finder?domain=${encodeURIComponent(domain)}&full_name=${encodeURIComponent(input.contactName.trim())}&api_key=${encodeURIComponent(cred.apiKey)}`
+      ).catch(() => null);
+      if (finderRes?.ok) {
+        const finderJson = (await finderRes.json().catch(() => null)) as {
+          data?: { email?: string; first_name?: string; last_name?: string; position?: string; score?: number; verification?: { status?: string } };
+        } | null;
+        const email = String(finderJson?.data?.email || "").trim();
+        if (email && !seen.has(email.toLowerCase())) {
+          seen.add(email.toLowerCase());
+          results.unshift({
+            name: contactName(finderJson?.data?.first_name, finderJson?.data?.last_name) || input.contactName.trim(),
+            title: finderJson?.data?.position || "",
+            email,
+            confidence: Number(finderJson?.data?.score || 80),
+            source: "hunter",
+            verificationHint: finderJson?.data?.verification?.status || ""
+          });
+        }
+      }
+    }
+    return results.slice(0, 10);
+  }
+
+  if (providerId === "apollo") {
+    const base = (cred.baseUrl || "https://api.apollo.io").replace(/\/+$/, "");
+    const searchPeople = async (withTitles: boolean): Promise<ApolloPerson[]> => {
+      const res = await timeoutFetch(`${base}/api/v1/mixed_people/search`, {
+        method: "POST",
+        headers: { "x-api-key": cred.apiKey, "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify({
+          ...(withTitles ? { person_titles: DECISION_MAKER_TITLE_KEYWORDS } : {}),
+          q_organization_domains: domain,
+          ...(input.contactName?.trim() ? { q_keywords: input.contactName.trim() } : {}),
+          page: 1,
+          per_page: 10
+        })
+      });
+      if (!res.ok) throw new Error(`Apollo 请求失败（HTTP ${res.status}）`);
+      const data = (await res.json()) as { people?: ApolloPerson[]; contacts?: ApolloPerson[] };
+      return [...(data.people || []), ...(data.contacts || [])];
+    };
+    let people = await searchPeople(true);
+    if (!people.length) people = await searchPeople(false);
+    const seen = new Set<string>();
+    const results: DecisionMakerLookupContact[] = [];
+    for (const person of apolloRankPeople(people)) {
+      const email = String(person.email || "").trim();
+      const name = person.name || contactName(person.first_name, person.last_name);
+      if (!email && !name) continue;
+      const dedupeKey = (email || `${name}|${person.title || ""}`).toLowerCase();
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      const tier = decisionMakerTier(person.title || "");
+      results.push({
+        name,
+        title: person.title || "",
+        email,
+        confidence: Math.min(100, (email ? 84 : 66) + (tier >= 2 ? 6 : 0)),
+        source: "apollo"
+      });
+    }
+    return results.slice(0, 10);
+  }
+
+  // Clearout.io Email Finder
+  const base = (cred.baseUrl || "https://api.clearout.io/v2").replace(/\/+$/, "");
+  const queryName = input.contactName?.trim() || input.company?.trim() || "sales";
+  const res = await timeoutFetch(`${base}/email_finder/instant`, {
+    method: "POST",
+    headers: { Authorization: cred.apiKey, "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify({ domain, name: queryName })
+  });
+  if (!res.ok) throw new Error(`Clearout 请求失败（HTTP ${res.status}）`);
+  const payload = (await res.json()) as ClearoutFinderResponse;
+  return extractClearoutEmails(payload).slice(0, 10).map((item) => ({
+    name: item.name || (input.contactName?.trim() || ""),
+    title: item.title,
+    email: item.email,
+    confidence: item.confidence,
+    source: "clearout" as const,
+    verificationHint: item.verificationHint
+  }));
+}
+
 // ---------------------------------------------------------------------------
 
 function countryToGl(country: string) {
@@ -1539,7 +1813,8 @@ export const LEAD_PROVIDERS: LeadProvider[] = [
   ...ASSISTED_SOURCE_PROVIDERS,
   apollo,
   peopledatalabs,
-  hunter
+  hunter,
+  clearout
 ];
 
 export const DEFAULT_LEAD_SEARCH_PROVIDER_IDS = [

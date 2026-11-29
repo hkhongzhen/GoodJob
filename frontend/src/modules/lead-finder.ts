@@ -2712,7 +2712,8 @@ export function renderLeadFinderSearchLinks() {
   box.innerHTML = rows.length ? rows.join("") : `<span class="empty-inline">勾选上方“免费搜索入口”后生成检索链接。</span>`;
 }
 
-export function collectLeadFinderRows() {
+export function collectLeadFinderRows(options: { requireWebsite?: boolean } = {}) {
+  const requireWebsite = options.requireWebsite ?? true;
   qsa<HTMLTableRowElement>("#leadFinderResultRows tr[data-lead-id]").forEach(syncLeadRowFields);
   return currentLeadFinderResults()
     .filter((item) => item.selected)
@@ -2728,7 +2729,7 @@ export function collectLeadFinderRows() {
       source: item.source,
       sourceLabel: item.sourceLabel
     }))
-    .filter((item) => item.company && item.website);
+    .filter((item) => (requireWebsite ? Boolean(item.company && item.website) : Boolean(item.id)));
 }
 
 function verificationCheckMeta(status: NonNullable<WebsiteOpportunity["verificationReport"]>["checks"][number]["status"]) {
@@ -2838,45 +2839,102 @@ function renderLeadSearchReportPanel(item: WebsiteOpportunity) {
 
 const PROSPECT_SCORE_REASON_LABELS: Record<string, string> = {
   RESOLVED_ORGANIZATION_MISSING: "企业主体尚未完成唯一身份归一",
-  ENTERPRISE_VERIFICATION_NOT_PASSED: "企业可信度门禁未通过",
-  ICP_GATE_NOT_PASSED: "ICP 评估未达标或尚未审核",
-  CONTACTABILITY_GATE_NOT_PASSED: "联系方式未验证或尚未人工批准",
+  ENTERPRISE_VERIFICATION_NOT_PASSED: "企业可信度尚未走正式登记审批",
+  ICP_GATE_NOT_PASSED: "尚未通过正式 ICP 审批门禁",
+  CONTACTABILITY_GATE_NOT_PASSED: "联系方式尚未走人工放行审批",
   COMPLIANCE_BLOCKED: "存在排除、退订或禁止联系限制",
-  ICP_ASSESSMENT_MISSING: "尚未执行正式 ICP 评估",
-  VERIFIED_CONTACT_CHANNEL_MISSING: "尚无已验证联系渠道",
+  ICP_ASSESSMENT_MISSING: "尚未执行背调或 ICP 评估",
+  VERIFIED_CONTACT_CHANNEL_MISSING: "尚无可用联系邮箱或电话",
   CANDIDATE_IDENTITY_CHANGED: "企业资料已变化，需要重新核验",
   CANDIDATE_ICP_INPUT_CHANGED: "ICP 输入已变化，需要重新评估",
   CANDIDATE_CHANNEL_CHANGED: "渠道资料已变化，需要重新核验",
   COMPANY_EVIDENCE_MISSING: "尚无企业身份来源证据",
-  DISCOVERY_EVIDENCE_ONLY: "当前只有发现类证据，不能证明企业身份",
-  PURCHASE_SIGNAL_MISSING: "尚无采购或互动信号"
+  DISCOVERY_EVIDENCE_ONLY: "当前只有单一搜索来源证据",
+  PURCHASE_SIGNAL_MISSING: "尚无触达或采购互动信号",
+  AI_RESEARCH_CORROBORATED: "已完成联网背调（2+ 公开来源印证）",
+  AI_RESEARCH_SOURCES_FOUND: "已完成联网背调（已核实公开来源）",
+  AI_RESEARCH_CRM_ONLY: "已完成背调（仅基于库内资料）",
+  AI_RESEARCH_ASSESSED: "已纳入 AI / CLI 背调评估分",
+  EMAIL_VERIFIED_READY: "已找到经验证有效的邮箱",
+  NAMED_EMAIL_READY: "已找到具名企业邮箱",
+  PUBLIC_EMAIL_READY: "已找到公开企业邮箱",
+  PHONE_ONLY_CONTACT: "已有电话/WhatsApp（待补邮箱）",
+  CONTACT_INVALID_OR_BOUNCED: "已有邮箱全部退信或无效",
+  PROSPECT_REPLIED: "客户已有效回复",
+  EMAIL_LINK_CLICKED: "客户已点击开发信链接",
+  EMAIL_OPENED: "客户已打开开发信",
+  OUTREACH_AWAITING_REPLY: "已发送开发信等待回复",
+  TOUCHPOINT_RECORDED: "已记录历史触达",
+  AI_RESEARCH_HIGH_POTENTIAL: "背调显示高合作潜力"
 };
 
 function prospectScoreReason(code: string) {
   return PROSPECT_SCORE_REASON_LABELS[code] || code.replace(/_/gu, " ");
 }
 
+function prospectScoreEntrySubtitle(entry: ProspectScoreComponentApi): string {
+  const firstCode = entry.reasonCodes?.[0] || "";
+  if (firstCode === "EMAIL_VERIFIED_READY") return "邮箱已验证";
+  if (firstCode === "NAMED_EMAIL_READY") return "具名邮箱";
+  if (firstCode === "PUBLIC_EMAIL_READY") return "公开邮箱";
+  if (firstCode === "PHONE_ONLY_CONTACT") return "仅电话";
+  if (firstCode === "CONTACT_INVALID_OR_BOUNCED") return "退信/无效";
+  if (firstCode === "AI_RESEARCH_CORROBORATED" || firstCode === "AI_RESEARCH_SOURCES_FOUND") return "联网背调";
+  if (firstCode === "AI_RESEARCH_ASSESSED") return "背调评估";
+  if (firstCode === "PROSPECT_REPLIED") return "客户已回复";
+  if (firstCode === "EMAIL_LINK_CLICKED") return "已点击邮件";
+  if (firstCode === "EMAIL_OPENED") return "已打开邮件";
+  if (firstCode === "OUTREACH_AWAITING_REPLY") return "已发开发信";
+  if (firstCode === "TOUCHPOINT_RECORDED") return "已有触达";
+  if (firstCode === "AI_RESEARCH_HIGH_POTENTIAL") return "高潜力";
+  return entry.status === "verified" ? "已核验" : entry.status === "blocked" ? "受阻" : entry.status === "partial" ? "已评估" : "待补齐";
+}
+
 export function renderProspectScorecard(item: WebsiteOpportunity) {
   const scorecard = item.scorecard;
   if (!scorecard) {
-    return `<section class="prospect-scorecard"><div class="prospect-scorecard-head"><b>搜索验证评分</b>${badge("等待评分", "gray")}</div><p>刷新候选后生成基于来源证据和资格门禁的四项评分。</p></section>`;
+    return `<section class="prospect-scorecard"><div class="prospect-scorecard-head"><b>综合评分体系</b>${badge("等待评分", "gray")}</div><p>刷新候选后自动生成四维综合评分（企业可信 25% + 背调/ICP 35% + 联系就绪 25% + 互动信号 15%）。</p></section>`;
   }
-  const rows: Array<[string, ProspectScoreComponentApi]> = [
-    ["企业可信度", scorecard.enterpriseConfidence],
-    ["ICP 匹配", scorecard.icpMatch],
-    ["联系就绪", scorecard.contactReadiness],
-    ["行动优先级", scorecard.actionPriority]
+  const signalEntry: ProspectScoreComponentApi = scorecard.purchaseSignal || {
+    score: 0,
+    status: "unverified",
+    reasonCodes: ["PURCHASE_SIGNAL_MISSING"],
+    evidenceRefs: []
+  };
+  const totalScore = scorecard.actionPriority.score;
+  const totalTone = totalScore >= 76 ? "green" : totalScore >= 50 ? "blue" : totalScore >= 25 ? "amber" : "gray";
+  const rows: Array<[string, string, ProspectScoreComponentApi]> = [
+    ["企业可信度", "25%", scorecard.enterpriseConfidence],
+    ["背调 / ICP", "35%", scorecard.icpMatch],
+    ["联系就绪", "25%", scorecard.contactReadiness],
+    ["互动 / 信号", "15%", signalEntry]
   ];
-  const reasons = scorecard.vqa.reasonCodes.length
-    ? scorecard.vqa.reasonCodes.map((code) => prospectScoreReason(code)).join("；")
-    : "企业、ICP、有效渠道、合规与人工批准均已通过。";
+  const researchTag = scorecard.researchSnapshot
+    ? badge(`背调 ${scorecard.researchSnapshot.score} 分${scorecard.researchSnapshot.verdict ? ` · ${scorecard.researchSnapshot.verdict}` : ""}`, scorecard.researchSnapshot.score >= 75 ? "green" : "blue")
+    : "";
+  const highlights = [
+    ...scorecard.enterpriseConfidence.reasonCodes.slice(0, 1),
+    ...scorecard.icpMatch.reasonCodes.slice(0, 1),
+    ...scorecard.contactReadiness.reasonCodes.slice(0, 1),
+    ...signalEntry.reasonCodes.slice(0, 1)
+  ].filter(Boolean).map((code) => prospectScoreReason(code));
+  const summaryText = highlights.length
+    ? highlights.join(" · ")
+    : "综合评分由企业可信度、背调/ICP、联系就绪与互动信号四项加权计算。";
   return `
     <section class="prospect-scorecard">
-      <div class="prospect-scorecard-head"><b>搜索验证评分</b>${badge(scorecard.vqa.qualified ? "验证通过" : "待验证", scorecard.vqa.qualified ? "green" : "amber")}</div>
-      <div class="prospect-score-grid">${rows.map(([label, entry]) => `
-        <div><span>${label}</span><b>${entry.score}</b><i style="--p:${entry.score}%"></i><small>${entry.status === "verified" ? "已验证" : entry.status === "blocked" ? "受阻" : entry.status === "partial" ? "待补证" : "未验证"}</small></div>
+      <div class="prospect-scorecard-head">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <b>综合评分</b>
+          ${badge(`${totalScore} 分`, totalTone)}
+          ${researchTag}
+        </div>
+        ${badge(scorecard.vqa.qualified ? "正式门禁通过" : totalScore >= 76 ? "高匹配优先推进" : totalScore >= 50 ? "可推进" : "待补齐资料", scorecard.vqa.qualified || totalScore >= 76 ? "green" : totalScore >= 50 ? "blue" : "amber")}
+      </div>
+      <div class="prospect-score-grid">${rows.map(([label, weight, entry]) => `
+        <div><span>${label} <em style="font-style:normal;opacity:.75">(${weight})</em></span><b>${entry.score}</b><i style="--p:${entry.score}%"></i><small>${escapeHtml(prospectScoreEntrySubtitle(entry))}</small></div>
       `).join("")}</div>
-      <p>${escapeHtml(reasons)}</p>
+      <p>${escapeHtml(summaryText)}</p>
     </section>
   `;
 }
@@ -3026,7 +3084,11 @@ export function renderLeadFinderDetail(item?: WebsiteOpportunity) {
       <label class="full"><span>核验说明</span><textarea id="leadFinderDetailDescription" ${readonly}>${escapeHtml(item.description || "")}</textarea></label>
     </div>
     <div class="lead-detail-stack">
-      <div class="lead-detail-card"><span>ICP 判断</span><b>${item.scorecard?.icpMatch.status === "verified" ? `已通过正式 ICP 评估（${item.scorecard.icpMatch.score}）` : `未通过正式 ICP 门禁（${item.scorecard?.icpMatch.score || 0}）`}</b></div>
+      <div class="lead-detail-card"><span>背调 / ICP 判断</span><b>${item.scorecard?.icpMatch.status === "verified"
+        ? `已通过正式 ICP 评估（${item.scorecard.icpMatch.score} 分）`
+        : item.scorecard?.researchSnapshot
+          ? `AI/CLI 背调 ${item.scorecard.researchSnapshot.score} 分${item.scorecard.researchSnapshot.verdict ? ` · ${escapeHtml(item.scorecard.researchSnapshot.verdict)}` : ""}`
+          : `尚未完成背调或 ICP 评估（${item.scorecard?.icpMatch.score || 0} 分）`}</b></div>
       <div class="lead-detail-card"><span>联系方式</span><b title="${escapeHtml(contactDisplay.detail)}">${escapeHtml(contactDisplay.value)}</b></div>
       <div class="lead-detail-card"><span>来源与外部编号</span><b>${escapeHtml(item.sourceLabel || item.source || "链接登记")} · ${escapeHtml(externalId)} · ${evidence.length || 1} 个核验入口</b></div>
       <div class="lead-detail-card"><span>重复与归属</span><b>${badge(duplicate.text, duplicate.tone)} ${escapeHtml(owner)}</b></div>

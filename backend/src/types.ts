@@ -708,6 +708,16 @@ export interface TeamSystemSettings {
 export type CustomerGrade = "A" | "B" | "C" | "D";
 export type CustomerLifecycleStatus = "open" | "won";
 
+export interface ContactEmailEntry {
+  email: string;
+  name?: string;
+  title?: string;
+  source?: string;
+  verifiedStatus?: string;
+  bouncedAt?: string;
+  repliedAt?: string;
+}
+
 export interface Customer {
   id: string;
   company: string;
@@ -735,6 +745,7 @@ export interface Customer {
   contactRemark?: string;
   phone?: string;
   email?: string;
+  extraEmails?: ContactEmailEntry[];
   website?: string;
   defaultPortDischarge: string;
   defaultIncoterm: string;
@@ -878,6 +889,7 @@ export interface Lead {
   contact: string;
   country: string;
   email: string;
+  extraEmails?: ContactEmailEntry[];
   phone: string;
   wechat: string;
   source: string;
@@ -1786,6 +1798,7 @@ export interface WebsiteProbeEvidence {
   addressCountry: string;
   businessCategory: string;
   publicContactEmail: string;
+  publicContactEmails?: string[];
   publicContactPhones?: string[];
   publicContactNames?: Array<{ name: string; title: string }>;
   aiStructuredContacts?: ExtractedWebsiteContact[];
@@ -1902,13 +1915,24 @@ export interface ProspectScoreComponent {
   evidenceRefs: string[];
 }
 
+export interface ProspectResearchScoreSnapshot {
+  score: number;
+  verdict: string;
+  engine: string;
+  sourcesCount: number;
+  crmOnly: boolean;
+  completedAt: string;
+}
+
 export interface ProspectScorecard {
   version: "prospect-scorecard-v1";
   generatedAt: string;
   enterpriseConfidence: ProspectScoreComponent;
   icpMatch: ProspectScoreComponent;
   contactReadiness: ProspectScoreComponent;
+  purchaseSignal?: ProspectScoreComponent;
   actionPriority: ProspectScoreComponent;
+  researchSnapshot?: ProspectResearchScoreSnapshot;
   vqa: {
     qualified: boolean;
     reasonCodes: string[];

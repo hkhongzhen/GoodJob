@@ -22,7 +22,7 @@ export const EMAIL_VERIFICATION_STATUSES: EmailVerificationStatus[] = [
   "DELIVERABLE", "DOMAIN_VALID", "INVALID", "CATCH_ALL", "DISPOSABLE", "ROLE", "UNKNOWN"
 ];
 
-export type EmailVerificationProvider = "none" | "zerobounce" | "neverbounce" | "reoon";
+export type EmailVerificationProvider = "none" | "zerobounce" | "neverbounce" | "reoon" | "clearout" | "hunter";
 
 export interface EmailVerificationRecord {
   id: string;
@@ -77,7 +77,7 @@ function normalizePolicy(raw: Partial<EmailVerificationPolicy> | null): EmailVer
   const base = DEFAULT_EMAIL_VERIFICATION_POLICY;
   if (!raw) return { ...base, blockStatuses: [...base.blockStatuses] };
   const staleDays = Math.floor(Number(raw.staleDays));
-  const provider = ["none", "zerobounce", "neverbounce", "reoon"].includes(String(raw.provider))
+  const provider = ["none", "zerobounce", "neverbounce", "reoon", "clearout", "hunter"].includes(String(raw.provider))
     ? raw.provider as EmailVerificationProvider
     : base.provider;
   const blockStatuses = Array.isArray(raw.blockStatuses)
@@ -358,6 +358,80 @@ async function callReoon(apiKey: string, email: string, isRoleLocal: boolean): P
   };
 }
 
+async function postJson(url: string, headers: Record<string, string>, body: unknown, timeoutMs = API_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetchImpl(url, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json", ...headers },
+      body: JSON.stringify(body),
+      signal: controller.signal
+    });
+    const text = await res.text();
+    let json: any = null;
+    try { json = JSON.parse(text); } catch { /* 非 JSON 响应按错误处理 */ }
+    return { res, json };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function callClearout(apiKey: string, email: string, isRoleLocal: boolean): Promise<ApiOutcome> {
+  const { res, json } = await postJson(
+    "https://api.clearout.io/v2/email_verify/instant",
+    { Authorization: apiKey },
+    { email }
+  );
+  if (!res.ok || !json || json.status === "failed" || json.error) {
+    throw new Error(`Clearout 调用失败：${json?.error?.message || json?.message || res.status}`);
+  }
+  const data = json.data || json;
+  const rawStatus = String(data.status || "");
+  const catchAll = data.catch_all === "yes" || data.catch_all === true || rawStatus.toLowerCase() === "catch_all";
+  const disposable = data.disposable === "yes" || data.disposable === true;
+  const role = data.role === "yes" || data.role === true || isRoleLocal;
+  const status: EmailVerificationStatus = disposable
+    ? "DISPOSABLE"
+    : catchAll
+      ? "CATCH_ALL"
+      : mapProviderStatus(rawStatus, false);
+  return {
+    status,
+    isRole: role,
+    isCatchAll: catchAll,
+    isDisposable: disposable,
+    reason: `Clearout: ${rawStatus || status}${data.safe_to_send ? `（safe_to_send: ${data.safe_to_send}）` : ""}`
+  };
+}
+
+async function callHunterVerifier(apiKey: string, email: string, isRoleLocal: boolean): Promise<ApiOutcome> {
+  const { res, json } = await getJson(
+    `https://api.hunter.io/v2/email-verifier?email=${encodeURIComponent(email)}&api_key=${encodeURIComponent(apiKey)}`
+  );
+  if (!res.ok || !json || json.errors?.length) {
+    const errMsg = json?.errors?.[0]?.details || json?.errors?.[0]?.id || res.status;
+    throw new Error(`Hunter Verifier 调用失败：${errMsg}`);
+  }
+  const data = json.data || {};
+  const rawStatus = String(data.status || data.result || "");
+  const catchAll = Boolean(data.accept_all) || rawStatus.toLowerCase() === "accept_all";
+  const disposable = Boolean(data.disposable) || rawStatus.toLowerCase() === "disposable";
+  const role = Boolean(data.role) || isRoleLocal;
+  const status: EmailVerificationStatus = disposable
+    ? "DISPOSABLE"
+    : catchAll
+      ? "CATCH_ALL"
+      : mapProviderStatus(rawStatus, false);
+  return {
+    status,
+    isRole: role,
+    isCatchAll: catchAll,
+    isDisposable: disposable,
+    reason: `Hunter: ${rawStatus || status}${typeof data.score === "number" ? `（评分 ${data.score}）` : ""}`
+  };
+}
+
 // ── 主流程 ────────────────────────────────────────────────────────────────
 /**
  * 验证单个邮箱：命中未过期缓存则直接返回（避免重复计费）；
@@ -390,7 +464,11 @@ export async function verifyEmail(
       ? await callZeroBounce(policy.apiKey, email, pre.isRole)
       : policy.provider === "reoon"
         ? await callReoon(policy.apiKey, email, pre.isRole)
-        : await callNeverBounce(policy.apiKey, email, pre.isRole);
+        : policy.provider === "clearout"
+          ? await callClearout(policy.apiKey, email, pre.isRole)
+          : policy.provider === "hunter"
+            ? await callHunterVerifier(policy.apiKey, email, pre.isRole)
+            : await callNeverBounce(policy.apiKey, email, pre.isRole);
     provider = policy.provider;
   }
   const now = Date.now();

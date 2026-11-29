@@ -13,7 +13,7 @@ import {
   DASHBOARD_LIVE_REFRESH_MS, type DashboardPeriod, type Deal, type DocumentAssetsResponse, EXCHANGE_RATE_REFRESH_MS,
   type Lead, type LeadFinderJob, type LeadFinderLaunchResult, type LeadProviderStatus, type LfindTask,
   type LfindTaskResponse, type Memo, type ProspectRunApiRecord, type ProspectRunDetailApiResponse,
-  type ProspectSuperSearchMissionApi, type QuoteHistoryRecord, type Shipment, type TeamSystemSettings, type Todo,
+  type ProspectSuperSearchMissionApi, type QuoteHistoryRecord, type ResearchEngineSource, type Shipment, type TeamSystemSettings, type Todo,
   type TradeDocument, type TradeDocumentOcrProviderConfig, type User, type WebsiteOpportunity,
   documentLogoPlacementKey
 } from "./modules/models";
@@ -24,12 +24,12 @@ import {
 } from "./modules/dashboard";
 import { customerContactDetails, customerMapController, reloadCustomerScopes, renderCustomerPool, renderCustomers } from "./modules/customers";
 import {
-  PROSPECT_PAGE_SIZE, applyBriefMode, buildLeadFinderJobDetails, closeProspectRadar, currentLeadFinderResultJob,
+  PROSPECT_PAGE_SIZE, applyBriefMode, batchCliResearchSelectedProspects, buildLeadFinderJobDetails, closeProspectRadar, currentLeadFinderResultJob,
   currentLeadFinderSources, currentLeadFinderSubtitle, currentLeadFinderTitle, destroyProspectRadar,
   enrichSelectedProspectContacts, fillLeadAiPreview, formatProspectJoinedAt, generateProspectMailDraft,
   latestContactEnrichment, leadFinderAiReadiness, leadFinderMode, leadFinderScore, populateLeadCountryDatalist,
   prospectBuyerRoleBadge, prospectEmailEligibilityBadge, prospectFilteredRows, prospectMailGenerateLabel,
-  prospectRadarController, prospectRequestId, prospectResearchRunning, prospectStatusMeta, renderProspectDetail,
+  prospectRadarController, prospectRequestId, prospectResearchRunning, prospectScoreTooltip, prospectStatusMeta, renderProspectDetail,
   renderProspectMailPreview, renderSuperAiDiscoveryOption, renderSuperMapSearchOption, renderSuperSearchPreview,
   renderSuperWebSearchOption, renderWebsiteOpportunities, requestProspectExclusion, researchRunningBadgeHtml,
   scrollLeadFinderLiveToLatest, selectedProspect, sendProspectDevelopmentEmail,
@@ -60,8 +60,8 @@ import {
 } from "./modules/lead-finder";
 import { closeCustomerDrawer, hideContactDock, openCustomerDetailPage } from "./modules/customer-detail";
 import {
-  ensureInstantCommunicationLoaded, openDevelopmentEmail, openWhatsAppForContact, renderBackgroundResearch,
-  saveCompanyProfile
+  ensureInstantCommunicationLoaded, openDevelopmentEmail, openWebsiteInvestigateModal, openWhatsAppForContact,
+  renderBackgroundResearch, saveCompanyProfile, setBackgroundResearchSourceOverride
 } from "./modules/development-email";
 import {
   aiEngineSourceHint, awaitAiEngineJob, effectiveResearchSource, ensureAiEngineSettings, loadAiEngineSettings,
@@ -152,6 +152,7 @@ import { renderGlobalMap, renderKpiBoard, renderRelationGraph, stopGmTimeline } 
 import { loadLogs, openLogDrawer } from "./modules/logs";
 import {
   type CliAcquirePayload, canSelectLeadFinderItem, createLeadFinderTodos, exportLeadFinderRows, leadFinderValues,
+  toggleSelectAllLeadFinder,
   type AiLeadSourceScope, leadSourceBlockedMessage, loadCliAcquireHistory, openCliAcquireModal, openLeadSourceCenter, showAiLeadSources,
   registerWebsiteReferences, renderLeadFinder, upsertCliAcquireStore
 } from "./modules/lead-sources";
@@ -765,20 +766,23 @@ export async function runBackgroundResearch() {
       engineJob?: AiEngineJobView;
       runnerName?: string;
       engine?: string;
+      queue?: import("./modules/models").EngineCliQueueStatus | null;
     }>("/api/ai-background-research", {
       method: "POST",
       body: JSON.stringify({ entityType: subject.entityType, entityId: subject.entityId, source })
     });
     if (result.pending && result.engineJob) {
-      // 本机 CLI 还在跑：转到轮询，进度实时回显在背调动画下面
-      backgroundResearchProgressNote = `已派给 ${result.runnerName || "本机 Runner"}（${result.engine || "CLI"}），正在调研…`;
+      // 本机 CLI 还在跑：转到轮询，进度与排队位置实时回显在背调动画下面
+      backgroundResearchProgressNote = result.queue?.label
+        || `已派给 ${result.runnerName || "本机 Runner"}（${result.engine || "CLI"}），正在调研…`;
       renderBackgroundResearch();
-      const payload = await awaitAiEngineJob(result.engineJob, (job) => {
-        backgroundResearchProgressNote = job.status === "running"
-          ? `本机 CLI 执行中（${job.engine || "CLI"}），作业号 ${job.id.slice(-8)}…`
-          : backgroundResearchProgressNote;
+      const payload = await awaitAiEngineJob(result.engineJob, (job, queue) => {
+        backgroundResearchProgressNote = queue?.label
+          || (job.status === "running"
+            ? `本机 CLI 执行中（${job.engine || "CLI"}），作业号 ${job.id.slice(-8)}…`
+            : backgroundResearchProgressNote);
         renderBackgroundResearch();
-      });
+      }, result.queue || null);
       backgroundResearchResult = (payload.research || null) as BackgroundResearch | null;
     } else {
       backgroundResearchResult = result.research;
@@ -795,14 +799,109 @@ export async function runBackgroundResearch() {
   }
 }
 
-export function openBackgroundResearch(entityType: BackgroundResearchEntity, entityId: string, company: string, backView: string) {
+export async function trackBackgroundResearchEngineJob(
+  engineJob: AiEngineJobView,
+  meta: { runnerName?: string; engine?: string; queue?: import("./modules/models").EngineCliQueueStatus | null } = {}
+) {
+  backgroundResearchLoading = true;
+  backgroundResearchResult = null;
+  backgroundResearchStage = 1;
+  backgroundResearchProgressNote = meta.queue?.label
+    || `已派给 ${meta.runnerName || "本机 Runner"}（${meta.engine || engineJob.engine || "CLI"}），正在调研…`;
+  if (backgroundResearchStageTimer) window.clearInterval(backgroundResearchStageTimer);
+  backgroundResearchStageTimer = window.setInterval(() => {
+    if (backgroundResearchStage < 4) {
+      backgroundResearchStage += 1;
+      renderBackgroundResearch();
+    }
+  }, 2600);
+  renderBackgroundResearch();
+  try {
+    const payload = await awaitAiEngineJob(engineJob, (job, queue) => {
+      backgroundResearchProgressNote = queue?.label
+        || (job.status === "running"
+          ? `本机 CLI 执行中（${job.engine || "CLI"}），作业号 ${job.id.slice(-8)}…`
+          : backgroundResearchProgressNote);
+      renderBackgroundResearch();
+    }, meta.queue || null);
+    backgroundResearchResult = (payload.research || null) as BackgroundResearch | null;
+    if (backgroundResearchResult) toast("背调已完成并自动留档", "success");
+  } catch (error) {
+    toast(error instanceof Error ? error.message : "背调失败", "error");
+  } finally {
+    if (backgroundResearchStageTimer) window.clearInterval(backgroundResearchStageTimer);
+    backgroundResearchStageTimer = 0;
+    stopCliWaitTicker("research");
+    backgroundResearchLoading = false;
+    backgroundResearchProgressNote = "";
+    renderBackgroundResearch();
+  }
+}
+
+export function presentBackgroundResearch(input: {
+  entityType: BackgroundResearchEntity;
+  entityId: string;
+  company: string;
+  backView: string;
+  research?: BackgroundResearch | null;
+  engineJob?: AiEngineJobView | null;
+  runnerName?: string;
+  engine?: string;
+}) {
+  backgroundResearchSubject = {
+    entityType: input.entityType,
+    entityId: input.entityId,
+    company: input.company,
+    backView: input.backView
+  };
+  backgroundResearchResult = input.research || null;
+  closeLeadDrawer();
+  closeCustomerDrawer();
+  activateNavView("ai-research", () => {
+    renderBackgroundResearch();
+    if (!input.research && input.engineJob) {
+      void trackBackgroundResearchEngineJob(input.engineJob, { runnerName: input.runnerName, engine: input.engine });
+    }
+  });
+}
+
+export function openBackgroundResearch(
+  entityType: BackgroundResearchEntity,
+  entityId: string,
+  company: string,
+  backView: string,
+  options: { forceRun?: boolean; source?: ResearchEngineSource } = {}
+) {
+  if (options.source) setBackgroundResearchSourceOverride(options.source);
   backgroundResearchSubject = { entityType, entityId, company, backView };
   backgroundResearchResult = null;
   closeLeadDrawer();
   closeCustomerDrawer();
   activateNavView("ai-research", () => {
     renderBackgroundResearch();
-    void runBackgroundResearch();
+    if (options.forceRun) {
+      void runBackgroundResearch();
+      return;
+    }
+    void (async () => {
+      await ensureAiEngineSettings();
+      try {
+        const saved = await api<{ research: BackgroundResearch | null }>(
+          `/api/ai-background-research/${encodeURIComponent(entityType)}/${encodeURIComponent(entityId)}`
+        );
+        if (backgroundResearchSubject?.entityType !== entityType || backgroundResearchSubject?.entityId !== entityId) return;
+        if (saved.research) {
+          backgroundResearchResult = saved.research;
+          renderBackgroundResearch();
+          return;
+        }
+      } catch {
+        // 历史读取失败时直接执行新一轮背调
+      }
+      if (backgroundResearchSubject?.entityType === entityType && backgroundResearchSubject?.entityId === entityId) {
+        void runBackgroundResearch();
+      }
+    })();
   });
 }
 
@@ -1752,7 +1851,7 @@ export function renderProspectList() {
         <article class="prospect-item ${item.id === state.selectedProspectId ? "active" : ""}" data-prospect-id="${escapeHtml(item.id)}">
           <input type="checkbox" data-prospect-select="${escapeHtml(item.id)}" ${state.selectedProspectIds.includes(item.id) ? "checked" : ""} aria-label="选择 ${escapeHtml(item.company)}">
           <div class="prospect-item-main" data-prospect-open="${escapeHtml(item.id)}" role="button" tabindex="0">
-            <div class="prospect-item-top"><h3>${escapeHtml(item.company)}</h3><span class="prospect-score">${score}</span></div>
+            <div class="prospect-item-top"><h3>${escapeHtml(item.company)}</h3><span class="prospect-score" title="${escapeHtml(prospectScoreTooltip(item))}" style="${score >= 76 ? "color:#047857" : score >= 50 ? "color:#1d4ed8" : ""}">${score}</span></div>
             <p>${escapeHtml(item.business || "业务待维护")}</p>
             <small>${escapeHtml(item.country || "国家待确认")} · ${escapeHtml(websiteDomain(item.website || ""))}</small>
             <div class="prospect-meta-row">${badge(status.label, status.tone)}${prospectBuyerRoleBadge(item)}${prospectEmailEligibilityBadge(item)}${item.lastDevelopmentEmailAt ? badge("已发开发信", "green") : ""}${prospectResearchRunning(item) ? researchRunningBadgeHtml() : ""}</div>
@@ -2688,27 +2787,161 @@ export async function shortlistLeadFinderRows(
     button.textContent = "加入中";
   }
   try {
-    const result = await api<{ opportunities: WebsiteOpportunity[] }>("/api/prospect-list/batch", {
-      method: "PATCH",
-      body: JSON.stringify({
-        ids: selectedItems.map((item) => item.id),
-        action: "shortlist",
-        sourceRunId: sourceRunId || currentLeadFinderResultJob()?.backendRunId || currentLeadFinderResultJob()?.id,
-        requestId: prospectRequestId("prospect-shortlist"),
-        effectiveAt: new Date().toISOString()
-      })
-    });
-    result.opportunities.forEach((updated) => {
+    const updatedAll: WebsiteOpportunity[] = [];
+    const targetIds = selectedItems.map((item) => item.id);
+    for (let offset = 0; offset < targetIds.length; offset += 100) {
+      const chunk = targetIds.slice(offset, offset + 100);
+      const result = await api<{ opportunities: WebsiteOpportunity[] }>("/api/prospect-list/batch", {
+        method: "PATCH",
+        body: JSON.stringify({
+          ids: chunk,
+          action: "shortlist",
+          sourceRunId: sourceRunId || currentLeadFinderResultJob()?.backendRunId || currentLeadFinderResultJob()?.id,
+          requestId: prospectRequestId("prospect-shortlist"),
+          effectiveAt: new Date().toISOString()
+        })
+      });
+      updatedAll.push(...result.opportunities);
+    }
+    updatedAll.forEach((updated) => {
       const existing = state.websiteOpportunities.find((item) => item.id === updated.id);
       if (existing) Object.assign(existing, updated, { selected: false });
     });
     renderWebsiteOpportunities(state.websiteOpportunities);
     renderLeadFinder(state.websiteOpportunities);
     renderProspectList();
-    toast(`已将 ${result.opportunities.length} 条候选加入搜客清单`);
+    toast(`已将 ${updatedAll.length} 条候选加入搜客清单`);
     return true;
   } catch (error) {
     toast(`加入搜客清单失败：${error instanceof Error ? error.message : "请检查网络后重试"}`, "error");
+    return false;
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = originalText;
+    }
+  }
+}
+
+export async function excludeLeadFinderRows(
+  button?: HTMLButtonElement,
+  explicitIds?: string[],
+  options: { skipConfirm?: boolean; reason?: string } = {}
+) {
+  const ids = explicitIds?.length
+    ? [...new Set(explicitIds)]
+    : collectLeadFinderRows({ requireWebsite: false }).map((item) => item.id);
+  const targets = state.websiteOpportunities.filter((item) =>
+    ids.includes(item.id) && item.status !== "synced" && item.status !== "excluded"
+  );
+  if (!targets.length) {
+    toast("没有可去除的候选（已转为线索的数据请在线索管理中处理）", "error");
+    return false;
+  }
+  let reason = options.reason || "候选池人工去除";
+  if (!options.skipConfirm) {
+    const confirmed = await confirmAction({
+      title: `确认手动去除 ${targets.length} 条候选？`,
+      message: "去除后的候选会从候选池列表隐藏，并归入「已去除」标签，随时可以一键恢复。",
+      detailLabel: "将去除",
+      detail: targets.slice(0, 3).map((item) => item.company).join("、") + (targets.length > 3 ? ` 等 ${targets.length} 家` : ""),
+      confirmLabel: `确认去除 (${targets.length})`,
+      tone: "danger"
+    });
+    if (!confirmed) return false;
+  }
+  const originalText = button?.textContent || "手动去除";
+  if (button) {
+    button.disabled = true;
+    button.textContent = "处理中…";
+  }
+  try {
+    const updatedAll: WebsiteOpportunity[] = [];
+    const targetIds = targets.map((item) => item.id);
+    for (let offset = 0; offset < targetIds.length; offset += 100) {
+      const chunk = targetIds.slice(offset, offset + 100);
+      const result = await api<{ opportunities: WebsiteOpportunity[] }>("/api/prospect-list/batch", {
+        method: "PATCH",
+        body: JSON.stringify({
+          ids: chunk,
+          action: "exclude",
+          reason,
+          requestId: prospectRequestId("prospect-exclude"),
+          effectiveAt: new Date().toISOString()
+        })
+      });
+      updatedAll.push(...result.opportunities);
+    }
+    updatedAll.forEach((updated) => {
+      const existing = state.websiteOpportunities.find((item) => item.id === updated.id);
+      if (existing) Object.assign(existing, updated, { selected: false });
+    });
+    renderWebsiteOpportunities(state.websiteOpportunities);
+    renderLeadFinder(state.websiteOpportunities);
+    renderProspectList();
+    toast(
+      updatedAll.length === 1
+        ? `已手动去除「${updatedAll[0].company}」，可在「已去除」标签中恢复`
+        : `已手动去除 ${updatedAll.length} 条候选，可在「已去除」标签中恢复`
+    );
+    return true;
+  } catch (error) {
+    toast(`手动去除失败：${error instanceof Error ? error.message : "请检查网络后重试"}`, "error");
+    return false;
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = originalText;
+    }
+  }
+}
+
+export async function restoreLeadFinderRows(
+  button?: HTMLButtonElement,
+  explicitIds?: string[]
+) {
+  const ids = explicitIds?.length
+    ? [...new Set(explicitIds)]
+    : collectLeadFinderRows({ requireWebsite: false }).map((item) => item.id);
+  const targets = state.websiteOpportunities.filter((item) =>
+    ids.includes(item.id) && item.status === "excluded"
+  );
+  if (!targets.length) {
+    toast("请先选择要恢复的已去除候选", "error");
+    return false;
+  }
+  const originalText = button?.textContent || "批量恢复";
+  if (button) {
+    button.disabled = true;
+    button.textContent = "恢复中…";
+  }
+  try {
+    const updatedAll: WebsiteOpportunity[] = [];
+    const targetIds = targets.map((item) => item.id);
+    for (let offset = 0; offset < targetIds.length; offset += 100) {
+      const chunk = targetIds.slice(offset, offset + 100);
+      const result = await api<{ opportunities: WebsiteOpportunity[] }>("/api/prospect-list/batch", {
+        method: "PATCH",
+        body: JSON.stringify({
+          ids: chunk,
+          action: "restore",
+          requestId: prospectRequestId("prospect-restore"),
+          effectiveAt: new Date().toISOString()
+        })
+      });
+      updatedAll.push(...result.opportunities);
+    }
+    updatedAll.forEach((updated) => {
+      const existing = state.websiteOpportunities.find((item) => item.id === updated.id);
+      if (existing) Object.assign(existing, updated, { selected: false });
+    });
+    renderWebsiteOpportunities(state.websiteOpportunities);
+    renderLeadFinder(state.websiteOpportunities);
+    renderProspectList();
+    toast(`已恢复 ${updatedAll.length} 条候选到候选池`);
+    return true;
+  } catch (error) {
+    toast(`恢复失败：${error instanceof Error ? error.message : "请检查网络后重试"}`, "error");
     return false;
   } finally {
     if (button) {
@@ -3324,6 +3557,9 @@ function installEvents() {
   qs<HTMLButtonElement>("#leadNewButton")?.addEventListener("click", () => {
     qs<HTMLElement>("#leadCreateForm")?.classList.toggle("is-hidden");
   });
+  qs<HTMLButtonElement>("#leadWebsiteInvestigateButton")?.addEventListener("click", () => {
+    openWebsiteInvestigateModal({ target: "lead" });
+  });
   qs<HTMLButtonElement>("#leadCreateCancel")?.addEventListener("click", () => {
     qs<HTMLElement>("#leadCreateForm")?.classList.add("is-hidden");
   });
@@ -3483,6 +3719,9 @@ function installEvents() {
   qs<HTMLButtonElement>("#leadFinderStartButtonInline")?.addEventListener("click", (event) => void startLeadSearchByRoute(event.currentTarget as HTMLButtonElement));
   qs<HTMLButtonElement>("#leadFinderLfindButton")?.addEventListener("click", (event) => void runLfindLeadSearch(event.currentTarget as HTMLButtonElement));
   qs<HTMLButtonElement>("#leadFinderLfindInlineButton")?.addEventListener("click", (event) => void runLfindLeadSearch(event.currentTarget as HTMLButtonElement));
+  qs<HTMLButtonElement>("#leadFinderWebsiteInvestigateButton")?.addEventListener("click", () => {
+    openWebsiteInvestigateModal({ target: "prospect" });
+  });
   qs<HTMLButtonElement>("#leadFinderCliAcquireButton")?.addEventListener("click", () => openCliAcquireModal());
   // ===== 产品维护事件绑定 =====
   qs<HTMLButtonElement>("#productAddButton")?.addEventListener("click", () => openProductModal());
@@ -3682,6 +3921,12 @@ function installEvents() {
     }
     recurringLine?.classList.toggle("is-disabled", !enabled);
   });
+  qs<HTMLButtonElement>("#leadFinderSelectAllButton")?.addEventListener("click", () => toggleSelectAllLeadFinder("filtered"));
+  qs<HTMLInputElement>("#leadFinderSelectPageCheckbox")?.addEventListener("change", (event) => {
+    toggleSelectAllLeadFinder("page", (event.currentTarget as HTMLInputElement).checked);
+  });
+  qs<HTMLButtonElement>("#leadFinderExcludeButton")?.addEventListener("click", (event) => void excludeLeadFinderRows(event.currentTarget as HTMLButtonElement));
+  qs<HTMLButtonElement>("#leadFinderRestoreButton")?.addEventListener("click", (event) => void restoreLeadFinderRows(event.currentTarget as HTMLButtonElement));
   qs<HTMLButtonElement>("#leadFinderSyncButton")?.addEventListener("click", (event) => void shortlistLeadFinderRows(event.currentTarget as HTMLButtonElement));
   qs<HTMLButtonElement>("#leadFinderTodoButton")?.addEventListener("click", (event) => void createLeadFinderTodos(event.currentTarget as HTMLButtonElement));
   qs<HTMLButtonElement>("#leadFinderExportButton")?.addEventListener("click", exportLeadFinderRows);
@@ -3691,6 +3936,7 @@ function installEvents() {
   qs<HTMLButtonElement>("#leadFinderAiConfigButtonSide")?.addEventListener("click", () => openAiSettings("model"));
   qsa<HTMLButtonElement>("[data-lead-filter]").forEach((button) => {
     button.addEventListener("click", () => {
+      state.websiteOpportunities.forEach((item) => { item.selected = false; });
       state.leadFinderFilter = (button.dataset.leadFilter || "all") as AppState["leadFinderFilter"];
       state.leadFinderPage = 1;
       renderLeadFinder(state.websiteOpportunities);
@@ -3754,6 +4000,7 @@ function installEvents() {
   qs<HTMLButtonElement>("#prospectPreviewMailButton")?.addEventListener("click", renderProspectMailPreview);
   qs<HTMLButtonElement>("#prospectSendMailButton")?.addEventListener("click", (event) => void sendProspectDevelopmentEmail(event.currentTarget as HTMLButtonElement));
   qs<HTMLButtonElement>("#prospectSyncButton")?.addEventListener("click", (event) => void syncSelectedProspects(event.currentTarget as HTMLButtonElement));
+  qs<HTMLButtonElement>("#prospectBatchCliResearchButton")?.addEventListener("click", (event) => void batchCliResearchSelectedProspects(event.currentTarget as HTMLButtonElement));
   qs<HTMLButtonElement>("#prospectEnrichContactsButton")?.addEventListener("click", (event) => void enrichSelectedProspectContacts(event.currentTarget as HTMLButtonElement));
   qs<HTMLButtonElement>("#prospectVerifyEmailsButton")?.addEventListener("click", async (event) => {
     const button = event.currentTarget as HTMLButtonElement;

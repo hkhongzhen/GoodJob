@@ -25,12 +25,14 @@ import { acceptCustomerIntelligence, rejectCustomerIntelligence } from "../custo
 import { CustomerOwnershipError, isPublicCustomer } from "../customer-public-pool.js";
 import {
   asyncRoute,
+  contactEmailEntrySchema,
   currentMinuteText,
   customerGradeFromHealth,
   customerWithPipeline,
   entityDuplicateKey,
   findWritableCustomer,
   getAiConfig,
+  normalizeContactEmailEntries,
   ownedCustomersFor,
   uploadsDir
 } from "../server-core.js";
@@ -810,6 +812,7 @@ export function registerCustomersRoutes(app: Express) {
       contactRemark: z.string().max(500).optional(),
       phone: z.string().optional(),
       email: z.string().optional(),
+      extraEmails: z.array(z.union([z.string(), contactEmailEntrySchema])).max(12).optional(),
       website: z.string().optional(),
       defaultPortDischarge: z.string().optional(),
       defaultIncoterm: z.string().optional(),
@@ -829,7 +832,13 @@ export function registerCustomersRoutes(app: Express) {
       normalizedBody.wonAt = undefined;
       normalizedBody.wonByDealId = "";
     }
-    Object.assign(customer, normalizedBody);
+    const { extraEmails, ...restNormalized } = normalizedBody;
+    Object.assign(customer, restNormalized);
+    if (extraEmails !== undefined) {
+      customer.extraEmails = normalizeContactEmailEntries(customer.email, extraEmails as Array<string | Partial<import("../types.js").ContactEmailEntry>>);
+    } else if (body.email !== undefined && customer.extraEmails?.length) {
+      customer.extraEmails = normalizeContactEmailEntries(customer.email, customer.extraEmails);
+    }
     await store.persist();
     res.json({ customer: customerWithPipeline(customer, req.user!) });
   }));

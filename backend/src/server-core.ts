@@ -101,10 +101,10 @@ import {
 import "./ai-engine-settings.js"; // 保持模块加载顺序与拆分前一致
 import { aiEngineAdapterLabel, clampAiEngineTimeout, engineCliProfile, readTeamAiEngineSettings, RESEARCH_ENGINE_SOURCES, resolveEngineSource } from "./ai-engine-settings.js";
 import "./ai-engine-prompts.js"; // 保持模块加载顺序与拆分前一致
-import { acquisitionExtractedContacts, acquisitionPrimaryContact, applyResearchEnginePatch, buildEmailCliPrompt, buildResearchCliPrompt, type EngineAcquisitionCompany, extractAcquisitionFindings, extractEngineJson, normalizeAcquisitionCompanies, normalizeEmailPatch, normalizeTenderReport, type TenderDailyReport } from "./ai-engine-prompts.js";
+import { acquisitionExtractedContacts, acquisitionPrimaryContact, applyResearchEnginePatch, buildEmailCliPrompt, buildResearchCliPrompt, type EngineAcquisitionCompany, extractAcquisitionFindings, extractEngineJson, normalizeAcquisitionCompanies, normalizeEmailPatch, normalizeTenderReport, type ResearchKeyPerson, type TenderDailyReport } from "./ai-engine-prompts.js";
 import { getAiEngineJobRepository, type AiEngineJob } from "./ai-engine-jobs.js";
 import "./ai-engine-service.js"; // 保持模块加载顺序与拆分前一致
-import { cliTaskDone, engineInlineWaitMilliseconds, EngineUnavailableError, enqueueEngineCliTask, pickEngineRunner, readEngineCliTask, waitForEngineCliTask } from "./ai-engine-service.js";
+import { cliTaskDone, engineInlineWaitMilliseconds, EngineUnavailableError, enqueueEngineCliTask, pickEngineRunner, readEngineCliQueueStatus, readEngineCliTask, waitForEngineCliTask, type EngineCliQueueView } from "./ai-engine-service.js";
 import { archiveMessageToSentFolder } from "./sent-folder-archive.js";
 import "./sender-mailbox.js"; // 保持模块加载顺序与拆分前一致
 import { getSenderMailboxRepository, pickSenderMailbox, senderMailboxOverrides } from "./sender-mailbox.js";
@@ -120,7 +120,7 @@ import "./file-share.js"; // 保持模块加载顺序与拆分前一致
 import "./file-bundle.js"; // 保持模块加载顺序与拆分前一致
 import "./cli-ai.js"; // 保持模块加载顺序与拆分前一致
 import type { BackgroundResearchRecord } from "./outreach-journey.js";
-import { type OutboundEmailLog, type OutreachSequence, type OutreachSequenceStepSnapshot, type OutreachStageKey, type ProspectOutreachBatch, type ProspectOutreachBatchItem, type ProspectOutreachBatchPolicy } from "./types.js";
+import { type ContactEmailEntry, type OutboundEmailLog, type OutreachSequence, type OutreachSequenceStepSnapshot, type OutreachStageKey, type ProspectOutreachBatch, type ProspectOutreachBatchItem, type ProspectOutreachBatchPolicy, type WebsiteProbeEvidence } from "./types.js";
 import "./customer-maintenance.js"; // 保持模块加载顺序与拆分前一致
 import { controlCustomerMaintenanceWatch, createCustomerMaintenanceWatch, CustomerMaintenanceRunner, listCustomerMaintenanceWatches, previewCustomerMaintenance } from "./customer-maintenance.js";
 import "./credential-security.js"; // 保持模块加载顺序与拆分前一致
@@ -151,7 +151,7 @@ import "./mysql-data-import.js"; // 保持模块加载顺序与拆分前一致
 import "./database-backup.js"; // 保持模块加载顺序与拆分前一致
 import { getStore, setStore, type CrmStore } from "./store.js";
 import "./lead-providers.js"; // 保持模块加载顺序与拆分前一致
-import { defaultSearchProviderIdsFor, LEAD_PROVIDERS, type LeadProvider, providerMeta } from "./lead-providers.js";
+import { defaultSearchProviderIdsFor, getProvider, LEAD_PROVIDERS, type LeadProvider, providerMeta } from "./lead-providers.js";
 import "./trade-providers.js"; // 保持模块加载顺序与拆分前一致
 import "./provider-contract.js"; // 保持模块加载顺序与拆分前一致
 import { ProviderContractError, providerErrorFromUnknown, type ProviderRecord } from "./provider-contract.js";
@@ -159,7 +159,7 @@ import "./provider-http-client.js"; // 保持模块加载顺序与拆分前一�
 import "./provider-request-logging.js"; // 保持模块加载顺序与拆分前一致
 import "./lead-finder-launch.js"; // 保持模块加载顺序与拆分前一致
 import "./provider-runtime.js"; // 保持模块加载顺序与拆分前一致
-import { createProviderExecutionContext, executeProviderEnrich, providerRequiresKey } from "./provider-runtime.js";
+import { createProviderExecutionContext, executeProviderEnrich, executeProviderSearch, providerRequiresKey } from "./provider-runtime.js";
 import { ProspectScheduler } from "./prospect-scheduler.js";
 import "./prospect-super-search.js"; // 保持模块加载顺序与拆分前一致
 import { ProspectSuperSearchError, ProspectSuperSearchRunner } from "./prospect-super-search.js";
@@ -197,7 +197,7 @@ import { ProspectQualificationWorkflowError } from "./prospect-qualification-wor
 import "./prospect-qualification.js"; // 保持模块加载顺序与拆分前一致
 import { ProspectQualificationError } from "./prospect-qualification.js";
 import "./prospect-outreach-eligibility.js"; // 保持模块加载顺序与拆分前一致
-import { assertEmailVerifiedForSend, setEmailVerificationPolicyRuntime, EMAIL_VERIFICATION_POLICY_KEY } from "./email-verifier.js";
+import { assertEmailVerifiedForSend, getEmailVerification, setEmailVerificationPolicyRuntime, EMAIL_VERIFICATION_POLICY_KEY } from "./email-verifier.js";
 import { assertCrmOutreachEligible, assertProspectEmailOutreachEligible, ProspectOutreachEligibilityError } from "./prospect-outreach-eligibility.js";
 import "./prospect-outreach.js"; // 保持模块加载顺序与拆分前一致
 import { migrateProspectFollowUpTodos, recordProspectTouchpoint } from "./prospect-outreach.js";
@@ -209,7 +209,7 @@ import { loadDeploySecrets } from "./deploy-config.js";
 import { InboundMailWatcher } from "./inbound-mail-watcher.js";
 import { recordCrmEmailTouchpoint } from "./email-touchpoints.js";
 import "./website-probe.js"; // 保持模块加载顺序与拆分前一致
-import { expireStaleWebsiteProbeAttempts, queueWebsiteProbe, WebsiteProbeError } from "./website-probe.js";
+import { expireStaleWebsiteProbeAttempts, queueWebsiteProbe, waitForWebsiteProbeAttempt, WebsiteProbeError } from "./website-probe.js";
 import "./prospect-identity-bootstrap.js"; // 保持模块加载顺序与拆分前一致
 import "./customs-export.js"; // 保持模块加载顺序与拆分前一致
 import "./procurement-signals.js"; // 保持模块加载顺序与拆分前一致
@@ -462,14 +462,35 @@ app.use(["/api/customers", "/api/leads", "/api/deals", "/api/suppliers"], requir
 }));
 
 app.use("/api/ai-background-research", requireAuth, asyncRoute(async (req, res, next) => {
-  const entityType = z.enum(["lead", "customer", "prospect"]).safeParse(req.body?.entityType);
+  const pathEntity = req.path.split("/").filter(Boolean)[0];
+  const entityType = z.enum(["lead", "customer", "prospect"]).safeParse(req.body?.entityType || pathEntity);
   if (!entityType.success) { next(); return; }
-  await enforceIamTenantPermission(
-    req,
-    res,
-    next,
-    entityType.data === "lead" ? "lead.read" : entityType.data === "customer" ? "customer.read" : "prospect.read"
-  );
+  const isApply = req.method === "POST" && req.path.endsWith("/apply");
+  const permission = entityType.data === "lead"
+    ? (isApply ? "lead.update" : "lead.read")
+    : entityType.data === "customer"
+      ? (isApply ? "customer.update" : "customer.read")
+      : "prospect.read";
+  await enforceIamTenantPermission(req, res, next, permission);
+}));
+
+app.use("/api/website-investigate", requireAuth, asyncRoute(async (req, res, next) => {
+  if (req.method === "GET") {
+    await enforceIamTenantPermission(req, res, next, "lead.read");
+    return;
+  }
+  const target = req.body?.target === "prospect" ? "prospect" : "lead";
+  await enforceIamTenantPermission(req, res, next, target === "prospect" ? "prospect.execute" : "lead.create");
+}));
+
+app.use("/api/contacts/enrich-lookup", requireAuth, asyncRoute(async (req, res, next) => {
+  const entityType = z.enum(["lead", "customer", "prospect"]).safeParse(req.body?.entityType);
+  const permission = entityType.success && entityType.data === "customer"
+    ? "customer.read"
+    : entityType.success && entityType.data === "prospect"
+      ? "prospect.read"
+      : "lead.read";
+  await enforceIamTenantPermission(req, res, next, permission);
 }));
 
 app.use("/api/daily-reports", requireAuth, asyncRoute(async (req, res, next) => {
@@ -1645,11 +1666,104 @@ export function findDuplicateLead(store: ReturnType<typeof getStore>, teamId: st
   );
 }
 
+export const contactEmailEntrySchema = z.object({
+  email: z.string().trim().min(3).max(180),
+  name: z.string().trim().max(120).optional(),
+  title: z.string().trim().max(120).optional(),
+  source: z.string().trim().max(80).optional(),
+  verifiedStatus: z.string().trim().max(40).optional(),
+  bouncedAt: z.string().trim().max(60).optional(),
+  repliedAt: z.string().trim().max(60).optional()
+});
+
+export function normalizeContactEmailEntries(
+  primaryEmail: string | undefined,
+  entries: Array<string | Partial<ContactEmailEntry>> | undefined | null
+): ContactEmailEntry[] {
+  const primaryKey = String(primaryEmail || "").trim().toLowerCase();
+  const seen = new Set<string>(primaryKey ? [primaryKey] : []);
+  const result: ContactEmailEntry[] = [];
+  for (const raw of entries || []) {
+    const email = (typeof raw === "string" ? raw : String(raw?.email || "")).trim();
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/u.test(email)) continue;
+    const key = email.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const obj = typeof raw === "string" ? {} : raw;
+    result.push({
+      email,
+      ...(obj.name?.trim() ? { name: obj.name.trim().slice(0, 120) } : {}),
+      ...(obj.title?.trim() ? { title: obj.title.trim().slice(0, 120) } : {}),
+      ...(obj.source?.trim() ? { source: obj.source.trim().slice(0, 80) } : {}),
+      ...(obj.verifiedStatus?.trim() ? { verifiedStatus: obj.verifiedStatus.trim().slice(0, 40) } : {}),
+      ...(obj.bouncedAt?.trim() ? { bouncedAt: obj.bouncedAt.trim().slice(0, 60) } : {}),
+      ...(obj.repliedAt?.trim() ? { repliedAt: obj.repliedAt.trim().slice(0, 60) } : {})
+    });
+    if (result.length >= 12) break;
+  }
+  return result;
+}
+
+export function mergeEntityContactEmails(
+  entity: { email?: string; extraEmails?: ContactEmailEntry[] },
+  incoming: Array<string | Partial<ContactEmailEntry>>,
+  options: { promotePrimary?: boolean } = {}
+): { primary: string; extraEmails: ContactEmailEntry[]; added: string[] } {
+  const existingMap = new Map<string, ContactEmailEntry>();
+  const currentPrimary = String(entity.email || "").trim();
+  for (const item of entity.extraEmails || []) {
+    const key = String(item?.email || "").trim().toLowerCase();
+    if (key) existingMap.set(key, { ...item, email: item.email.trim() });
+  }
+  let primary = currentPrimary;
+  const added: string[] = [];
+  for (const raw of incoming) {
+    const email = (typeof raw === "string" ? raw : String(raw?.email || "")).trim();
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/u.test(email)) continue;
+    const key = email.toLowerCase();
+    const obj = typeof raw === "string" ? {} : raw;
+    if (!primary || (options.promotePrimary && key !== primary.toLowerCase())) {
+      if (primary && primary.toLowerCase() !== key && !existingMap.has(primary.toLowerCase())) {
+        existingMap.set(primary.toLowerCase(), { email: primary });
+      }
+      primary = email;
+      existingMap.delete(key);
+      if (currentPrimary.toLowerCase() !== key) added.push(email);
+      continue;
+    }
+    if (primary.toLowerCase() === key) continue;
+    const prev = existingMap.get(key);
+    if (!prev) {
+      added.push(email);
+      existingMap.set(key, {
+        email,
+        ...(obj.name?.trim() ? { name: obj.name.trim().slice(0, 120) } : {}),
+        ...(obj.title?.trim() ? { title: obj.title.trim().slice(0, 120) } : {}),
+        ...(obj.source?.trim() ? { source: obj.source.trim().slice(0, 80) } : {}),
+        ...(obj.verifiedStatus?.trim() ? { verifiedStatus: obj.verifiedStatus.trim().slice(0, 40) } : {})
+      });
+    } else {
+      existingMap.set(key, {
+        ...prev,
+        ...(obj.name?.trim() && !prev.name ? { name: obj.name.trim().slice(0, 120) } : {}),
+        ...(obj.title?.trim() && !prev.title ? { title: obj.title.trim().slice(0, 120) } : {}),
+        ...(obj.source?.trim() && !prev.source ? { source: obj.source.trim().slice(0, 80) } : {}),
+        ...(obj.verifiedStatus?.trim() ? { verifiedStatus: obj.verifiedStatus.trim().slice(0, 40) } : {})
+      });
+    }
+  }
+  const extraEmails = normalizeContactEmailEntries(primary, [...existingMap.values()]);
+  entity.email = primary;
+  entity.extraEmails = extraEmails;
+  return { primary, extraEmails, added };
+}
+
 export const leadWritableSchema = z.object({
   company: z.string().min(1),
   contact: z.string().optional().default(""),
   country: z.string().optional().default(""),
   email: z.string().optional().default(""),
+  extraEmails: z.array(z.union([z.string(), contactEmailEntrySchema])).max(12).optional(),
   phone: z.string().optional().default(""),
   wechat: z.string().optional().default(""),
   source: z.string().optional().default("手动录入"),
@@ -1663,8 +1777,32 @@ export const leadWritableSchema = z.object({
   sourceChannel: z.string().max(80).optional().default("manual"),
   sourceCampaign: z.string().max(120).optional().default(""),
   externalId: z.string().max(180).optional().default(""),
-  sourceUrl: z.string().max(500).optional().default("")
+  sourceUrl: z.string().max(500).optional().default(""),
+  website: z.string().max(500).optional()
 });
+
+export function normalizeResearchWebsiteUrl(raw: unknown): string {
+  const value = String(raw || "").trim();
+  if (!value) return "";
+  const candidate = /^https?:\/\//iu.test(value)
+    ? value
+    : /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?:\/[^\s]*)?$/iu.test(value)
+      ? `https://${value}`
+      : "";
+  if (!candidate) return "";
+  try {
+    const parsed = new URL(candidate);
+    if (!["http:", "https:"].includes(parsed.protocol) || !parsed.hostname.includes(".")) return "";
+    return parsed.toString();
+  } catch {
+    return "";
+  }
+}
+
+export function resolveLeadWebsite(lead?: Pick<Lead, "sourceUrl" | "company"> | null): string {
+  if (!lead) return "";
+  return normalizeResearchWebsiteUrl(lead.sourceUrl) || normalizeResearchWebsiteUrl(lead.company);
+}
 
 export type LeadIntake = z.infer<typeof leadWritableSchema> & {
   occurredAt?: string;
@@ -1685,12 +1823,16 @@ export function createLeadFromSource(user: SessionUser, input: LeadIntake) {
 
   const receivedAt = new Date().toISOString();
   const uniquePart = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const resolvedSourceUrl = input.sourceUrl?.trim()
+    || normalizeResearchWebsiteUrl(input.website)
+    || normalizeResearchWebsiteUrl(input.company);
   const lead: Lead = {
     id: `lead_${uniquePart}`,
     company: input.company,
     contact: input.contact,
     country: input.country,
     email: input.email,
+    extraEmails: normalizeContactEmailEntries(input.email, input.extraEmails),
     phone: input.phone,
     wechat: input.wechat,
     source: input.source,
@@ -1698,7 +1840,7 @@ export function createLeadFromSource(user: SessionUser, input: LeadIntake) {
     sourceChannel,
     sourceCampaign: input.sourceCampaign,
     externalId,
-    sourceUrl: input.sourceUrl,
+    sourceUrl: resolvedSourceUrl,
     intent: input.intent,
     stage: input.stage,
     status: "new",
@@ -1720,7 +1862,7 @@ export function createLeadFromSource(user: SessionUser, input: LeadIntake) {
     channel: sourceChannel,
     campaign: input.sourceCampaign,
     externalId: externalId || lead.id,
-    sourceUrl: input.sourceUrl,
+    sourceUrl: resolvedSourceUrl,
     occurredAt: input.occurredAt || receivedAt,
     receivedAt,
     rawPayload: JSON.stringify(input.rawPayload ?? input),
@@ -2027,27 +2169,30 @@ async function synthesizeBackgroundResearch(
   context: BackgroundResearchAngleContext,
   angles: BackgroundResearchAngleResult[],
   sources: BackgroundResearchSource[],
-  crmFacts: Array<{ label: string; value: string }>
+  crmFacts: Array<{ label: string; value: string }>,
+  extraEvidenceFacts: Array<{ label: string; value: string; sourceUrl?: string }> = []
 ): Promise<Record<string, unknown> | null> {
   const prompt = [
-    "你是外贸企业尽调分析师。基于以下多角度联网调研结果与 CRM 内部资料，输出一份高信息密度的综合背调结论。",
+    "你是外贸企业尽调分析师。基于以下多角度联网调研结果、官网公开探测资料与 CRM 内部资料，输出一份高信息密度的综合背调结论。",
     "硬性要求：summary 3~5 句，必须综合多个来源写出这个公司具体是做什么的、规模与贸易活跃度，不得写空话；verdict 一句话；score 为 0~100 整数，依据证据数量、质量与风险给出并说明理由；opportunities 2~4 条，结合我方业务背景写具体的生意机会；talkTracks 2~4 条首聊切入点，必须落到对方的具体业务细节上，禁止'请问您需要什么'式客套；risks 按证据写，没有就给一条 low；nextAction 一条可执行动作。",
+    "若提供的数据里能确认公司正式名称、总部国家、官网、主营业务或公开联系人，请一并填在 companyName / country / website / business / keyPeople 中；无法确认的留空，严禁编造或猜测邮箱。",
     "所有判断只能基于提供的事实、来源与 CRM 资料，不得编造。",
-    "只返回一个 JSON 对象：{\"summary\":\"\",\"verdict\":\"\",\"score\":0,\"scoreReason\":\"\",\"opportunities\":[\"\"],\"talkTracks\":[\"\"],\"risks\":[{\"level\":\"high|medium|low\",\"title\":\"\",\"detail\":\"\"}],\"nextAction\":\"\"}",
+    "只返回一个 JSON 对象：{\"companyName\":\"\",\"country\":\"\",\"website\":\"\",\"business\":\"\",\"summary\":\"\",\"verdict\":\"\",\"score\":0,\"scoreReason\":\"\",\"opportunities\":[\"\"],\"talkTracks\":[\"\"],\"risks\":[{\"level\":\"high|medium|low\",\"title\":\"\",\"detail\":\"\"}],\"keyPeople\":[{\"name\":\"\",\"title\":\"\",\"email\":\"\",\"phone\":\"\",\"sourceUrl\":\"\"}],\"nextAction\":\"\"}",
     JSON.stringify({
       target: { company: context.company, country: context.country, website: context.website },
       crmFacts,
+      websiteAndExternalFacts: extraEvidenceFacts.slice(0, 24),
       angles: angles.map((angle) => ({
         angle: angle.angleName,
         status: angle.check.status,
         facts: angle.facts.map((fact) => ({ label: fact.label, value: fact.value })),
         notes: angle.notes
       })),
-      sources: sources.map((source) => ({ title: source.title, url: source.url }))
+      sources: sources.map((source) => ({ title: source.title, url: source.url, detail: source.detail || "" }))
     })
   ].join("\n");
   try {
-    const parsed = extractJsonObject(await callAiModel(config, prompt, 16_000)) as Record<string, unknown>;
+    const parsed = extractJsonObject(await callAiModel(config, prompt, 18_000)) as Record<string, unknown>;
     return parsed && typeof parsed === "object" ? parsed : null;
   } catch {
     return null;
@@ -2114,52 +2259,311 @@ function nativeResearchCitationAllowed(rawUrl: string) {
   }
 }
 
-async function ensureBackgroundResearchWebsiteProbe(
+export function extractWebsiteProbeEvidenceForResearch(evidence: WebsiteProbeEvidence | null | undefined) {
+  const facts: BackgroundResearchFact[] = [];
+  const contacts: Array<{ channel: string; value: string }> = [];
+  const keyPeople: ResearchKeyPerson[] = [];
+  const sources: BackgroundResearchSource[] = [];
+  if (!evidence) return { facts, contacts, keyPeople, sources };
+  const sourceUrl = evidence.sourceUrl || (evidence.canonicalDomain ? `https://${evidence.canonicalDomain}` : "");
+  const sourceTitle = evidence.pageTitle || evidence.organizationName || evidence.canonicalDomain || "企业官网";
+  if (sourceUrl) {
+    sources.push({
+      title: sourceTitle,
+      url: sourceUrl,
+      observedAt: evidence.observedAt || new Date().toISOString(),
+      detail: [evidence.legalName || evidence.organizationName, evidence.businessCategory, evidence.addressCountry].filter(Boolean).join("；") || "官网公开页面核验",
+      authority: "controlled_website"
+    });
+  }
+  const companyName = evidence.legalName || evidence.organizationName || "";
+  if (companyName) facts.push({ label: "核实公司名", value: companyName, group: "官网探测", sourceUrl, sourceTitle });
+  if (evidence.addressCountry) facts.push({ label: "核实国家 / 地区", value: evidence.addressCountry, group: "官网探测", sourceUrl, sourceTitle });
+  if (evidence.businessCategory) facts.push({ label: "主营业务", value: evidence.businessCategory, group: "官网探测", sourceUrl, sourceTitle });
+  if (evidence.pageTitle && evidence.pageTitle !== companyName) {
+    facts.push({ label: "官网标题", value: evidence.pageTitle.slice(0, 180), group: "官网探测", sourceUrl, sourceTitle });
+  }
+  if (sourceUrl) facts.push({ label: "官网", value: sourceUrl, group: "官网探测", sourceUrl, sourceTitle });
+  const probedPublicEmails = [...new Set([
+    ...(evidence.publicContactEmails || []),
+    ...(evidence.publicContactEmail ? [evidence.publicContactEmail] : [])
+  ].map((item) => item.trim()).filter(Boolean))].slice(0, 8);
+  for (const email of probedPublicEmails) {
+    facts.push({ label: "公开邮箱", value: email, group: "官网探测", sourceUrl, sourceTitle });
+    contacts.push({ channel: "官网邮箱", value: email });
+  }
+  for (const phone of (evidence.publicContactPhones || []).slice(0, 3)) {
+    if (!phone) continue;
+    facts.push({ label: "公开电话", value: phone, group: "官网探测", sourceUrl, sourceTitle });
+    contacts.push({ channel: "官网电话", value: phone });
+  }
+  const seenPeople = new Set<string>();
+  for (const person of (evidence.aiStructuredContacts || []).slice(0, 6)) {
+    const email = person.emails?.[0] || "";
+    const phone = person.phones?.[0] || person.whatsapp?.[0] || "";
+    const name = person.kind === "person" ? (person.name || "") : "";
+    const title = person.title || "";
+    if (name || email || phone) {
+      const pKey = `${name}|${email}|${phone}`.toLowerCase();
+      if (!seenPeople.has(pKey)) {
+        seenPeople.add(pKey);
+        keyPeople.push({ name, title, email, phone, sourceUrl: person.evidenceUrl || sourceUrl });
+      }
+    }
+    if (name) contacts.push({ channel: "官网联系人", value: [name, title].filter(Boolean).join(" · ") });
+    if (email) contacts.push({ channel: "官网邮箱", value: email });
+    if (phone) contacts.push({ channel: "官网电话", value: phone });
+  }
+  for (const person of (evidence.publicContactNames || []).slice(0, 4)) {
+    if (!person.name) continue;
+    const pKey = `${person.name}||`.toLowerCase();
+    if (!seenPeople.has(pKey)) {
+      seenPeople.add(pKey);
+      keyPeople.push({ name: person.name, title: person.title || "", email: "", phone: "", sourceUrl });
+    }
+    contacts.push({ channel: "官网联系人", value: [person.name, person.title].filter(Boolean).join(" · ") });
+  }
+  if (!keyPeople.length && (evidence.publicContactEmail || evidence.publicContactPhones?.[0])) {
+    keyPeople.push({
+      name: "",
+      title: "公开联系窗口",
+      email: evidence.publicContactEmail || "",
+      phone: evidence.publicContactPhones?.[0] || "",
+      sourceUrl
+    });
+  }
+  return { facts, contacts, keyPeople, sources };
+}
+
+async function runFallbackWebSearchForResearch(
   user: SessionUser,
-  candidates: WebsiteOpportunity[]
-): Promise<BackgroundResearchProviderCheck | null> {
-  const candidate = candidates.find((item) =>
-    item.ownerId === user.id && /^https:\/\//iu.test(item.website || "")
-  );
-  if (!candidate) return null;
-  const latest = candidate.websiteProbeAttempts?.[0];
-  if (latest?.evidence) {
-    return {
-      providerId: "controlled_website",
-      providerName: "官网公开资料核验",
-      status: "matched",
-      matchCount: 1,
-      message: "已复用官网公开信息验证结果"
-    };
-  }
-  if (latest && ["queued", "running"].includes(latest.status)) {
-    return {
-      providerId: "controlled_website",
-      providerName: "官网公开资料核验",
-      status: "skipped",
-      matchCount: 0,
-      message: "官网验证正在后台执行"
-    };
-  }
-  if (["test", "e2e"].includes(process.env.NODE_ENV || "")) return null;
+  context: BackgroundResearchAngleContext
+): Promise<{ sources: BackgroundResearchSource[]; facts: BackgroundResearchFact[]; check: BackgroundResearchProviderCheck | null }> {
+  if (["test", "e2e"].includes(process.env.NODE_ENV || "")) return { sources: [], facts: [], check: null };
+  if (nativeResearchCountryBlocked(context.country)) return { sources: [], facts: [], check: null };
+  const webProviderIds = ["serper", "brave", "serpapi", "anysearch"] as const;
+  const active = webProviderIds
+    .map((id) => ({ id, provider: getProvider(id), catalog: providerCatalogByCode(id), connection: getProviderConnection(user, id) }))
+    .find((entry) => entry.provider && entry.catalog && entry.connection && entry.connection.status === "active");
+  if (!active || !active.provider || !active.catalog) return { sources: [], facts: [], check: null };
+  const domain = context.website ? websiteDomainKey(context.website) : "";
+  const queryText = domain || context.company;
+  if (!queryText) return { sources: [], facts: [], check: null };
   try {
-    await queueWebsiteProbe(getStore(), candidate, user.id, async (current) => {
-      await persistCandidateChanges(getStore(), [current], false);
-    }, { extractPublicContacts: websiteContactAiExtractor(user) });
+    const store = getStore();
+    const runId = `abr_web_${Date.now()}`;
+    const execution = await executeProviderSearch({
+      provider: active.provider,
+      catalog: active.catalog,
+      connection: active.connection,
+      query: {
+        goal: `${queryText} ${context.country && context.country !== "待核实" ? context.country : ""} company products contact email`.trim(),
+        productKeywords: queryText,
+        countries: context.country && context.country !== "待核实" ? context.country : "",
+        industry: "",
+        customerType: "",
+        excludeKeywords: "",
+        limit: 6
+      },
+      context: createProviderExecutionContext({
+        teamId: user.teamId,
+        ownerId: user.id,
+        runId,
+        providerId: active.id,
+        operation: "search",
+        purpose: "background_research_web_fallback"
+      }),
+      onLogs: (logs) => store.providerRequestLogs.unshift(...logs)
+    });
+    const records = execution.records.filter((record) => {
+      const url = record.sourceUrl || record.website || "";
+      return url && nativeResearchCitationAllowed(url);
+    }).slice(0, 6);
+    const sources: BackgroundResearchSource[] = records.map((record) => ({
+      title: record.company || record.website || active.provider!.name || "网页检索结果",
+      url: record.sourceUrl || record.website || "",
+      observedAt: new Date().toISOString(),
+      detail: (record.description || record.business || "").slice(0, 180),
+      authority: active.id
+    }));
+    const facts: BackgroundResearchFact[] = records.flatMap((record) => {
+      const desc = (record.description || record.business || "").trim();
+      if (!desc) return [];
+      return [{
+        label: (record.company || "网页公开摘要").slice(0, 40),
+        value: desc.slice(0, 260),
+        group: `${active.provider!.name} 网页检索`,
+        sourceUrl: record.sourceUrl || record.website || undefined,
+        sourceTitle: record.company || active.provider!.name
+      }];
+    }).slice(0, 6);
     return {
-      providerId: "controlled_website",
-      providerName: "官网公开资料核验",
-      status: "skipped",
-      matchCount: 0,
-      message: "已进入官网公开资料核验队列，完成后重新背调即可复用结果"
+      sources,
+      facts,
+      check: {
+        providerId: `web:${active.id}`,
+        providerName: `${active.provider.name} 联网检索`,
+        status: sources.length ? "matched" : "empty",
+        matchCount: sources.length,
+        message: sources.length ? `检索到 ${sources.length} 条公开网页来源` : "未检索到相关合规网页结果"
+      }
     };
   } catch (error) {
     return {
-      providerId: "controlled_website",
-      providerName: "官网公开资料核验",
-      status: error instanceof WebsiteProbeError && error.code === "WEBSITE_PROBE_COUNTRY_BLOCKED" ? "skipped" : "failed",
-      matchCount: 0,
-      message: error instanceof Error ? error.message : "官网验证未能启动"
+      sources: [],
+      facts: [],
+      check: {
+        providerId: `web:${active.id}`,
+        providerName: `${active.provider.name} 联网检索`,
+        status: "failed",
+        matchCount: 0,
+        message: error instanceof Error ? error.message.slice(0, 160) : "网页检索失败"
+      }
+    };
+  }
+}
+
+async function ensureBackgroundResearchWebsiteProbe(
+  user: SessionUser,
+  candidates: WebsiteOpportunity[],
+  fallbackWebsite = "",
+  fallbackCountry = "",
+  fallbackCompany = ""
+): Promise<{ check: BackgroundResearchProviderCheck | null; evidence: WebsiteProbeEvidence | null }> {
+  const store = getStore();
+  let candidate = candidates.find((item) =>
+    item.ownerId === user.id && /^https:\/\//iu.test(item.website || "")
+  );
+  if (!candidate && /^https:\/\//iu.test(fallbackWebsite)) {
+    const domain = websiteDomainKey(fallbackWebsite);
+    candidate = store.websiteOpportunities.find((item) =>
+      item.ownerId === user.id && item.teamId === user.teamId && websiteDomainKey(item.website || "") === domain
+    );
+  }
+  const latest = candidate?.websiteProbeAttempts?.[0];
+  if (latest?.evidence) {
+    return {
+      check: {
+        providerId: "controlled_website",
+        providerName: "官网公开资料核验",
+        status: "matched",
+        matchCount: 1,
+        message: "已复用官网公开信息验证结果"
+      },
+      evidence: latest.evidence
+    };
+  }
+  if (["test", "e2e"].includes(process.env.NODE_ENV || "")) return { check: null, evidence: null };
+  if (!candidate && /^https:\/\//iu.test(fallbackWebsite)) {
+    const tempId = `abr_probe_${randomUUID()}`;
+    const createdAt = new Date().toISOString();
+    const tempCandidate: WebsiteOpportunity = {
+      id: tempId,
+      company: fallbackCompany || fallbackWebsite,
+      business: "",
+      country: fallbackCountry && fallbackCountry !== "待核实" ? fallbackCountry : "",
+      website: fallbackWebsite,
+      contact: "",
+      contactInfo: "",
+      description: "",
+      ownerId: user.id,
+      teamId: user.teamId,
+      status: "preview",
+      createdAt,
+      parseMode: "reference",
+      source: "website-reference",
+      sourceLabel: "背调官网探测"
+    };
+    store.websiteOpportunities.push(tempCandidate);
+    try {
+      const queued = await queueWebsiteProbe(store, tempCandidate, user.id, async () => undefined, {
+        extractPublicContacts: websiteContactAiExtractor(user),
+        allowUnidentifiedCountry: true
+      });
+      const finished = await waitForWebsiteProbeAttempt(store, tempId, queued.attempt.id, 12_000);
+      const evidence = finished?.evidence || null;
+      return {
+        check: {
+          providerId: "controlled_website",
+          providerName: "官网公开资料核验",
+          status: evidence ? "matched" : finished?.status === "failed" ? "failed" : "empty",
+          matchCount: evidence ? 1 : 0,
+          message: evidence
+            ? "已直接读取官网公开页面并提取公司与联系信息"
+            : finished?.failureMessage || "已访问官网，未识别出结构化公开信息"
+        },
+        evidence
+      };
+    } catch (error) {
+      return {
+        check: {
+          providerId: "controlled_website",
+          providerName: "官网公开资料核验",
+          status: error instanceof WebsiteProbeError && error.code === "WEBSITE_PROBE_COUNTRY_BLOCKED" ? "skipped" : "failed",
+          matchCount: 0,
+          message: error instanceof Error ? error.message : "官网验证未能启动"
+        },
+        evidence: null
+      };
+    } finally {
+      const idx = store.websiteOpportunities.findIndex((item) => item.id === tempId);
+      if (idx >= 0) store.websiteOpportunities.splice(idx, 1);
+    }
+  }
+  if (!candidate) return { check: null, evidence: null };
+  if (latest && ["queued", "running"].includes(latest.status)) {
+    const finished = await waitForWebsiteProbeAttempt(store, candidate.id, latest.id, 10_000);
+    if (finished?.evidence) {
+      return {
+        check: {
+          providerId: "controlled_website",
+          providerName: "官网公开资料核验",
+          status: "matched",
+          matchCount: 1,
+          message: "已完成官网公开资料核验"
+        },
+        evidence: finished.evidence
+      };
+    }
+    return {
+      check: {
+        providerId: "controlled_website",
+        providerName: "官网公开资料核验",
+        status: "skipped",
+        matchCount: 0,
+        message: "官网验证仍在后台执行"
+      },
+      evidence: null
+    };
+  }
+  try {
+    const queued = await queueWebsiteProbe(store, candidate, user.id, async (current) => {
+      await persistCandidateChanges(store, [current], false);
+    }, { extractPublicContacts: websiteContactAiExtractor(user), allowUnidentifiedCountry: true });
+    const finished = await waitForWebsiteProbeAttempt(store, candidate.id, queued.attempt.id, 12_000);
+    const evidence = finished?.evidence || null;
+    return {
+      check: {
+        providerId: "controlled_website",
+        providerName: "官网公开资料核验",
+        status: evidence ? "matched" : finished?.status === "failed" ? "failed" : "skipped",
+        matchCount: evidence ? 1 : 0,
+        message: evidence
+          ? "已实时完成官网公开页面核验并并入背调"
+          : finished?.failureMessage || "已进入官网公开资料核验队列"
+      },
+      evidence
+    };
+  } catch (error) {
+    return {
+      check: {
+        providerId: "controlled_website",
+        providerName: "官网公开资料核验",
+        status: error instanceof WebsiteProbeError && error.code === "WEBSITE_PROBE_COUNTRY_BLOCKED" ? "skipped" : "failed",
+        matchCount: 0,
+        message: error instanceof Error ? error.message : "官网验证未能启动"
+      },
+      evidence: null
     };
   }
 }
@@ -2189,6 +2593,7 @@ interface BackgroundResearchPayload {
   entityId: string;
   company: string;
   country: string;
+  website?: string;
   score: number;
   verdict: string;
   summary: string;
@@ -2196,6 +2601,7 @@ interface BackgroundResearchPayload {
   opportunities: string[];
   risks: Array<{ level: "high" | "medium" | "low"; title: string; detail: string }>;
   contacts: Array<{ channel: string; value: string }>;
+  keyPeople?: ResearchKeyPerson[];
   sources: BackgroundResearchSource[];
   sourceChecks: BackgroundResearchProviderCheck[];
   nextAction: string;
@@ -2265,6 +2671,10 @@ export async function buildBackgroundResearch(
     ...deals.map((deal) => deal.product).filter(Boolean),
     researchText(prospect?.business, "")
   ].filter(Boolean).slice(0, 5).join("、");
+  const resolvedWebsite = researchText(
+    customer?.website || prospect?.website || candidate?.website || resolveLeadWebsite(lead),
+    ""
+  );
   const researchContext: BackgroundResearchAngleContext = {
     entityType,
     company,
@@ -2273,7 +2683,7 @@ export async function buildBackgroundResearch(
     products,
     grade: customer ? String(customer.grade || customerGradeFromHealth(customer.health)) : "",
     dealCount: deals.length,
-    website: researchText(customer?.website || prospect?.website || candidate?.website, ""),
+    website: resolvedWebsite,
     knownContacts: [lead?.email, lead?.phone, customer?.email, customer?.phone].filter(Boolean).map(String).slice(0, 4)
   };
   const engineSettings = await readTeamAiEngineSettings(user.teamId);
@@ -2282,14 +2692,29 @@ export async function buildBackgroundResearch(
   // 把「10 秒返回 202」的异步化形同虚设）：research skill 本来就要求 CLI 自己联网
   // 核查公开来源，CRM 只冻结 CRM 事实与硬约束进提示词，避免双重检索。
   const cliPresearch = researchSource === "cli";
-  const anglesResult = cliPresearch
-    ? { angles: [], sources: [] as BackgroundResearchSource[], facts: [] as BackgroundResearchFact[] }
-    : await runNativeBackgroundResearchAngles(config, researchContext);
-  const nativeSearchSucceeded = anglesResult.sources.length > 0 || anglesResult.facts.length > 0;
+  const [anglesResult, websiteProbeOutcome] = cliPresearch
+    ? [
+        { angles: [], sources: [] as BackgroundResearchSource[], facts: [] as BackgroundResearchFact[] },
+        { check: null as BackgroundResearchProviderCheck | null, evidence: null as WebsiteProbeEvidence | null }
+      ]
+    : await Promise.all([
+        runNativeBackgroundResearchAngles(config, researchContext),
+        ensureBackgroundResearchWebsiteProbe(user, candidates, resolvedWebsite, country, company)
+      ]);
+  const probeData = extractWebsiteProbeEvidenceForResearch(websiteProbeOutcome.evidence);
+  const fallbackWeb = !cliPresearch && !anglesResult.sources.length && researchSource === "ai"
+    ? await runFallbackWebSearchForResearch(user, researchContext)
+    : { sources: [] as BackgroundResearchSource[], facts: [] as BackgroundResearchFact[], check: null as BackgroundResearchProviderCheck | null };
+  const nativeSearchSucceeded = anglesResult.sources.length > 0
+    || anglesResult.facts.length > 0
+    || probeData.sources.length > 0
+    || probeData.facts.length > 0
+    || fallbackWeb.sources.length > 0
+    || fallbackWeb.facts.length > 0;
   const sourceChecks: BackgroundResearchProviderCheck[] = anglesResult.angles.map((angle) => angle.check);
-  const websiteProbeCheck = cliPresearch ? null : await ensureBackgroundResearchWebsiteProbe(user, candidates);
-  if (websiteProbeCheck) sourceChecks.push(websiteProbeCheck);
-  const externalSources = anglesResult.sources;
+  if (websiteProbeOutcome.check) sourceChecks.push(websiteProbeOutcome.check);
+  if (fallbackWeb.check) sourceChecks.push(fallbackWeb.check);
+  const externalSources = [...probeData.sources, ...anglesResult.sources, ...fallbackWeb.sources];
   const sources = backgroundResearchSources(candidates, sourceEvents, [
     ...externalSources,
     ...suggestions.flatMap((item) =>
@@ -2324,7 +2749,7 @@ export async function buildBackgroundResearch(
     { channel: "公开联系方式", value: researchText(item.contactInfo) }
   ]);
   const seenContacts = new Set<string>();
-  const usefulContacts = [...contactRows, ...candidateContacts, ...nativeContacts]
+  const usefulContacts = [...contactRows, ...probeData.contacts, ...candidateContacts, ...nativeContacts]
     .filter((item) => item.value !== "待核实")
     .filter((item) => {
       const key = `${item.channel}|${item.value.toLocaleLowerCase("en-US")}`;
@@ -2332,12 +2757,14 @@ export async function buildBackgroundResearch(
       seenContacts.add(key);
       return true;
     })
-    .slice(0, 8);
-  const nativeFacts = anglesResult.facts;
+    .slice(0, 10);
+  const keyPeople: ResearchKeyPerson[] = [...probeData.keyPeople];
+  const nativeFacts = [...probeData.facts, ...anglesResult.facts, ...fallbackWeb.facts];
   const facts = (lead
     ? [
         { label: "主体", value: company },
         { label: "国家 / 地区", value: country },
+        ...(resolvedWebsite ? [{ label: "官网", value: resolvedWebsite, sourceUrl: resolvedWebsite }] : []),
         { label: "业务", value: business },
         { label: "来源", value: researchText(lead.source || lead.sourceChannel) },
         { label: "采购意向", value: researchText(lead.intent) },
@@ -2347,6 +2774,7 @@ export async function buildBackgroundResearch(
       ? [
           { label: "主体", value: company },
           { label: "国家 / 地区", value: country },
+          ...(resolvedWebsite ? [{ label: "官网", value: resolvedWebsite, sourceUrl: resolvedWebsite }] : []),
           { label: "业务", value: business },
           { label: "客户分级", value: customer.grade || customerGradeFromHealth(customer.health) },
           { label: "关联商机", value: `${deals.length} 个` },
@@ -2359,7 +2787,7 @@ export async function buildBackgroundResearch(
           { label: "官网 / 域名", value: researchText(prospect!.website) },
           { label: "资格状态", value: PROSPECT_STATUS_LABELS[prospect!.status] || prospect!.status },
           { label: "匹配度", value: prospect!.confidence && prospect!.confidence > 0 ? `${prospect!.confidence}%` : "待核实" }
-        ]).concat(nativeFacts).slice(0, 18) as BackgroundResearchFact[];
+        ]).concat(nativeFacts).slice(0, 28) as BackgroundResearchFact[];
   const risks = [] as Array<ReturnType<typeof backgroundResearchRisk>>;
   if (!sources.some((item) => /^https?:\/\//i.test(item.url))) {
     risks.push(backgroundResearchRisk("high", "企业身份", "缺少可访问的公开来源"));
@@ -2390,9 +2818,11 @@ export async function buildBackgroundResearch(
   let talkTracks: string[] = [];
   let scoreReason = "";
   let nextAction = risks[0]?.level === "high" ? "先完成企业主体与官网核验" : "安排一次需求确认并记录采购时间表";
-  const onlineEvidenceCount = anglesResult.sources.length;
-  const fallbackEngine = onlineEvidenceCount ? "CRM + 联网公开证据" : "CRM 证据分析（未联网）";
+  const onlineEvidenceCount = externalSources.length;
+  const fallbackEngine = onlineEvidenceCount ? "CRM + 官网与联网公开证据" : "CRM 证据分析（未联网）";
   let engine = fallbackEngine;
+  let resolvedCompany = company;
+  let resolvedCountry = country;
 
   const applyResearchResult = (parsed: Record<string, unknown>) => {
     if (typeof parsed.summary === "string" && parsed.summary.trim()) summary = parsed.summary.trim().slice(0, 900);
@@ -2402,6 +2832,45 @@ export async function buildBackgroundResearch(
     if (typeof parsed.scoreReason === "string" && parsed.scoreReason.trim()) scoreReason = parsed.scoreReason.trim().slice(0, 300);
     if (typeof parsed.score === "number" && Number.isFinite(parsed.score)) score = Math.max(30, Math.min(97, Math.round(parsed.score)));
     if (typeof parsed.nextAction === "string" && parsed.nextAction.trim()) nextAction = parsed.nextAction.trim().slice(0, 300);
+    if (typeof parsed.companyName === "string" && parsed.companyName.trim() && !/^https?:\/\//iu.test(parsed.companyName.trim())) {
+      const name = parsed.companyName.trim().slice(0, 160);
+      if (/^https?:\/\//iu.test(resolvedCompany)) resolvedCompany = name;
+      if (!facts.some((fact) => fact.label === "核实公司名")) facts.push({ label: "核实公司名", value: name, group: "AI 归纳" });
+    }
+    if (typeof parsed.country === "string" && parsed.country.trim() && !/^(?:待核实|未知|unknown)$/iu.test(parsed.country.trim())) {
+      const nextCountry = parsed.country.trim().slice(0, 80);
+      if (resolvedCountry === "待核实") resolvedCountry = nextCountry;
+      if (!facts.some((fact) => fact.label === "核实国家 / 地区")) facts.push({ label: "核实国家 / 地区", value: nextCountry, group: "AI 归纳" });
+    }
+    if (typeof parsed.business === "string" && parsed.business.trim()) {
+      const nextBusiness = parsed.business.trim().slice(0, 240);
+      if (!facts.some((fact) => fact.label === "主营业务")) facts.push({ label: "主营业务", value: nextBusiness, group: "AI 归纳" });
+    }
+    if (Array.isArray(parsed.keyPeople)) {
+      for (const rawPerson of parsed.keyPeople) {
+        if (!rawPerson || typeof rawPerson !== "object") continue;
+        const row = rawPerson as Record<string, unknown>;
+        const name = typeof row.name === "string" ? row.name.trim().slice(0, 80) : "";
+        const title = typeof row.title === "string" ? row.title.trim().slice(0, 80) : "";
+        const emailRaw = typeof row.email === "string" ? row.email.trim().slice(0, 160) : "";
+        const email = /^[^\s@]+@[^\s@]+\.[^\s@]+$/u.test(emailRaw) ? emailRaw : "";
+        const phone = typeof row.phone === "string" ? row.phone.trim().slice(0, 80) : "";
+        const sourceUrl = typeof row.sourceUrl === "string" && /^https?:\/\//iu.test(row.sourceUrl.trim()) ? row.sourceUrl.trim().slice(0, 400) : "";
+        if (!name && !email && !phone) continue;
+        if (!keyPeople.some((item) => item.name === name && item.email === email && item.phone === phone)) {
+          keyPeople.push({ name, title, email, phone, sourceUrl });
+        }
+        if (name && !usefulContacts.some((item) => item.value.includes(name))) {
+          usefulContacts.push({ channel: "关键联系人", value: [name, title].filter(Boolean).join(" · ") });
+        }
+        if (email && !usefulContacts.some((item) => item.value.toLowerCase() === email.toLowerCase())) {
+          usefulContacts.push({ channel: "公开邮箱", value: email });
+        }
+        if (phone && !usefulContacts.some((item) => item.value === phone)) {
+          usefulContacts.push({ channel: "公开电话", value: phone });
+        }
+      }
+    }
     if (Array.isArray(parsed.risks)) {
       const aiRisks = parsed.risks.flatMap((item) => {
         if (!item || typeof item !== "object") return [];
@@ -2419,13 +2888,21 @@ export async function buildBackgroundResearch(
       config,
       researchContext,
       anglesResult.angles,
-      anglesResult.sources,
-      facts.filter((fact) => !fact.group).map((fact) => ({ label: fact.label, value: fact.value }))
+      externalSources,
+      facts.filter((fact) => !fact.group).map((fact) => ({ label: fact.label, value: fact.value })),
+      [...probeData.facts, ...fallbackWeb.facts]
     );
     if (synthesized) {
       applyResearchResult(synthesized);
       const matchedAngles = anglesResult.angles.filter((angle) => angle.check.status === "matched").length;
-      engine = `${config.name || config.model} · 四路联网深挖（${matchedAngles}/${anglesResult.angles.length} 角度命中）`;
+      const modeLabel = matchedAngles > 0
+        ? `四路联网深挖（${matchedAngles}/${anglesResult.angles.length} 角度命中）`
+        : probeData.facts.length && fallbackWeb.sources.length
+          ? "官网探测 + 联网检索综合分析"
+          : probeData.facts.length
+            ? "官网公开探测 + AI 综合分析"
+            : "联网检索 + AI 综合分析";
+      engine = `${config.name || config.model} · ${modeLabel}`;
     } else {
       engine = fallbackEngine;
     }
@@ -2476,8 +2953,9 @@ export async function buildBackgroundResearch(
     id: `abr_${entityType}_${body.entityId}_${Date.now()}`,
     entityType,
     entityId: body.entityId,
-    company,
-    country,
+    company: resolvedCompany,
+    country: resolvedCountry,
+    website: resolvedWebsite,
     score,
     verdict,
     summary,
@@ -2485,6 +2963,7 @@ export async function buildBackgroundResearch(
     opportunities,
     risks,
     contacts: usefulContacts,
+    keyPeople,
     sources,
     sourceChecks,
     nextAction,
@@ -2515,7 +2994,8 @@ export async function buildBackgroundResearch(
         context: [
           ...activities.slice(0, 4).map((item) => `${String((item as { type?: unknown }).type || "互动")}：${String(item.content || "").slice(0, 120)}`),
           ...deals.slice(0, 3).map((deal) => `商机：${deal.product || "未填写产品"} / ${deal.stage || "未填写阶段"}`)
-        ]
+        ],
+        mode: engineSettings.cliResearchMode
       })
     };
   }
@@ -2529,31 +3009,282 @@ export async function buildBackgroundResearch(
  * 开发信档案页据此展示「这家客户历次背调」，也作为「留档」要求的落点。
  * 写库失败不影响背调结果返回（背调本身是只读分析）。
  */
-export async function persistBackgroundResearchRecord(user: SessionUser, research: unknown) {
+/** 内存模式兜底背调留档：无 MySQL 仓库时同样支持读回历史背调报告 */
+const inMemoryBackgroundResearchStore = new Map<string, BackgroundResearchRecord[]>();
+
+function inMemoryResearchKey(teamId: string, entityType: string, entityId: string) {
+  return `${teamId}|${entityType}|${entityId}`;
+}
+
+export async function latestProspectResearchSnapshots(teamId: string) {
   const repository = getBackgroundResearchRepository();
-  if (!repository) return;
+  if (repository) {
+    try {
+      return await repository.latestScoreMap(teamId, "prospect");
+    } catch (error) {
+      console.error("latestProspectResearchSnapshots failed:", error);
+    }
+  }
+  const map = new Map<string, {
+    score: number;
+    verdict: string;
+    engine: string;
+    sourcesCount: number;
+    crmOnly: boolean;
+    completedAt: string;
+  }>();
+  const prefix = `${teamId}|prospect|`;
+  for (const [key, list] of inMemoryBackgroundResearchStore.entries()) {
+    if (!key.startsWith(prefix) || !list.length) continue;
+    const latest = list[0]!;
+    let sourcesCount = 0;
+    try {
+      const parsed = JSON.parse(latest.payloadJson || "{}") as { sources?: unknown[] };
+      if (Array.isArray(parsed.sources)) sourcesCount = parsed.sources.length;
+    } catch { /* ignore */ }
+    map.set(latest.entityId, {
+      score: Math.max(0, Math.min(100, Math.round(Number(latest.score || 0)))),
+      verdict: latest.verdict || "",
+      engine: latest.engine || "",
+      sourcesCount,
+      crmOnly: Boolean(latest.crmOnly),
+      completedAt: latest.createdAt || ""
+    });
+  }
+  return map;
+}
+
+export async function persistBackgroundResearchRecord(user: SessionUser, research: unknown) {
   const data = (research || {}) as Record<string, unknown>;
   const entityId = String(data.entityId || "");
   const entityType = String(data.entityType || "");
   if (!entityId || !entityType) return;
-  try {
-    await repository.save({
-      teamId: user.teamId,
-      ownerId: user.id,
-      entityType,
-      entityId,
-      company: String(data.company || ""),
-      country: String(data.country || ""),
-      score: Number(data.score || 0),
-      verdict: String(data.verdict || ""),
-      summary: String(data.summary || ""),
-      engine: String(data.engine || ""),
-      crmOnly: Boolean(data.crmOnly),
-      payloadJson: JSON.stringify(data),
-      createdBy: user.id
+  const completedAt = String(data.completedAt || new Date().toISOString());
+  const scoreValue = Math.max(0, Math.min(100, Math.round(Number(data.score || 0))));
+  const sourcesArray = Array.isArray(data.sources) ? data.sources : [];
+  const recordPayload = {
+    teamId: user.teamId,
+    ownerId: user.id,
+    entityType,
+    entityId,
+    company: String(data.company || ""),
+    country: String(data.country || ""),
+    score: scoreValue,
+    verdict: String(data.verdict || ""),
+    summary: String(data.summary || ""),
+    engine: String(data.engine || ""),
+    crmOnly: Boolean(data.crmOnly),
+    payloadJson: JSON.stringify(data),
+    createdBy: user.id
+  };
+  const repository = getBackgroundResearchRepository();
+  if (!repository) {
+    const key = inMemoryResearchKey(user.teamId, entityType, entityId);
+    const list = inMemoryBackgroundResearchStore.get(key) || [];
+    list.unshift({
+      ...recordPayload,
+      id: `bgr_${randomUUID()}`,
+      createdAt: completedAt
     });
+    inMemoryBackgroundResearchStore.set(key, list.slice(0, 20));
+  } else {
+    try {
+      await repository.save(recordPayload);
+    } catch (error) {
+      console.error("background research record persist failed:", error);
+    }
+  }
+  // 背调完成后同步刷新搜客候选的统一评分（scorecard.researchSnapshot + 4 维综合评分），
+  // 确保候选池、搜客清单与候选校验报告的分数立刻一致更新。
+  if (entityType === "prospect") {
+    try {
+      const store = getStore();
+      const candidate = store.websiteOpportunities.find((item) => item.id === entityId && item.teamId === user.teamId);
+      if (candidate) {
+        const snapshot = {
+          score: scoreValue,
+          verdict: recordPayload.verdict,
+          engine: recordPayload.engine,
+          sourcesCount: sourcesArray.length,
+          crmOnly: recordPayload.crmOnly,
+          completedAt
+        };
+        candidate.confidence = Math.max(candidate.confidence || 0, scoreValue);
+        refreshProspectScorecard(store, candidate, completedAt, snapshot);
+        await persistCandidateChanges(store, [candidate], false);
+      }
+    } catch (error) {
+      console.error("sync prospect scorecard from research failed:", error);
+    }
+  }
+}
+
+export async function autoSaveResearchForReview(
+  user: SessionUser,
+  research: unknown,
+  options: { notify?: boolean; label?: string } = {}
+): Promise<{ updatedFields: string[]; company: string }> {
+  const data = (research || {}) as Partial<BackgroundResearchPayload>;
+  const entityType = data.entityType;
+  const entityId = String(data.entityId || "").trim();
+  if (!entityId || !entityType) return { updatedFields: [], company: String(data.company || "") };
+
+  const store = getStore();
+  const now = new Date().toISOString();
+  const isPlaceholder = (value?: string) => !value?.trim()
+    || /^(?:待核实|待人工核实|待维护|待确认|未知|尚无明确业务资料|-|—)$/u.test(value.trim());
+  const pickFact = (pattern: RegExp) =>
+    (data.facts || []).find((f) => pattern.test(String(f.label || "")) && !isPlaceholder(f.value))?.value.trim() || "";
+
+  const foundCompany = pickFact(/核实公司名|企业名称|公司名称/u)
+    || (data.company && !/^https?:\/\//iu.test(data.company) && !isPlaceholder(data.company) ? data.company.trim() : "");
+  const foundCountry = pickFact(/核实国家|国家/u)
+    || (data.country && !isPlaceholder(data.country) ? data.country.trim() : "");
+  const foundWebsite = normalizeResearchWebsiteUrl(data.website || pickFact(/官网|网址/u) || "");
+  const foundBusiness = pickFact(/主营业务|业务/u) || "";
+
+  const emailEntries: Array<{ email: string; name?: string; title?: string; source?: string }> = [];
+  const seenEmails = new Set<string>();
+  const pushEmail = (raw: string, name?: string, title?: string, source?: string) => {
+    const matches = String(raw || "").match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/giu) || [];
+    for (const m of matches) {
+      const clean = m.trim();
+      const key = clean.toLowerCase();
+      if (!seenEmails.has(key)) {
+        seenEmails.add(key);
+        emailEntries.push({ email: clean, name, title, source });
+      }
+    }
+  };
+  for (const kp of data.keyPeople || []) {
+    if (kp.email) pushEmail(kp.email, kp.name, kp.title, "后台背调");
+  }
+  for (const c of data.contacts || []) {
+    pushEmail(c.value, "", "", c.channel || "后台背调");
+  }
+  for (const f of data.facts || []) {
+    if (/邮箱|email/iu.test(String(f.label || ""))) pushEmail(f.value, "", "", "后台背调");
+  }
+  const primaryPerson = (data.keyPeople || []).find((kp) => kp.name || kp.phone);
+  const foundContact = primaryPerson?.name
+    ? [primaryPerson.name, primaryPerson.title].filter(Boolean).join(" · ")
+    : "";
+  const foundPhone = primaryPerson?.phone
+    || (data.contacts || []).find((c) => /电话|phone|whatsapp/iu.test(c.channel))?.value.trim()
+    || "";
+
+  const updatedFields: string[] = [];
+  let displayCompany = foundCompany || String(data.company || "");
+  const label = options.label || "后台调查";
+
+  if (entityType === "lead") {
+    const lead = store.leads.find((item) => item.id === entityId && item.teamId === user.teamId);
+    if (lead) {
+      if (foundCompany && (isPlaceholder(lead.company) || /^https?:\/\//iu.test(lead.company) || lead.company.toLowerCase() === websiteDomainKey(lead.sourceUrl || "").replace(/\.[a-z]{2,}$/i, "").toLowerCase())) {
+        lead.company = foundCompany;
+        updatedFields.push("公司名");
+      }
+      if (foundCountry && isPlaceholder(lead.country)) {
+        lead.country = foundCountry;
+        updatedFields.push("国家/地区");
+      }
+      if (foundWebsite && !lead.sourceUrl) {
+        lead.sourceUrl = foundWebsite;
+        updatedFields.push("公司官网");
+      }
+      if (foundContact && isPlaceholder(lead.contact)) {
+        lead.contact = foundContact;
+        updatedFields.push("联系人");
+      }
+      if (emailEntries.length) {
+        const merged = mergeEntityContactEmails(lead, emailEntries);
+        if (merged.added.length) updatedFields.push(`邮箱(${merged.added.length}个)`);
+      }
+      if (foundPhone && isPlaceholder(lead.phone)) {
+        lead.phone = foundPhone;
+        updatedFields.push("电话");
+      }
+      if (foundBusiness && isPlaceholder(lead.remark)) {
+        lead.remark = foundBusiness.slice(0, 1200);
+        updatedFields.push("业务备注");
+      }
+      displayCompany = lead.company || displayCompany;
+      lead.lastActivityAt = "刚刚";
+      const noteParts = [
+        `${label}已完成并自动保存，待审阅（可信度 ${data.score ?? "-"} 分 · ${data.verdict || "已完成"}）`,
+        data.summary ? String(data.summary).slice(0, 260) : "",
+        updatedFields.length ? `已自动补全：${updatedFields.join("、")}` : ""
+      ].filter(Boolean);
+      store.leadActivities.unshift({
+        id: `la_auto_${randomUUID().slice(0, 12)}`,
+        leadId: lead.id,
+        type: "note",
+        content: noteParts.join("；"),
+        operatorId: user.id,
+        nextFollowAt: lead.nextFollowAt || "",
+        createdAt: now
+      });
+      if (options.notify !== false) {
+        createInternalNotification({
+          senderId: "system",
+          recipientId: user.id,
+          teamId: user.teamId,
+          subject: `网址调查完成，请审阅：${displayCompany || "新线索"}`,
+          content: noteParts.join("；").slice(0, 1000),
+          relatedType: "lead",
+          relatedId: lead.id,
+          idempotencyKey: `web-inv-review:lead:${lead.id}:${now.slice(0, 16)}`
+        });
+      }
+      await store.persist();
+    }
+  } else if (entityType === "prospect") {
+    const candidate = store.websiteOpportunities.find((item) => item.id === entityId && item.teamId === user.teamId);
+    if (candidate) {
+      if (foundCompany && isPlaceholder(candidate.company)) { candidate.company = foundCompany; updatedFields.push("公司名"); }
+      if (foundCountry && isPlaceholder(candidate.country)) { candidate.country = foundCountry; updatedFields.push("国家/地区"); }
+      if (foundBusiness && isPlaceholder(candidate.business)) { candidate.business = foundBusiness; updatedFields.push("主营业务"); }
+      if (foundContact && isPlaceholder(candidate.contact)) { candidate.contact = foundContact; updatedFields.push("联系人"); }
+      if (emailEntries.length && !candidate.contactInfo) {
+        candidate.contactInfo = emailEntries.map((item) => item.email).slice(0, 3).join(" / ");
+        updatedFields.push("邮箱");
+      }
+      displayCompany = candidate.company || displayCompany;
+      await persistCandidateChanges(store, [candidate], false);
+      if (options.notify !== false) {
+        createInternalNotification({
+          senderId: "system",
+          recipientId: user.id,
+          teamId: user.teamId,
+          subject: `网址调查完成，请审阅：${displayCompany || "候选企业"}`,
+          content: `${label}已完成并自动保存（可信度 ${data.score ?? "-"} 分 · ${data.verdict || "已完成"}），请前往搜客清单审阅。`,
+          relatedType: "",
+          relatedId: candidate.id,
+          idempotencyKey: `web-inv-review:prospect:${candidate.id}:${now.slice(0, 16)}`
+        });
+        await store.persist();
+      }
+    }
+  }
+  return { updatedFields, company: displayCompany };
+}
+
+export async function listBackgroundResearchRecords(
+  user: SessionUser,
+  entityType: "lead" | "customer" | "prospect",
+  entityId: string,
+  limit = 10
+): Promise<BackgroundResearchRecord[]> {
+  const repository = getBackgroundResearchRepository();
+  if (!repository) {
+    const key = inMemoryResearchKey(user.teamId, entityType, entityId);
+    return (inMemoryBackgroundResearchStore.get(key) || []).slice(0, limit);
+  }
+  try {
+    return await repository.list(user.teamId, entityType, entityId, limit);
   } catch (error) {
-    console.error("background research record persist failed:", error);
+    console.error("background research list failed:", error);
+    return [];
   }
 }
 
@@ -2586,7 +3317,7 @@ export function engineJobRepositoryOrNull() {
 
 type EngineCliOutcome =
   | { pending: false; payload: Record<string, unknown> }
-  | { pending: true; engineJob: ReturnType<typeof publicEngineJob>; cliTaskId: string; runnerName: string; engine: string };
+  | { pending: true; engineJob: ReturnType<typeof publicEngineJob>; cliTaskId: string; runnerName: string; engine: string; queue: EngineCliQueueView | null };
 
 /**
  * 派一次 CLI 引擎任务。
@@ -2651,12 +3382,14 @@ export async function runEngineCliJob(user: SessionUser, input: {
     const payload = await finalizeEngineCliJob(user, job, snapshot);
     if (payload) return { pending: false, payload };
   }
+  const queue = await readEngineCliQueueStatus(user, enqueued.taskId).catch(() => null);
   return {
     pending: true,
     engineJob: publicEngineJob(job),
     cliTaskId: enqueued.taskId,
     runnerName: enqueued.runnerName,
-    engine: enqueued.engine
+    engine: enqueued.engine,
+    queue
   };
 }
 
@@ -2909,6 +3642,11 @@ export async function finalizeEngineCliJob(
     research.engine = job.engine || research.engine;
     research.completedAt = finishedAt;
     await persistBackgroundResearchRecord(user, research);
+    if (context.autoReviewBackfill) {
+      await autoSaveResearchForReview(user, research, { notify: true, label: "CLI 后台调查" }).catch((err) =>
+        console.error("CLI research autoSaveResearchForReview failed:", err)
+      );
+    }
     const payload = { research, engineJob: publicEngineJob(doneJob), applied, pending: false };
     await repository.finish(job.id, "succeeded", JSON.stringify(payload), "");
     return payload;
@@ -3251,11 +3989,76 @@ export function tradeDocumentOcrProviderForTeam(teamId: string) {
   }
 }
 
+export interface CandidateEmailOption {
+  email: string;
+  isPrimary: boolean;
+  name?: string;
+  title?: string;
+  source?: string;
+  verifiedStatus?: string;
+  bouncedAt?: string;
+  repliedAt?: string;
+}
+
+function buildEntityCandidateEmails(
+  store: ReturnType<typeof getStore>,
+  teamId: string,
+  entityType: "lead" | "customer" | "prospect_candidate",
+  entityId: string,
+  primaryEmail: string,
+  extras: ContactEmailEntry[] = []
+): { defaultEmail: string; candidateEmails: CandidateEmailOption[] } {
+  const logs = store.outboundEmailLogs.filter((item) => item.entityType === entityType && item.entityId === entityId);
+  const bouncedByEmail = new Map<string, string>();
+  const repliedByEmail = new Map<string, string>();
+  for (const log of logs) {
+    const key = String(log.to || "").trim().toLowerCase();
+    if (!key) continue;
+    if (log.bouncedAt && !bouncedByEmail.has(key)) bouncedByEmail.set(key, log.bouncedAt);
+    if (log.repliedAt && !repliedByEmail.has(key)) repliedByEmail.set(key, log.repliedAt);
+  }
+  const list: CandidateEmailOption[] = [];
+  const seen = new Set<string>();
+  const push = (entry: { email: string; isPrimary: boolean; name?: string; title?: string; source?: string; verifiedStatus?: string; bouncedAt?: string; repliedAt?: string }) => {
+    const clean = String(entry.email || "").trim();
+    const key = clean.toLowerCase();
+    if (!clean || !clean.includes("@") || seen.has(key)) return;
+    seen.add(key);
+    const verified = getEmailVerification(teamId, clean);
+    list.push({
+      email: clean,
+      isPrimary: entry.isPrimary,
+      name: entry.name || "",
+      title: entry.title || "",
+      source: entry.source || "",
+      verifiedStatus: verified?.status || entry.verifiedStatus || "",
+      bouncedAt: entry.bouncedAt || bouncedByEmail.get(key) || "",
+      repliedAt: entry.repliedAt || repliedByEmail.get(key) || ""
+    });
+  };
+  if (primaryEmail) push({ email: primaryEmail, isPrimary: true });
+  for (const item of extras) {
+    push({ ...item, isPrimary: false });
+  }
+  // 退信自动回落：主邮箱已退信时，默认选中第一个未退信的备用邮箱
+  const primaryOpt = list[0];
+  const fallbackHealthy = primaryOpt?.bouncedAt
+    ? list.find((item) => !item.bouncedAt && item.verifiedStatus !== "INVALID" && item.verifiedStatus !== "DISPOSABLE")
+    : undefined;
+  return {
+    defaultEmail: fallbackHealthy?.email || primaryOpt?.email || "",
+    candidateEmails: list
+  };
+}
+
 export function developmentEmailEntity(user: SessionUser, entityType: BackgroundResearchEntity, entityId: string) {
   const store = getStore();
   if (entityType === "lead") {
     const lead = store.leads.find((item) => item.id === entityId && canSeeOwner(user, item.ownerId, item.teamId));
     if (!lead) return null;
+    const { defaultEmail, candidateEmails } = buildEntityCandidateEmails(
+      store, user.teamId, "lead", lead.id, lead.email || "", lead.extraEmails || []
+    );
     return {
       entityType,
       lead,
@@ -3264,7 +4067,8 @@ export function developmentEmailEntity(user: SessionUser, entityType: Background
       company: lead.company,
       companyFullName: lead.company,
       contactName: lead.contact || "there",
-      email: lead.email || "",
+      email: defaultEmail,
+      candidateEmails,
       country: lead.country || "",
       context: lead.remark || `${lead.intent || ""} intent · ${lead.source || "CRM lead"}`
     };
@@ -3272,9 +4076,14 @@ export function developmentEmailEntity(user: SessionUser, entityType: Background
   if (entityType === "prospect") {
     const candidate = store.websiteOpportunities.find((item) => item.id === entityId && canSeeOwner(user, item.ownerId, item.teamId));
     if (!candidate) return null;
-    const extractedEmails = (candidate.extractedContacts || []).flatMap((item) => item.emails || []).join(" ");
-    const email = `${candidate.contactInfo} ${candidate.contact} ${extractedEmails}`
-      .match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i)?.[0] || "";
+    const extractedEmails = (candidate.extractedContacts || []).flatMap((item) => item.emails || []);
+    const regexEmails = `${candidate.contactInfo} ${candidate.contact} ${extractedEmails.join(" ")}`
+      .match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) || [];
+    const primary = regexEmails[0] || "";
+    const extraEntries = regexEmails.slice(1).map((email) => ({ email, source: "候选提取" }));
+    const { defaultEmail, candidateEmails } = buildEntityCandidateEmails(
+      store, user.teamId, "prospect_candidate", candidate.id, primary, extraEntries
+    );
     return {
       entityType,
       lead: undefined,
@@ -3283,7 +4092,8 @@ export function developmentEmailEntity(user: SessionUser, entityType: Background
       company: candidate.company,
       companyFullName: candidate.company,
       contactName: candidate.contact || "there",
-      email,
+      email: defaultEmail,
+      candidateEmails,
       country: candidate.country || "",
       context: candidate.business || candidate.description.slice(0, 200) || "product sourcing prospect"
     };
@@ -3292,9 +4102,16 @@ export function developmentEmailEntity(user: SessionUser, entityType: Background
   if (!customer) return null;
   // 客户记录有独立的 email 列，且实测 17/17 有邮箱的客户其 contact 文本里并不含邮箱。
   // 只从文本正则抓 → 这些客户在开发信工作区会全部显示"缺收件邮箱"、发不出去（踩过）。
-  const contactTextEmail = `${customer.documentContact || ""} ${customer.contact || ""}`.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i)?.[0] || "";
+  const contactTextEmails = `${customer.documentContact || ""} ${customer.contact || ""}`.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) || [];
   const emailColumn = (customer.email || "").trim();
-  const email = /^[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}$/i.test(emailColumn) ? emailColumn : contactTextEmail;
+  const primaryEmail = /^[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}$/i.test(emailColumn) ? emailColumn : (contactTextEmails[0] || "");
+  const extraEntries = [
+    ...(customer.extraEmails || []),
+    ...contactTextEmails.map((email) => ({ email, source: "单据联系人" }))
+  ];
+  const { defaultEmail, candidateEmails } = buildEntityCandidateEmails(
+    store, user.teamId, "customer", customer.id, primaryEmail, extraEntries
+  );
   const deals = store.deals.filter((deal) => deal.customerId === customer.id);
   return {
     entityType,
@@ -3303,7 +4120,8 @@ export function developmentEmailEntity(user: SessionUser, entityType: Background
     prospect: undefined,
     company: customer.company,
     contactName: customer.contact || "there",
-    email,
+    email: defaultEmail,
+    candidateEmails,
     country: customer.country || "",
     context: deals[0]?.product || customer.defaultIncoterm || "existing business relationship"
   };

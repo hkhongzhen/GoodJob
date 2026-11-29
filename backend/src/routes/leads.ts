@@ -33,6 +33,8 @@ import {
   findDuplicateLead,
   findWritableCustomer,
   leadWritableSchema,
+  mergeEntityContactEmails,
+  normalizeContactEmailEntries,
   procurementContextForCandidate,
   requestCorrelationId,
   sendOutboundEmailFailure,
@@ -422,7 +424,18 @@ export function registerLeadsRoutes(app: Express) {
       return;
     }
     const previousStage = lead.stage;
-    Object.assign(lead, body);
+    const { website, extraEmails, ...rest } = body;
+    Object.assign(lead, rest);
+    if (extraEmails !== undefined) {
+      lead.extraEmails = normalizeContactEmailEntries(lead.email, extraEmails);
+    } else if (body.email !== undefined && lead.extraEmails?.length) {
+      lead.extraEmails = normalizeContactEmailEntries(lead.email, lead.extraEmails);
+    }
+    if (typeof website === "string" && website.trim()) {
+      lead.sourceUrl = website.trim();
+    } else if (typeof website === "string" && website === "" && body.sourceUrl === undefined) {
+      lead.sourceUrl = "";
+    }
     lead.lastActivityAt = "刚刚";
     if (body.stage && body.stage !== previousStage) {
       store.leadActivities.unshift({
@@ -744,6 +757,11 @@ export function registerLeadsRoutes(app: Express) {
     if (body.customerMode === "existing") {
       customer = findWritableCustomer(req.user!, body.customerId, res) || undefined;
       if (!customer) return;
+      const incomingFromLead = [
+        ...(lead.email ? [{ email: lead.email, name: lead.contact || "", source: "线索转化" }] : []),
+        ...(lead.extraEmails || [])
+      ];
+      if (incomingFromLead.length) mergeEntityContactEmails(customer, incomingFromLead);
     } else {
       customer = {
         id: `c_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -763,6 +781,8 @@ export function registerLeadsRoutes(app: Express) {
         companyFullName: lead.company,
         billingAddress: "",
         email: lead.email,
+        extraEmails: normalizeContactEmailEntries(lead.email, lead.extraEmails),
+        website: lead.sourceUrl || "",
         documentContact: lead.email ? `${lead.contact || "待维护"} / ${lead.email}` : lead.contact || "",
         defaultPortDischarge: "",
         defaultIncoterm: "",

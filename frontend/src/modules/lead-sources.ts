@@ -7,15 +7,15 @@
 import * as XLSX from "xlsx";
 import { type BlockedLeadSource, isLeadSourceAutoSelected, isLeadSourceExecutable } from "../lead-source-selection";
 import {
-  activateNavView, closeModal, confirmAction, createCliAcquireJob, leadFinderJobs, openAiSettings, openModal, renderProspectList,
-  state
+  activateNavView, closeModal, confirmAction, createCliAcquireJob, excludeLeadFinderRows, leadFinderJobs, openAiSettings, openModal, renderProspectList,
+  restoreLeadFinderRows, state
 } from "../prototype-api";
 import { type LeadFinderJob, type LeadProviderStatus, type ProspectRunProcessPhase, type Todo, type WebsiteOpportunity } from "./models";
 import { loadLeadProviders, renderTodos, updateTodoChips } from "./dashboard";
 import {
   currentLeadFinderResultJob, currentLeadFinderResults, formatProspectJoinedAt, leadFinderDuplicateState,
   leadFinderFilteredRows, leadFinderLiveElapsed, leadFinderLookupValue, leadFinderMode, leadFinderScore,
-  normalizeWebsiteLink, prospectResearchRunning, prospectStatusMeta, renderSuperAiDiscoveryOption,
+  normalizeWebsiteLink, prospectResearchRunning, prospectScoreTooltip, prospectStatusMeta, renderSuperAiDiscoveryOption,
   renderSuperMapSearchOption, renderSuperSearchPreview, renderSuperWebSearchOption, renderWebsiteOpportunities,
   researchRunningBadgeHtml, selectedSuperAiDiscoveryProviderIds, selectedSuperMapProviderIds,
   selectedSuperWebProviderIds, superWebProviders, websiteContactDisplay, websiteContactPersonDisplay, websiteDomain
@@ -159,9 +159,10 @@ export function renderLeadSourceChips() {
 
 function leadSourceGroup(provider: LeadProviderStatus) {
   if (provider.accessMode !== "api") return "assisted";
+  if (["hunter", "apollo", "clearout"].includes(provider.id) || provider.category === "email") return "contact_enrich";
   if (provider.capabilities.includes("procurement") || provider.capabilities.includes("business_signal")) return "procurement";
   if (provider.capabilities.includes("maps")) return "maps";
-  if (provider.category === "web" || provider.category === "ai" || provider.category === "email") return "web";
+  if (provider.category === "web" || provider.category === "ai") return "web";
   return "company";
 }
 
@@ -251,6 +252,7 @@ function leadSourceCardsHtml(scope?: AiLeadSourceScope) {
       </div>`;
   };
   const groups = [
+    { id: "contact_enrich", title: "决策人邮箱查找与补全（Hunter / Apollo / Clearout）" },
     { id: "web", title: "Web 搜索" },
     { id: "maps", title: "地图企业" },
     { id: "company", title: "企业核验" },
@@ -461,16 +463,8 @@ function leadSourceTag(item: WebsiteOpportunity) {
 
 const leadFinderPageSize = 10;
 let leadFinderRenderedJobId = "";
-
-function updateLeadFinderSelectionCount() {
-  const count = currentLeadFinderResults().filter((item) => item.selected).length;
-  const label = qs<HTMLElement>("#leadFinderSelectedCount");
-  const bar = qs<HTMLElement>("#leadFinderBulkbar");
-  const syncButton = qs<HTMLButtonElement>("#leadFinderSyncButton");
-  if (label) label.textContent = `已选 ${count} 条`;
-  bar?.classList.toggle("is-empty", count === 0);
-  if (syncButton) syncButton.disabled = count === 0;
-}
+let leadFinderLastFilteredIds: string[] = [];
+let leadFinderLastPageIds: string[] = [];
 
 export function canSelectLeadFinderItem(item: WebsiteOpportunity) {
   return !item.shortlistedAt
@@ -478,9 +472,84 @@ export function canSelectLeadFinderItem(item: WebsiteOpportunity) {
     && leadFinderDuplicateState(item).text === "新候选";
 }
 
+export function canSelectLeadFinderForBulk(item: WebsiteOpportunity) {
+  if (state.leadFinderFilter === "excluded") return item.status === "excluded";
+  return item.status !== "synced" && item.status !== "excluded";
+}
+
+function updateLeadFinderSelectionCount() {
+  const results = currentLeadFinderResults();
+  const isExcludedView = state.leadFinderFilter === "excluded";
+  const selectedRows = results.filter((item) => item.selected && canSelectLeadFinderForBulk(item));
+  const count = selectedRows.length;
+  const shortlistableCount = selectedRows.filter((item) => canSelectLeadFinderItem(item)).length;
+  const selectableFiltered = results.filter((item) => leadFinderLastFilteredIds.includes(item.id) && canSelectLeadFinderForBulk(item));
+  const allFilteredSelected = selectableFiltered.length > 0 && selectableFiltered.every((item) => item.selected);
+  const selectablePage = results.filter((item) => leadFinderLastPageIds.includes(item.id) && canSelectLeadFinderForBulk(item));
+  const pageSelectedCount = selectablePage.filter((item) => item.selected).length;
+
+  const label = qs<HTMLElement>("#leadFinderSelectedCount");
+  const bar = qs<HTMLElement>("#leadFinderBulkbar");
+  const selectAllBtn = qs<HTMLButtonElement>("#leadFinderSelectAllButton");
+  const pageCheck = qs<HTMLInputElement>("#leadFinderSelectPageCheckbox");
+  const syncButton = qs<HTMLButtonElement>("#leadFinderSyncButton");
+  const excludeButton = qs<HTMLButtonElement>("#leadFinderExcludeButton");
+  const restoreButton = qs<HTMLButtonElement>("#leadFinderRestoreButton");
+
+  if (label) label.textContent = `已选 ${count} 条`;
+  bar?.classList.toggle("is-empty", count === 0);
+  if (selectAllBtn) {
+    selectAllBtn.disabled = selectableFiltered.length === 0;
+    selectAllBtn.textContent = allFilteredSelected
+      ? `取消全选 (${selectableFiltered.length})`
+      : selectableFiltered.length
+        ? `一键全选 (${selectableFiltered.length})`
+        : "一键全选";
+  }
+  if (pageCheck) {
+    pageCheck.disabled = selectablePage.length === 0;
+    pageCheck.checked = selectablePage.length > 0 && pageSelectedCount === selectablePage.length;
+    pageCheck.indeterminate = pageSelectedCount > 0 && pageSelectedCount < selectablePage.length;
+  }
+  if (syncButton) {
+    syncButton.hidden = isExcludedView;
+    syncButton.disabled = shortlistableCount === 0;
+  }
+  if (excludeButton) {
+    excludeButton.hidden = isExcludedView;
+    excludeButton.disabled = count === 0;
+    excludeButton.textContent = count > 0 ? `手动去除 (${count})` : "手动去除";
+  }
+  if (restoreButton) {
+    restoreButton.hidden = !isExcludedView;
+    restoreButton.disabled = count === 0;
+    restoreButton.textContent = count > 0 ? `批量恢复 (${count})` : "批量恢复";
+  }
+}
+
+export function toggleSelectAllLeadFinder(scope: "filtered" | "page", forceSelected?: boolean) {
+  const idSet = new Set(scope === "page" ? leadFinderLastPageIds : leadFinderLastFilteredIds);
+  const targets = currentLeadFinderResults().filter((item) => idSet.has(item.id) && canSelectLeadFinderForBulk(item));
+  if (!targets.length) return;
+  const nextSelected = typeof forceSelected === "boolean"
+    ? forceSelected
+    : !targets.every((item) => item.selected);
+  targets.forEach((item) => {
+    item.selected = nextSelected;
+    qsa<HTMLInputElement>(`[data-lead-select][data-lead-select-id="${CSS.escape(item.id)}"]`).forEach((input) => {
+      input.checked = nextSelected;
+    });
+    qsa<HTMLElement>(`[data-lead-id="${CSS.escape(item.id)}"], [data-lead-mobile-id="${CSS.escape(item.id)}"]`).forEach((row) => {
+      row.classList.toggle("is-checked", nextSelected);
+      row.setAttribute("aria-selected", String(nextSelected));
+    });
+  });
+  updateLeadFinderSelectionCount();
+}
+
 function setLeadFinderSelected(id: string, selected: boolean) {
   const item = state.websiteOpportunities.find((row) => row.id === id);
-  if (!item || !canSelectLeadFinderItem(item)) return;
+  if (!item || !canSelectLeadFinderForBulk(item)) return;
   item.selected = selected;
   qsa<HTMLInputElement>(`[data-lead-select][data-lead-select-id="${CSS.escape(id)}"]`).forEach((input) => {
     input.checked = selected;
@@ -495,14 +564,21 @@ function setLeadFinderSelected(id: string, selected: boolean) {
 function leadFinderMobileCard(item: WebsiteOpportunity) {
   const score = leadFinderScore(item);
   const duplicate = leadFinderDuplicateState(item);
-  const disabled = !canSelectLeadFinderItem(item);
+  const disabled = !canSelectLeadFinderForBulk(item);
   const status = prospectStatusMeta(item);
   const contactDisplay = websiteContactDisplay(item);
   const contactPerson = websiteContactPersonDisplay(item);
-  const displayStatus = item.shortlistedAt
-    ? { label: "已入搜客清单", tone: "green" }
-    : status;
+  const displayStatus = item.status === "excluded"
+    ? { label: "已去除", tone: "gray" }
+    : item.shortlistedAt
+      ? { label: "已入搜客清单", tone: "green" }
+      : status;
   const reportMeta = leadSearchReportMeta(item);
+  const rowActionBtn = item.status === "excluded"
+    ? `<button class="btn tiny" type="button" data-lead-restore="${escapeHtml(item.id)}">恢复</button>`
+    : item.status !== "synced"
+      ? `<button class="btn tiny danger subtle" type="button" data-lead-exclude="${escapeHtml(item.id)}">去除</button>`
+      : "";
   return `
     <article class="lead-mobile-card ${item.selected ? "is-checked" : ""}" data-lead-mobile-id="${escapeHtml(item.id)}" aria-selected="${item.selected ? "true" : "false"}">
       <div class="lead-mobile-card-head">
@@ -515,7 +591,7 @@ function leadFinderMobileCard(item: WebsiteOpportunity) {
         <div><span>联系方式</span>${leadFinderLookupValue(item, contactDisplay, "联系方式")}</div>
       </div>
       <button class="lead-mobile-report is-${escapeHtml(reportMeta.tone)}" type="button" data-lead-report-open="${escapeHtml(item.id)}">${escapeHtml(reportMeta.authenticityLabel)} · ${escapeHtml(reportMeta.checkedCount)} 源 · ${escapeHtml(reportMeta.contactText)}</button>
-      <div class="lead-mobile-meta">${leadSourceTag(item)}<span>${escapeHtml(displayStatus.label)}</span><span>${escapeHtml(duplicate.text)}</span>${prospectResearchRunning(item) ? researchRunningBadgeHtml() : ""}</div>
+      <div class="lead-mobile-meta">${leadSourceTag(item)}<span>${escapeHtml(displayStatus.label)}</span><span>${escapeHtml(duplicate.text)}</span>${prospectResearchRunning(item) ? researchRunningBadgeHtml() : ""}${rowActionBtn}</div>
     </article>
   `;
 }
@@ -1001,7 +1077,7 @@ export function renderLeadFinder(opportunities = state.websiteOpportunities) {
   }
   opportunities = currentLeadFinderResults(opportunities);
   opportunities.forEach((item) => {
-    if (item.selected && !canSelectLeadFinderItem(item)) item.selected = false;
+    if (item.selected && !canSelectLeadFinderForBulk(item)) item.selected = false;
   });
   const ready = Boolean(state.aiConfig?.enabled && state.aiConfig?.hasApiKey && state.aiConfig?.useLeadFinder);
   const sortedAll = [...opportunities].sort((a, b) => {
@@ -1014,17 +1090,23 @@ export function renderLeadFinder(opportunities = state.websiteOpportunities) {
     if (Number.isFinite(createdDiff) && createdDiff !== 0) return createdDiff;
     return leadFinderScore(b) - leadFinderScore(a);
   });
+  const activeAll = sortedAll.filter((item) => item.status !== "excluded");
+  const excludedCount = sortedAll.length - activeAll.length;
+  const excludedTabCount = qs<HTMLElement>("#leadFinderExcludedTabCount");
+  if (excludedTabCount) excludedTabCount.textContent = String(excludedCount);
   const sorted = leadFinderFilteredRows(sortedAll);
   const pageCount = Math.max(1, Math.ceil(sorted.length / leadFinderPageSize));
   state.leadFinderPage = Math.min(Math.max(1, state.leadFinderPage), pageCount);
   const pageStart = (state.leadFinderPage - 1) * leadFinderPageSize;
   const pageRows = sorted.slice(pageStart, pageStart + leadFinderPageSize);
+  leadFinderLastFilteredIds = sorted.map((item) => item.id);
+  leadFinderLastPageIds = pageRows.map((item) => item.id);
   if (!state.selectedLeadFinderId || !sortedAll.some((item) => item.id === state.selectedLeadFinderId)) {
-    state.selectedLeadFinderId = sortedAll[0]?.id || null;
+    state.selectedLeadFinderId = activeAll[0]?.id || sortedAll[0]?.id || null;
   }
-  if (total) total.textContent = String(sortedAll.length);
-  if (pending) pending.textContent = String(sortedAll.filter((item) => !item.shortlistedAt).length);
-  if (synced) synced.textContent = String(sortedAll.filter((item) => Boolean(item.shortlistedAt)).length);
+  if (total) total.textContent = String(activeAll.length);
+  if (pending) pending.textContent = String(activeAll.filter((item) => !item.shortlistedAt).length);
+  if (synced) synced.textContent = String(activeAll.filter((item) => Boolean(item.shortlistedAt)).length);
   if (aiState) aiState.textContent = ready ? "AI" : "规则";
   if (aiSub) aiSub.textContent = ready ? `${state.aiConfig?.model || "已配置"} 可用于授权来源归纳` : "未启用 AI 时使用授权来源字段归纳";
   [aiBadge, sourceAiBadge].forEach((node) => {
@@ -1048,11 +1130,13 @@ export function renderLeadFinder(opportunities = state.websiteOpportunities) {
   rows.innerHTML = pageRows.length ? pageRows.map((item) => {
     const score = leadFinderScore(item);
     const duplicate = leadFinderDuplicateState(item);
-    const disabled = !canSelectLeadFinderItem(item);
+    const disabled = !canSelectLeadFinderForBulk(item);
     const status = prospectStatusMeta(item);
-    const displayStatus = item.shortlistedAt
-      ? { label: "已入搜客清单", tone: "green" }
-      : status;
+    const displayStatus = item.status === "excluded"
+      ? { label: "已去除", tone: "gray" }
+      : item.shortlistedAt
+        ? { label: "已入搜客清单", tone: "green" }
+        : status;
     const verificationText = item.verificationReport?.level && item.verificationReport.level !== "L0"
       ? item.verificationReport.levelLabel
       : item.websiteProbeAttempts?.some((attempt) => attempt.status === "running" || attempt.status === "queued")
@@ -1061,6 +1145,11 @@ export function renderLeadFinder(opportunities = state.websiteOpportunities) {
     const parseMode = item.parseMode === "reference" ? "链接导入" : item.parseMode === "ai" ? "AI 归纳" : "规则归纳";
     const contactDisplay = websiteContactDisplay(item);
     const contactPerson = websiteContactPersonDisplay(item);
+    const rowRemoveBtn = item.status === "excluded"
+      ? `<button class="btn lead-row-research-btn" type="button" data-lead-restore="${escapeHtml(item.id)}" title="恢复到候选池">恢复</button>`
+      : item.status !== "synced"
+        ? `<button class="btn danger subtle lead-row-research-btn" type="button" data-lead-exclude="${escapeHtml(item.id)}" title="手动去除该候选（可在「已去除」中恢复）">去除</button>`
+        : "";
     return `
       <tr data-lead-id="${escapeHtml(item.id)}" class="${item.selected ? "is-checked" : ""}" aria-selected="${item.selected ? "true" : "false"}">
         <td class="lead-candidate-pick"><input type="checkbox" data-lead-select data-lead-select-id="${escapeHtml(item.id)}" ${item.selected ? "checked" : ""} ${disabled ? "disabled" : ""} aria-label="选择 ${escapeHtml(item.company)}"></td>
@@ -1080,8 +1169,8 @@ export function renderLeadFinder(opportunities = state.websiteOpportunities) {
         <td>${renderLeadSearchReportCell(item)}</td>
         <td><div class="lead-candidate-contact">${leadFinderLookupValue(item, contactPerson, "联系人")}<span>${escapeHtml(contactPerson.detail)}</span></div><input type="hidden" data-lead-field="contact" value="${escapeHtml(item.contact)}"></td>
         <td><div class="lead-candidate-contact">${leadFinderLookupValue(item, contactDisplay, "联系方式")}<span>${escapeHtml(contactDisplay.detail)}</span></div><input type="hidden" data-lead-field="contactInfo" value="${escapeHtml(item.contactInfo)}"></td>
-        <td><div class="lead-candidate-score"><strong>${score}</strong><span>综合评分</span><small>${escapeHtml(verificationText)}</small></div></td>
-        <td><div class="lead-candidate-state"><b class="is-${escapeHtml(displayStatus.tone || "neutral")}">${escapeHtml(displayStatus.label)}</b><span>${escapeHtml(duplicate.text)}</span>${prospectResearchRunning(item) ? researchRunningBadgeHtml() : ""}</div><button class="btn lead-row-research-btn" type="button" data-lead-research="${escapeHtml(item.id)}" title="使用本机 CLI 对该候选执行 AI 背调">CLI 背调</button></td>
+        <td><div class="lead-candidate-score" title="${escapeHtml(prospectScoreTooltip(item))}"><strong>${score}</strong><span>综合评分</span><small>${escapeHtml(verificationText)}</small></div></td>
+        <td><div class="lead-candidate-state"><b class="is-${escapeHtml(displayStatus.tone || "neutral")}">${escapeHtml(displayStatus.label)}</b><span>${escapeHtml(item.status === "excluded" ? (item.excludedReason || "人工去除") : duplicate.text)}</span>${prospectResearchRunning(item) ? researchRunningBadgeHtml() : ""}</div><div style="display:flex;gap:4px;flex-wrap:wrap">${item.status === "excluded" ? "" : `<button class="btn lead-row-research-btn" type="button" data-lead-research="${escapeHtml(item.id)}" title="使用本机 CLI 对该候选执行 AI 背调">CLI 背调</button>`}${rowRemoveBtn}</div></td>
       </tr>
     `;
   }).join("") : `<tr><td colspan="9" class="empty-cell">${emptyResult}</td></tr>`;
@@ -1118,6 +1207,19 @@ export function renderLeadFinder(opportunities = state.websiteOpportunities) {
         row.id === button.dataset.leadResearch
       );
       if (item) openLeadCandidateResearch(item);
+    });
+  });
+  // 行内「手动去除」与「恢复」
+  qsa<HTMLButtonElement>("[data-lead-exclude]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const id = button.dataset.leadExclude || "";
+      if (id) void excludeLeadFinderRows(button, [id], { skipConfirm: true });
+    });
+  });
+  qsa<HTMLButtonElement>("[data-lead-restore]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const id = button.dataset.leadRestore || "";
+      if (id) void restoreLeadFinderRows(button, [id]);
     });
   });
   qsa<HTMLButtonElement>("[data-lead-lookup-reason]").forEach((button) => {

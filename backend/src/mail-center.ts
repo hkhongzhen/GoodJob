@@ -621,25 +621,59 @@ type ContactIndex = {
   byDomain: Map<string, ContactIndexEntry | null>;
 };
 
+type ContactIndexInput = {
+  id: string;
+  company: string;
+  email?: string;
+  extraEmails?: Array<{ email?: string } | string>;
+  website?: string;
+  sourceUrl?: string;
+};
+
+function domainFromWebsite(raw?: string): string {
+  const text = String(raw || "").trim();
+  if (!text) return "";
+  try {
+    const url = /^https?:\/\//iu.test(text) ? text : `https://${text}`;
+    const host = new URL(url).hostname.toLowerCase().replace(/^www\./, "");
+    return host.includes(".") ? host : "";
+  } catch {
+    return "";
+  }
+}
+
 /** 构建团队内的邮箱 → 客户/线索索引；同域名多主体时置 null（不做模糊关联）。 */
 export function buildContactIndex(
-  customers: Array<{ id: string; company: string; email: string }>,
-  leads: Array<{ id: string; company: string; email: string }>
+  customers: ContactIndexInput[],
+  leads: ContactIndexInput[]
 ): ContactIndex {
   const byEmail = new Map<string, ContactIndexEntry>();
   const domains = new Map<string, ContactIndexEntry | null>();
-  const push = (entityType: "customer" | "lead", entityId: string, company: string, email: string) => {
+  const pushDomain = (entityType: "customer" | "lead", entityId: string, company: string, domain: string) => {
+    const clean = domain.trim().toLowerCase().replace(/^www\./, "");
+    if (!clean || !clean.includes(".")) return;
+    const existing = domains.get(clean);
+    if (existing === undefined) domains.set(clean, { entityType, entityId, company });
+    else if (existing && existing.entityId !== entityId) domains.set(clean, null);
+  };
+  const pushEmail = (entityType: "customer" | "lead", entityId: string, company: string, email: string) => {
     const address = normalizeAddress(email);
     if (!address || !address.includes("@")) return;
     if (!byEmail.has(address)) byEmail.set(address, { entityType, entityId, company });
     const domain = addressDomain(address);
-    if (!domain) return;
-    const existing = domains.get(domain);
-    if (existing === undefined) domains.set(domain, { entityType, entityId, company });
-    else if (existing && existing.entityId !== entityId) domains.set(domain, null);
+    if (domain) pushDomain(entityType, entityId, company, domain);
   };
-  for (const customer of customers) push("customer", customer.id, customer.company, customer.email || "");
-  for (const lead of leads) push("lead", lead.id, lead.company, lead.email || "");
+  const pushEntity = (entityType: "customer" | "lead", item: ContactIndexInput) => {
+    if (item.email) pushEmail(entityType, item.id, item.company, item.email);
+    for (const extra of item.extraEmails || []) {
+      const addr = typeof extra === "string" ? extra : String(extra?.email || "");
+      if (addr) pushEmail(entityType, item.id, item.company, addr);
+    }
+    const siteDomain = domainFromWebsite(item.website || item.sourceUrl);
+    if (siteDomain) pushDomain(entityType, item.id, item.company, siteDomain);
+  };
+  for (const customer of customers) pushEntity("customer", customer);
+  for (const lead of leads) pushEntity("lead", lead);
   return { byEmail, byDomain: domains };
 }
 
@@ -1661,21 +1695,37 @@ export class MailCenterSyncService {
 
   private async loadContacts(teamId: string) {
     const [customerRows] = await this.pool.query(
-      "SELECT id, company, email FROM customers WHERE team_id = ?",
+      "SELECT id, company, email, extra_emails_json, website FROM customers WHERE team_id = ?",
       [teamId]
     );
     const [leadRows] = await this.pool.query(
-      "SELECT id, company, email FROM leads WHERE team_id = ?",
+      "SELECT id, company, email, extra_emails_json, source_url FROM leads WHERE team_id = ?",
       [teamId]
     );
-    const map = (rows: Record<string, unknown>[]) => rows.map((row) => ({
-      id: String(row.id || ""),
-      company: String(row.company || ""),
-      email: String(row.email || "")
-    }));
+    const parseExtras = (raw: unknown): Array<{ email?: string } | string> => {
+      if (!raw) return [];
+      try {
+        const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    };
     return buildContactIndex(
-      map(customerRows as Record<string, unknown>[]),
-      map(leadRows as Record<string, unknown>[])
+      (customerRows as Record<string, unknown>[]).map((row) => ({
+        id: String(row.id || ""),
+        company: String(row.company || ""),
+        email: String(row.email || ""),
+        extraEmails: parseExtras(row.extra_emails_json),
+        website: String(row.website || "")
+      })),
+      (leadRows as Record<string, unknown>[]).map((row) => ({
+        id: String(row.id || ""),
+        company: String(row.company || ""),
+        email: String(row.email || ""),
+        extraEmails: parseExtras(row.extra_emails_json),
+        sourceUrl: String(row.source_url || "")
+      }))
     );
   }
 

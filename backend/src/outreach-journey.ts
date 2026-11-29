@@ -746,6 +746,58 @@ export class MysqlBackgroundResearchRepository {
     );
     return rows.map(rowToRecord);
   }
+
+  /**
+   * 按团队批量读取某类实体（如 prospect）最近一次背调的轻量评分摘要，
+   * 供候选池 / 搜客清单一次性同步统一评分，不拉大段 payload_json。
+   */
+  async latestScoreMap(teamId: string, entityType: string): Promise<Map<string, {
+    score: number;
+    verdict: string;
+    engine: string;
+    sourcesCount: number;
+    crmOnly: boolean;
+    completedAt: string;
+  }>> {
+    const [rows] = await this.pool.query<Array<RowDataPacket & {
+      entity_id: string;
+      score: number;
+      verdict: string;
+      engine: string;
+      crm_only: number;
+      sources_count: number | null;
+      created_at: Date | string;
+    }>>(
+      `SELECT entity_id, score, verdict, engine, crm_only,
+              COALESCE(JSON_LENGTH(JSON_EXTRACT(payload_json, '$.sources')), 0) AS sources_count,
+              created_at
+         FROM background_research_records
+        WHERE team_id = ? AND entity_type = ?
+        ORDER BY created_at DESC
+        LIMIT 500`,
+      [teamId, entityType]
+    );
+    const map = new Map<string, {
+      score: number;
+      verdict: string;
+      engine: string;
+      sourcesCount: number;
+      crmOnly: boolean;
+      completedAt: string;
+    }>();
+    for (const row of rows) {
+      if (!row.entity_id || map.has(row.entity_id)) continue;
+      map.set(row.entity_id, {
+        score: Math.max(0, Math.min(100, Math.round(Number(row.score || 0)))),
+        verdict: String(row.verdict || ""),
+        engine: String(row.engine || ""),
+        sourcesCount: Math.max(0, Number(row.sources_count || 0)),
+        crmOnly: Boolean(row.crm_only),
+        completedAt: toIso(row.created_at)
+      });
+    }
+    return map;
+  }
 }
 
 let backgroundResearchRepository: MysqlBackgroundResearchRepository | null = null;

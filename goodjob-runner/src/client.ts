@@ -27,8 +27,11 @@ export class GoodJobRunnerClient {
     return this.request<{ runner: { id: string; displayName: string }; token: string }>("/api/integrations/runner-agent/pair", input, false);
   }
 
-  async claim() {
-    const result = await this.request<{ claim: RunnerClaim | null }>("/api/integrations/runner-agent/claim", {});
+  async claim(maxConcurrency?: number) {
+    const payload = typeof maxConcurrency === "number" && Number.isFinite(maxConcurrency) && maxConcurrency >= 1
+      ? { maxConcurrency: Math.max(1, Math.min(5, Math.floor(maxConcurrency))) }
+      : {};
+    const result = await this.request<{ claim: RunnerClaim | null }>("/api/integrations/runner-agent/claim", payload);
     return result.claim;
   }
 

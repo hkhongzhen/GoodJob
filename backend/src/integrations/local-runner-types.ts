@@ -97,3 +97,24 @@ export interface LocalRunnerClaim {
   task: LocalRunnerTask;
   leaseToken: string;
 }
+
+/**
+ * 单个任务在 Runner 队列中的实时位置与前方耗时（供前端展示「排队第 N 位，前方任务已运行 X 秒」）。
+ */
+export interface LocalRunnerTaskQueueStatus {
+  taskId: string;
+  runnerId: string;
+  taskStatus: LocalRunnerTaskStatus;
+  /** 1-based 排队位置；若任务已在执行或已结束则为 0 */
+  queuePosition: number;
+  /** 当前该 Runner 排队中的总任务数 */
+  queuedTotal: number;
+  /** 当前该 Runner 正在执行的任务数 */
+  runningCount: number;
+  /** 前方最早正在执行的任务已运行秒数（没有正在执行任务时为 0） */
+  aheadElapsedSeconds: number;
+  /** 本任务已等待（queued）或已执行（running）的秒数 */
+  elapsedSeconds: number;
+  /** Runner 当前是否在线 */
+  runnerOnline: boolean;
+}

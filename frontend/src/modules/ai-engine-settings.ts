@@ -6,8 +6,8 @@
  */
 import { teamSystemSettings, teamSystemSettingsCanManage, tradeDocumentOcrProvider } from "../prototype-api";
 import {
-  type AiEngineCliModelOption, type AiEngineJobView, type AiEngineRunnerSummary, type Customer,
-  type EmailEngineSource, type ResearchEngineSource, type TeamAiEngineSettings
+  type AiEngineCliModelOption, type AiEngineJobView, type AiEngineRunnerSummary, type CliResearchMode, type Customer,
+  type EmailEngineSource, type EngineCliQueueStatus, type ResearchEngineSource, type TeamAiEngineSettings
 } from "./models";
 import { customerContactDetails } from "./customers";
 import { escapeHtml, qs, qsa } from "./shared";
@@ -21,7 +21,7 @@ let aiEngineSettings: TeamAiEngineSettings = {
   teamId: "", researchSource: "ai", emailSource: "ai", cliAdapter: "workbuddy",
   cliModel: "deepseek-v4.1-flash", cliEffort: "", codexModel: "gpt-5.6-sol", codexEffort: "",
   claudeModel: "sonnet", claudeEffort: "",
-  cliWorkspace: "", cliTimeoutSeconds: 900, runnerId: "", updatedBy: "", updatedAt: ""
+  cliWorkspace: "", cliTimeoutSeconds: 900, cliResearchMode: "fast", runnerId: "", updatedBy: "", updatedAt: ""
 };
 let aiEngineRunners: AiEngineRunnerSummary[] = [];
 let aiEngineCliModels: AiEngineCliModelOption[] = [];
@@ -162,6 +162,8 @@ export function renderAiEngineSettings() {
   }
   const workspace = qs<HTMLInputElement>("#aiEngineCliWorkspace");
   if (workspace) workspace.value = aiEngineSettings.cliWorkspace || "";
+  const researchMode = qs<HTMLSelectElement>("#aiEngineCliResearchMode");
+  if (researchMode) researchMode.value = aiEngineSettings.cliResearchMode || "fast";
   const timeout = qs<HTMLInputElement>("#aiEngineCliTimeout");
   if (timeout) timeout.value = String(Math.round((aiEngineSettings.cliTimeoutSeconds || 900) / 60));
   const runner = qs<HTMLSelectElement>("#aiEngineRunner");
@@ -175,7 +177,7 @@ export function renderAiEngineSettings() {
   }
   renderAiEngineCliStatus(aiEngineSettings.cliAdapter);
   const disable = !canManageAiEngineSettings;
-  ["#aiEngineResearchSource", "#aiEngineEmailSource", "#aiEngineCliAdapter", "#aiEngineCliModel", "#aiEngineCliEffort", "#aiEngineCliWorkspace", "#aiEngineCliTimeout", "#aiEngineRunner", "#aiEngineSaveButton"]
+  ["#aiEngineResearchSource", "#aiEngineEmailSource", "#aiEngineCliAdapter", "#aiEngineCliModel", "#aiEngineCliEffort", "#aiEngineCliResearchMode", "#aiEngineCliWorkspace", "#aiEngineCliTimeout", "#aiEngineRunner", "#aiEngineSaveButton"]
     .forEach((selector) => { const node = qs<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>(selector); if (node) node.disabled = disable; });
 }
 
@@ -295,6 +297,7 @@ export async function saveAiEngineSettings(button?: HTMLButtonElement) {
     claudeEffort: aiEngineCliDrafts.claude?.effort ?? aiEngineSettings.claudeEffort ?? "",
     cliWorkspace: qs<HTMLInputElement>("#aiEngineCliWorkspace")?.value.trim() || "",
     cliTimeoutSeconds: Math.max(1, Math.round(Number(qs<HTMLInputElement>("#aiEngineCliTimeout")?.value || "15") || 15)) * 60,
+    cliResearchMode: (qs<HTMLSelectElement>("#aiEngineCliResearchMode")?.value || aiEngineSettings.cliResearchMode || "fast") as CliResearchMode,
     runnerId: qs<HTMLSelectElement>("#aiEngineRunner")?.value || ""
   };
   try {
@@ -345,12 +348,53 @@ const CLI_WAIT_COPY: Record<"search" | "research" | "email" | "tender", string[]
 };
 
 const cliWaitTimers = new Map<string, number>();
+const cliWaitQueueSnapshots = new Map<string, { queue: EngineCliQueueStatus; receivedAt: number }>();
+
+function formatLiveCliQueueText(queue: EngineCliQueueStatus, driftSeconds: number): string {
+  const drift = Math.max(0, driftSeconds);
+  if (queue.status === "queued") {
+    const pos = Math.max(1, queue.queuePosition || 1);
+    if (!queue.runnerOnline) {
+      return `本机 Runner 当前离线，已排队第 ${pos} 位，上线后自动执行`;
+    }
+    if (queue.runningCount > 0) {
+      const ahead = queue.aheadElapsedSeconds + drift;
+      return queue.runningCount > 1
+        ? `排队第 ${pos} 位，前方 ${queue.runningCount} 个任务正在执行（最早已运行 ${ahead} 秒）`
+        : `排队第 ${pos} 位，前方任务已运行 ${ahead} 秒`;
+    }
+    return `排队第 ${pos} 位，等待本机 Runner 领取（已等待 ${queue.elapsedSeconds + drift} 秒）`;
+  }
+  if (queue.status === "running" || queue.status === "cancelling") {
+    return `本机 CLI 正在执行，已运行 ${queue.elapsedSeconds + drift} 秒`;
+  }
+  return queue.label || "";
+}
+
+function renderCliWaitQueueNodes(kind: string) {
+  const entry = cliWaitQueueSnapshots.get(kind);
+  const text = entry ? formatLiveCliQueueText(entry.queue, Math.floor((Date.now() - entry.receivedAt) / 1000)) : "";
+  qsa<HTMLElement>(`.cli-wait[data-cli-wait="${kind}"] .cli-wait-queue`).forEach((node) => {
+    node.textContent = text;
+    node.toggleAttribute("hidden", !text);
+  });
+}
+
+export function updateCliWaitQueueStatus(kind: keyof typeof CLI_WAIT_COPY, queue: EngineCliQueueStatus | null | undefined): void {
+  if (!queue || (!queue.label && queue.status !== "queued" && queue.status !== "running")) {
+    cliWaitQueueSnapshots.delete(kind);
+  } else {
+    cliWaitQueueSnapshots.set(kind, { queue, receivedAt: Date.now() });
+  }
+  renderCliWaitQueueNodes(kind);
+}
 
 export function cliWaitPanelHtml(kind: keyof typeof CLI_WAIT_COPY, engineLabel = "本机 CLI"): string {
   return `<div class="cli-wait" data-cli-wait="${kind}" role="status" aria-live="polite">
     <span class="cli-wait-orbit" aria-hidden="true"><i></i><i></i><i></i></span>
     <span class="cli-wait-text">
       <b class="cli-wait-msg">${escapeHtml(CLI_WAIT_COPY[kind][0])}</b>
+      <b class="cli-wait-queue" style="display:block;font-size:12.5px;color:#1d4ed8;margin-top:2px" hidden></b>
       <b class="cli-wait-found" hidden></b>
       <small>已等待 <em class="cli-wait-elapsed">0</em> 秒 · ${escapeHtml(engineLabel)} · 期间可切换其他页面，完成后结果会自动刷新</small>
     </span>
@@ -358,7 +402,10 @@ export function cliWaitPanelHtml(kind: keyof typeof CLI_WAIT_COPY, engineLabel =
 }
 
 export function startCliWaitTicker(kind: keyof typeof CLI_WAIT_COPY): void {
-  if (cliWaitTimers.has(kind)) return;
+  if (cliWaitTimers.has(kind)) {
+    renderCliWaitQueueNodes(kind);
+    return;
+  }
   const startedAt = Date.now();
   const tick = () => {
     // 面板已随页面刷新消失 → 自行收尾，避免空转
@@ -370,6 +417,7 @@ export function startCliWaitTicker(kind: keyof typeof CLI_WAIT_COPY): void {
     qsa<HTMLElement>(`.cli-wait[data-cli-wait="${kind}"] .cli-wait-elapsed`).forEach((node) => {
       node.textContent = String(elapsed);
     });
+    renderCliWaitQueueNodes(kind);
     // 文案按已等待时长轮换（每 3.6 秒一条，循环播放），换文案时重触发入场动画
     const copy = CLI_WAIT_COPY[kind];
     const message = copy[Math.floor(elapsed / 3.6) % copy.length];
@@ -390,21 +438,34 @@ export function stopCliWaitTicker(kind: keyof typeof CLI_WAIT_COPY): void {
   const timer = cliWaitTimers.get(kind);
   if (timer) window.clearInterval(timer);
   cliWaitTimers.delete(kind);
+  cliWaitQueueSnapshots.delete(kind);
 }
 
 /**
  * 等一次引擎作业出结果。
- * 后端在同一个请求内会先等一小段，没等到就回 202；这里按作业号轮询到终态。
+ * 后端在同一个请求内会先等一小段，没等到就回 202；这里按作业号轮询到终态，并实时刷新排队位置与前方耗时。
  */
-export async function awaitAiEngineJob(job: AiEngineJobView, onTick?: (job: AiEngineJobView) => void): Promise<Record<string, unknown>> {
+export async function awaitAiEngineJob(
+  job: AiEngineJobView,
+  onTick?: (job: AiEngineJobView, queue?: EngineCliQueueStatus | null) => void,
+  initialQueue?: EngineCliQueueStatus | null
+): Promise<Record<string, unknown>> {
   const deadline = Date.now() + 30 * 60_000;
   let current = job;
+  const waitKind = (job.kind in CLI_WAIT_COPY ? job.kind : "research") as keyof typeof CLI_WAIT_COPY;
+  if (initialQueue) updateCliWaitQueueStatus(waitKind, initialQueue);
   while (Date.now() < deadline) {
-    const result = await api<{ engineJob: AiEngineJobView; pending: boolean; payload: Record<string, unknown> | null }>(
+    const result = await api<{
+      engineJob: AiEngineJobView;
+      pending: boolean;
+      payload: Record<string, unknown> | null;
+      queue?: EngineCliQueueStatus | null;
+    }>(
       `/api/ai-engine/jobs/${encodeURIComponent(current.id)}`
     );
     current = result.engineJob || current;
-    onTick?.(current);
+    updateCliWaitQueueStatus(waitKind, result.pending ? (result.queue || null) : null);
+    onTick?.(current, result.queue || null);
     if (!result.pending) {
       if (result.payload) return result.payload;
       throw new Error(current.errorMessage || "本机 CLI 执行失败，请到集成中心查看任务日志");

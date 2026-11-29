@@ -1466,8 +1466,8 @@ export function registerMailRoutes(app: Express) {
     // 不做域名猜测 —— 同域多主体的场景下猜错会把两家客户串成一条线。
     if (!entity && counterpart) {
       const hit = buildContactIndex(
-        store.customers.map((row) => ({ id: row.id, company: row.company, email: row.email || "" })),
-        store.leads.map((row) => ({ id: row.id, company: row.company, email: row.email || "" }))
+        store.customers.map((row) => ({ id: row.id, company: row.company, email: row.email || "", extraEmails: row.extraEmails, website: row.website })),
+        store.leads.map((row) => ({ id: row.id, company: row.company, email: row.email || "", extraEmails: row.extraEmails, sourceUrl: row.sourceUrl }))
       ).byEmail.get(counterpart);
       if (hit) {
         const found = mailCenterEntity(req, hit.entityType, hit.entityId);
@@ -1947,6 +1947,7 @@ export function registerMailRoutes(app: Express) {
         recipientCompany: entity.company,
         recipientName: entity.contactName,
         to: entity.email,
+        candidateEmails: entity.candidateEmails || [],
         subject: finalSubject,
         body: finalBody,
         from: user.outboundEmail || "",

@@ -7,6 +7,7 @@ import { executeClaudeTask, claudeProcessEnvironment, resolveClaudeBinary } from
 import { executeWorkbuddyTask, resolveWorkbuddyBinary, workbuddyProcessEnvironment } from "./workbuddy-adapter.js";
 import { isBrowserCdpReady, isBrowserServiceReachable, tryStartBrowserService } from "./browser-service.js";
 import { GoodJobRunnerClient } from "./client.js";
+import { resolveRunnerConcurrency } from "./config.js";
 import type { RunnerConfig, RunnerIdentity, TaskEventInput } from "./types.js";
 
 const execFileAsync = promisify(execFile);
@@ -277,7 +278,18 @@ export function cachedRunnerIdentity(workspaces: string[]): RunnerIdentity | nul
   return identitySnapshot && identitySnapshot.key === key ? identitySnapshot.identity : null;
 }
 
-const sleep = (milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+const sleep = (milliseconds: number, signal?: AbortSignal) => new Promise<void>((resolve) => {
+  if (signal?.aborted) { resolve(); return; }
+  const timer = setTimeout(() => {
+    signal?.removeEventListener("abort", onAbort);
+    resolve();
+  }, milliseconds);
+  const onAbort = () => {
+    clearTimeout(timer);
+    resolve();
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+});
 
 function eventPublisher(client: GoodJobRunnerClient, taskId: string, leaseToken: string) {
   let pending: TaskEventInput[] = [];
@@ -308,9 +320,14 @@ function eventPublisher(client: GoodJobRunnerClient, taskId: string, leaseToken:
   };
 }
 
-export async function runOneClaim(config: RunnerConfig, outerSignal?: AbortSignal, browserMcpUrl = "") {
+export async function runOneClaim(
+  config: RunnerConfig,
+  outerSignal?: AbortSignal,
+  browserMcpUrl = "",
+  maxConcurrency = 1
+) {
   const client = new GoodJobRunnerClient({ serverUrl: config.serverUrl, token: config.token });
-  const claim = await client.claim();
+  const claim = await client.claim(maxConcurrency);
   if (!claim) return false;
 
   const controller = new AbortController();
@@ -360,61 +377,89 @@ export async function runOneClaim(config: RunnerConfig, outerSignal?: AbortSigna
   return true;
 }
 
-export async function startRunner(config: RunnerConfig, signal: AbortSignal) {
+export interface StartRunnerOptions {
+  /** 最大并发执行任务数（1-5）；未传时读 GOODJOB_RUNNER_CONCURRENCY → config.concurrency → 默认 2 */
+  concurrency?: number;
+  /** 无任务时的轮询间隔（毫秒，默认 2000） */
+  pollIntervalMs?: number;
+  /** 可选自定义执行器（仅用于自动化测试） */
+  runClaim?: (config: RunnerConfig, signal: AbortSignal, browserMcpUrl: string, maxConcurrency: number) => Promise<boolean>;
+}
+
+export async function startRunner(config: RunnerConfig, signal: AbortSignal, options: StartRunnerOptions = {}) {
   const client = new GoodJobRunnerClient({ serverUrl: config.serverUrl, token: config.token });
+  const concurrency = resolveRunnerConcurrency(config, options.concurrency);
+  const pollIntervalMs = Math.max(50, options.pollIntervalMs ?? 2_000);
+  const claimExecutor = options.runClaim ?? runOneClaim;
   // 独立浏览器只在有 Codex 能力时才可能需要；纯 WorkBuddy CLI 的 Runner 不启动它，避免缺依赖时起不来。
   // ⚠️ 它**不是** Runner 的存活前提：起不来（端口被别的 Runner 占了最常见）只降级 + 上报，
   //    绝不能退出进程——否则 CRM 侧心跳还没过期，机器看着"在线"，任务却永远没人领。
   const identity = await runnerIdentity(config.workspaces);
   let browserService: Awaited<ReturnType<typeof tryStartBrowserService>>["service"] = null;
   let browserError = "";
-  if (identity.capabilities.includes("codex")) {
+  const disableBrowser = ["1", "true", "yes"].includes(String(process.env.GOODJOB_RUNNER_DISABLE_BROWSER || "").trim().toLowerCase());
+  if (!disableBrowser && identity.capabilities.includes("codex")) {
     const started = await tryStartBrowserService();
     browserService = started.service;
     browserError = started.error;
     if (browserService) console.log(`[GoodJob Runner] 独立浏览器已就绪：${browserService.configuration.url}`);
     else console.error(`[GoodJob Runner] 独立浏览器不可用，Runner 继续运行（浏览器类任务会缺少受控浏览器）：${browserError}`);
   }
-  let lastHeartbeat = 0;
-  let lastBrowserHealth = 0;
-  let failures = 0;
-  try {
+  console.log(`[GoodJob Runner] 并发模式已就绪：最多同时执行 ${concurrency} 个 CLI 任务`);
+
+  const heartbeatLoop = async () => {
+    let failures = 0;
     while (!signal.aborted) {
-      if (browserService && Date.now() - lastBrowserHealth > 10_000) {
+      if (browserService) {
         const [mcpReady, chromeReady] = await Promise.all([
           isBrowserServiceReachable(browserService.configuration),
           isBrowserCdpReady(browserService.configuration)
         ]);
         if (!mcpReady || !chromeReady) {
-          // 浏览器挂了只回收浏览器，Runner 本体继续跑：workbuddy 任务完全不受影响
           browserError = "独立浏览器服务已停止";
           await browserService.stop().catch(() => undefined);
           browserService = null;
           console.error("[GoodJob Runner] 独立浏览器已停止，Runner 继续运行（浏览器类任务会缺少受控浏览器）");
-        } else {
-          lastBrowserHealth = Date.now();
         }
       }
       try {
-        if (Date.now() - lastHeartbeat > 10_000) {
-          // 心跳必须"零等待"：只读最近一次探测快照，CLI 探测在后台按 TTL 进行。
-          // （旧写法 `await runnerIdentity()` 会在探测变慢时把心跳拖过 CRM 的 30s 在线窗口 → 被判离线。）
-          // 还没有任何快照（进程刚起来）时才等一次。
-          const identity = cachedRunnerIdentity(config.workspaces) || await runnerIdentity(config.workspaces);
-          // lastError 同时承载"浏览器能力缺失"与"CLI 探测失败"，让 CRM 能显示这台机器为什么少了某项能力
-          await client.heartbeat({ ...identity, lastError: [browserError, runnerCliIssue()].filter(Boolean).join("；") });
-          lastHeartbeat = Date.now();
-        }
-        const handled = await runOneClaim(config, signal, browserService?.configuration.url || "");
+        // 心跳必须"零等待"：只读最近一次探测快照，CLI 探测在后台按 TTL 进行。
+        const currentIdentity = cachedRunnerIdentity(config.workspaces) || await runnerIdentity(config.workspaces);
+        await client.heartbeat({ ...currentIdentity, lastError: [browserError, runnerCliIssue()].filter(Boolean).join("；") });
         failures = 0;
-        if (!handled) await sleep(2_000);
+        await sleep(10_000, signal);
+      } catch (error) {
+        failures += 1;
+        const message = error instanceof Error ? error.message : "Runner 心跳失败";
+        if (failures === 1 || failures % 10 === 0) console.error(`[GoodJob Runner] ${message}`);
+        await sleep(Math.min(15_000, 1_000 * failures), signal);
+      }
+    }
+  };
+
+  const workerLoop = async (workerIndex: number) => {
+    // 轻微错峰，避免多个 worker 同时撞到同一把初始 claim 锁
+    if (workerIndex > 0) await sleep(Math.min(250, workerIndex * 100), signal);
+    let failures = 0;
+    while (!signal.aborted) {
+      try {
+        const handled = await claimExecutor(config, signal, browserService?.configuration.url || "", concurrency);
+        failures = 0;
+        if (!handled) await sleep(pollIntervalMs, signal);
       } catch (error) {
         failures += 1;
         const message = error instanceof Error ? error.message : "Runner 请求失败";
-        if (failures === 1 || failures % 10 === 0) console.error(`[GoodJob Runner] ${message}`);
-        await sleep(Math.min(15_000, 1_000 * failures));
+        if (failures === 1 || failures % 10 === 0) console.error(`[GoodJob Runner][worker-${workerIndex + 1}] ${message}`);
+        await sleep(Math.min(15_000, 1_000 * failures), signal);
       }
     }
+  };
+
+  try {
+    await Promise.all([
+      heartbeatLoop(),
+      ...Array.from({ length: concurrency }, (_, index) => workerLoop(index))
+    ]);
   } finally {
     await browserService?.stop();
   }

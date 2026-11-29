@@ -75,9 +75,11 @@ agentRouter.post("/runner-agent/pair", pairingLimiter, handle(async (req, res) =
 }));
 
 agentRouter.post("/runner-agent/claim", handle(async (req, res) => {
-  z.object({}).strict().parse(req.body || {});
+  const body = z.object({
+    maxConcurrency: z.number().int().min(1).max(5).optional()
+  }).strict().parse(req.body || {});
   const runner = await service().authenticate(runnerToken(req));
-  res.json({ claim: await service().claim(runner) });
+  res.json({ claim: await service().claim(runner, { maxConcurrency: body.maxConcurrency }) });
 }));
 
 agentRouter.post("/runner-agent/heartbeat", handle(async (req, res) => {

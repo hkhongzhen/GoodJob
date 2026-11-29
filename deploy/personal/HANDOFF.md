@@ -1,23 +1,25 @@
 # GoodJob 个人部署交接文档
 
-更新：2026-11-19。给下一次对话（或下一位维护者）接着调试用。
+更新：2026-11-28。给下一次对话（或下一位维护者）接着调试用。
 本文刻意不含服务器 IP、SSH 密钥路径、邮箱账号和任何密码；这些在维护者本机的私有笔记里。
 
 ## 1. 现状一览
 
 | 项目 | 状态 |
 |---|---|
-| 部署位置 | 一台 VPS，Docker compose 项目名 `goodjobcrm`，网关只监听 `127.0.0.1:4188`，前面由 Caddy 反代到 `https://goodjob.360sanit.com` |
-| 版本 | 3.4.0 + Claude Code CLI 适配器（本仓库 fork：`hkhongzhen/GoodJob`，上游 `huangguojia/GoodJob`） |
-| 镜像模式 | `GOODJOB_IMAGE_MODE=local`（在服务器上构建；官方 registry 镜像不含本 fork 的代码） |
+| 部署位置 | 新加坡 VPS，Docker compose 项目名 `goodjobcrm`，网关只监听 `127.0.0.1:4188`，前面由 Caddy 反代到 `https://goodjob.360sanit.com`（**未安装**宝塔面板，`baota-update.sh` 仅为占位） |
+| 线上版本 / 分支 | `3.4.0-bc311fd-20261128-163553`；当前开发与线上一致分支：`feat/unified-mail-settings`（本仓库 fork：`hkhongzhen/GoodJob`，上游 `huangguojia/GoodJob`） |
+| 镜像模式 | `GOODJOB_IMAGE_MODE=local`（在服务器上构建；官方 registry 镜像不含本 fork 的代码）；VPS 内存 3.6GB，升级需带 `GOODJOB_ALLOW_LOW_MEMORY=true` |
 | 时区 | 所有容器统一 `America/Los_Angeles`（mysql 与 Node 容器必须同一时区，否则 `expires_at > NOW()` 类判断错位） |
-| Runner | Mac 本机 Runner 已与服务器配对，获客测试通过 |
+| 数据库规模 | MySQL 8.4.6，262 张表 / 3910 列（含 `leads.extra_emails_json`、`customers.extra_emails_json`） |
+| Runner（双端并发） | ① **新加坡 VPS · Codex CLI**（systemd `goodjob-vps-codex-runner.service`，`arlo` 用户，`/home/arlo/.local/bin/codex` `0.171.0`，模型 `gpt-6.2-sol`，并发 `2`，已开 `GOODJOB_CODEX_WEB_SEARCH=live` + `GOODJOB_RUNNER_DISABLE_BROWSER=1`，直连 `127.0.0.1:4188`，单条背调均耗时 ~36 秒）<br>② **Mac 本机 Runner**（`com.goodjob.local-runner.prod` LaunchAgent，指向本仓库 `goodjob-runner/dist/cli.js`，WorkBuddy CLI `2.185.0`，并发 `2`） |
 | WhatsApp | 已允许 Baileys（非官方通道），见第 4 节；账号创建/扫码**尚未验证** |
 
 ## 2. 目录与命令（在服务器上）
 
-- 部署包解压目录：`~/GoodJob-CRM-Docker-<时间戳>/`，升级用 `sudo ./install.sh`（`configure.sh` 只需首次执行）。
+- 部署包解压目录：`/tmp/GoodJob-CRM-Docker-<时间戳>/`，升级用 `sudo GOODJOB_ALLOW_LOW_MEMORY=true ./install.sh`（`configure.sh` 只需首次执行）。
 - 配置与密钥：`/opt/goodjobcrm/shared`（仅 root 可读）：`deploy.env`、`secrets/`、`backups/`。
+- VPS Codex Runner：`/opt/goodjobcrm/vps-runner`（`arlo` 属主，授权工作区 `/opt/goodjobcrm/vps-runner/workspace`），服务名 `goodjob-vps-codex-runner.service`；查看状态 `sudo systemctl status goodjob-vps-codex-runner.service`，查看日志 `sudo journalctl -u goodjob-vps-codex-runner.service -n 50`。调整并发修改 unit 中 `GOODJOB_RUNNER_CONCURRENCY=2`（范围 `1-5`）后 `daemon-reload && restart`。
 - 备份：`sudo ./backup.sh`（`install.sh` 升级前也会自动备份）。备份含 MySQL 全量、上传卷、通信媒体卷、`deploy.env` 与 secrets（所以备份文件本身是敏感的）。**不含** `goodjobcrm_backend_private` 卷（官网线索入口加密设置，丢了可由 `personal-fixups.sh` 重新生成）。
 - 查容器：`sudo docker ps`；后端日志：`sudo docker logs --tail 100 goodjobcrm-backend-1`。
 - 进库只读查询：
@@ -28,19 +30,37 @@
 
 ## 3. 打包与升级流程（在本机）
 
-1. 构建：backend / frontend / integration-sdk / whatsapp-plugin 的 `dist` 都要是最新的并通过测试。
+1. 构建：backend / frontend / integration-sdk / goodjob-runner / whatsapp-plugin 的 `dist` 都要是最新的并通过测试。
 2. `deploy/personal/pack.sh <输出目录>` 生成包。它只改「包内副本」，不改仓库里的官方 `deploy/docker-compose`，所以合并上游不会冲突。每处补丁都有断言，失败会直接退出。
-3. `scp` 到服务器 → 解压 → `sudo ./install.sh`。
+3. `scp` 到服务器 → 解压 → `sudo GOODJOB_ALLOW_LOW_MEMORY=true ./install.sh`。
 
 `pack.sh` 对官方部署脚本补了这些上游缺口（每条都真实踩过）：
 
 | 缺口 | 现象 | 补法 |
 |---|---|---|
 | 官方 `build-package.sh` 引用了仓库里不存在的文件 | 无法打包 | 自己的 `pack.sh` |
+| `umask 027` 导致 `frontend/dist` 权限 `640/750` | `gateway` 容器内非 root nginx 报 `403 Forbidden` | `pack.sh` 复制静态产物后执行 `chmod -R a+rX` |
 | compose 没有给后端挂 `/app/backend/.data` 持久卷 | 生产启动强制要求官网线索入口加密设置，后端反复崩溃（"Production website lead ingress must be enabled"） | 加卷 `goodjobcrm_backend_private`；`personal-fixups.sh` 生成并写入设置 |
 | 后端每次迁移都会播种写死密码的内置管理员 `u_superadmin / superadmin@goodjob.com` | 你配置的管理员邮箱密码不生效，公网有已知密码的管理员 | `personal-fixups.sh` 把该行改写成配置的邮箱与密码（**绝不能删这一行**；全新库上必须立刻重做） |
 | 只给 mysql 设了 `TZ`，后端/通信容器是 UTC | Runner 配对码永远"已过期" | compose 里统一 `TZ` |
 | `install.sh` 默认预置 50 个 beta 管理员 | 无用且有凭据文件 | 默认跳过，`GOODJOB_PROVISION_BETA_ADMINS=true` 才执行 |
+
+## 3.5 2026-11-28 本轮已完成并上线功能
+
+1. **网址一键后台自动调查**：支持单条/批量（最多 10 个）粘贴海外官网提交后立即返回，后台完成建档 + 官网公开邮箱探测 + AI/CLI 背调 + 自动补全留档并推送站内审阅通知。
+2. **多邮箱存储 + 退信切换 + 回信自动关联晋升**：`leads` / `customers` 支持主邮箱 + 多备用邮箱（`extra_emails_json`）；外发退信自动提示并可切备用邮箱；收到回信自动匹配线索/客户并将回复邮箱晋升为主邮箱。
+3. **手动按需决策人邮箱补查**：接入 **Hunter.io / Apollo.io / Clearout.io**（Clay 暂不接），仅手动点击触发，不自动消耗付费额度。
+4. **Runner 多并发 + CLI 快速背调 + 排队实时读秒**：
+   - `goodjob-runner` 支持 1–5 并发（`--concurrency` / `GOODJOB_RUNNER_CONCURRENCY` / `runner.json`，默认 2），后端 `claimTask` 按 `maxConcurrency` 安全行锁并发领取；
+   - CLI 背调新增「快速模式（默认，8 轮 + `low`）/ 深度模式（18 轮）」档位，并禁用 `Glob / Grep / Bash / Write / Edit` 防止仓库探索；
+   - Codex 适配器开启实时联网（`-c web_search="live"`）、新增 `gpt-6.2-sol / gpt-6.2-astra / gpt-6.1-sol` 选项，并自动把 `gpt-6.*` 不支持的 `minimal` 兜底为 `low`；
+   - 前端实时显示精确排队位置与前方已运行秒数（如「排队第 2 位，前方 2 个任务正在执行（最早已运行 45 秒）」）。
+5. **统一四维综合评分体系**：将 AI/CLI 背调分、邮箱验证（`DELIVERABLE`）、退信、打开/点击/回复信号统一并入 `prospect-scorecard`（企业可信 25% + 背调/ICP 35% + 联系就绪 25% + 互动信号 15%），历史已背调候选拉取列表时自动回填，不影响正式四关门禁与合规抑制。
+6. **搜客与校验体验增强**：
+   - 候选池新增「一键全选」「手动去除 / 批量恢复」（已兼容无官网的「官网待补」候选）；
+   - 搜客清单新增 **「批量 CLI 背调」** 按钮（带实时进度条与逐条评分刷新）；
+   - 「候选校验报告」抽屉宽度加倍至 `min(1040px, calc(100vw - 48px))` 并优化字号、行距与双列排版。
+7. **新增回归测试**：`backend/src/website-investigate-test.ts`、`backend/src/runner-concurrency-test.ts`、`backend/src/prospect-scorecard-unified-test.ts`，以及 `goodjob-runner/src/runner-test.ts` 并发排队用例。
 
 ## 4. Baileys（非官方 WhatsApp 通道）
 

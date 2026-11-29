@@ -4,6 +4,8 @@ export interface RunnerConfig {
   token: string;
   displayName: string;
   workspaces: string[];
+  /** 同时执行的最大 CLI 任务数（1-5，默认 2） */
+  concurrency?: number;
   createdAt: string;
 }
 

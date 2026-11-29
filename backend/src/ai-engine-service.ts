@@ -507,10 +507,85 @@ export async function readEngineCliTask(
   }
 }
 
+export interface EngineCliQueueView {
+  taskId: string;
+  status: string;
+  /** 1-based 排队位置；正在执行或已结束时为 0 */
+  queuePosition: number;
+  queuedTotal: number;
+  runningCount: number;
+  /** 前方最早正在执行的任务已运行秒数 */
+  aheadElapsedSeconds: number;
+  /** 本任务已等待（queued）或已执行（running）的秒数 */
+  elapsedSeconds: number;
+  runnerOnline: boolean;
+  /** 给前端直接展示的人类可读排队/执行文案 */
+  label: string;
+}
+
+export function formatEngineCliQueueLabel(input: {
+  status: string;
+  queuePosition: number;
+  runningCount: number;
+  aheadElapsedSeconds: number;
+  elapsedSeconds: number;
+  runnerOnline: boolean;
+}): string {
+  if (input.status === "queued") {
+    const pos = Math.max(1, input.queuePosition || 1);
+    if (!input.runnerOnline) {
+      return `本机 Runner 当前离线，已排队第 ${pos} 位，上线后自动执行`;
+    }
+    if (input.runningCount > 0) {
+      const aheadText = input.runningCount > 1
+        ? `前方 ${input.runningCount} 个任务正在执行（最早已运行 ${input.aheadElapsedSeconds} 秒）`
+        : `前方任务已运行 ${input.aheadElapsedSeconds} 秒`;
+      return `排队第 ${pos} 位，${aheadText}`;
+    }
+    return `排队第 ${pos} 位，等待本机 Runner 领取（已等待 ${input.elapsedSeconds} 秒）`;
+  }
+  if (input.status === "running" || input.status === "cancelling") {
+    return `本机 CLI 正在执行，已运行 ${input.elapsedSeconds} 秒`;
+  }
+  return "";
+}
+
+/** 读取单个 CLI 任务在 Runner 队列中的实时位置与前方运行耗时 */
+export async function readEngineCliQueueStatus(
+  actor: SessionUser,
+  taskId: string
+): Promise<EngineCliQueueView | null> {
+  if (!taskId) return null;
+  const service = getLocalRunnerService();
+  if (!service) return null;
+  try {
+    const status = await service.taskQueueStatus(actor, taskId);
+    if (!status) return null;
+    return {
+      taskId: status.taskId,
+      status: status.taskStatus,
+      queuePosition: status.queuePosition,
+      queuedTotal: status.queuedTotal,
+      runningCount: status.runningCount,
+      aheadElapsedSeconds: status.aheadElapsedSeconds,
+      elapsedSeconds: status.elapsedSeconds,
+      runnerOnline: status.runnerOnline,
+      label: formatEngineCliQueueLabel({
+        status: status.taskStatus,
+        queuePosition: status.queuePosition,
+        runningCount: status.runningCount,
+        aheadElapsedSeconds: status.aheadElapsedSeconds,
+        elapsedSeconds: status.elapsedSeconds,
+        runnerOnline: status.runnerOnline
+      })
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
- * 排队实况：Runner 同时只执行一个任务，所以「排在别人后面」是 CLI 任务变慢的头号原因
- * （2026-10-10 实测：任务在队列里等了 107 秒，CLI 真正执行只用了 21 秒）。
- * 前端据此把「正在排队，前面有任务在跑」讲清楚，而不是让用户干等。
+ * 排队实况：汇总该 Runner 当前在线状态与并发执行中的任务数。
  */
 export async function engineRunnerQueueState(actor: SessionUser, snapshot: EngineCliTaskSnapshot) {
   const service = getLocalRunnerService();

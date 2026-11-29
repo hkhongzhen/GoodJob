@@ -48,7 +48,7 @@ export function registerEmailVerificationRoutes(app: Express) {
     }
     const body = z.object({
       enabled: z.boolean(),
-      provider: z.enum(["none", "zerobounce", "neverbounce", "reoon"]),
+      provider: z.enum(["none", "zerobounce", "neverbounce", "reoon", "clearout", "hunter"]),
       apiKey: z.string().trim().max(300).optional(),
       staleDays: z.number().int().min(1).max(365),
       blockStatuses: z.array(z.enum(EMAIL_VERIFICATION_STATUSES as [string, ...string[]])).max(EMAIL_VERIFICATION_STATUSES.length),

@@ -130,16 +130,27 @@ function candidateLineage(
     : customerLineage(store, target.entity);
 }
 
-function historicalRecipient(
+function historicalRecipients(
   target: Exclude<CrmOutreachEntity, { entityType: "candidate" }>,
   channel: ProspectOutreachChannel
-) {
+): string[] {
   if (target.entityType === "lead") {
-    return channel === "email" ? target.entity.email : target.entity.phone;
+    if (channel !== "email") return target.entity.phone ? [target.entity.phone] : [];
+    const list = [
+      target.entity.email,
+      ...(target.entity.extraEmails || []).map((item) => item.email)
+    ].map((item) => String(item || "").trim()).filter(Boolean);
+    return [...new Set(list)];
   }
-  if (channel !== "email") return target.entity.whatsapp || "";
-  return `${target.entity.documentContact || ""} ${target.entity.contact || ""}`
-    .match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/iu)?.[0] || "";
+  if (channel !== "email") return target.entity.whatsapp ? [target.entity.whatsapp] : [];
+  const regexEmails = `${target.entity.documentContact || ""} ${target.entity.contact || ""}`
+    .match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/giu) || [];
+  const list = [
+    target.entity.email || "",
+    ...(target.entity.extraEmails || []).map((item) => item.email),
+    ...regexEmails
+  ].map((item) => String(item || "").trim()).filter(Boolean);
+  return [...new Set(list)];
 }
 
 function assertOwnedAndUsable(
@@ -265,16 +276,17 @@ export function assertCrmOutreachEligible(
       "候选搜客对象缺少正式血缘"
     );
   }
-  const expected = historicalRecipient(input.target, input.channel);
-  if (!expected) {
+  const expectedList = historicalRecipients(input.target, input.channel);
+  if (!expectedList.length) {
     fail(
       "PROSPECT_OUTREACH_RECIPIENT_MISSING",
       "历史 CRM 对象没有可用的已保存联系方式",
       400
     );
   }
-  if (normalizeRecipient(input.channel, recipient)
-    !== normalizeRecipient(input.channel, expected)) {
+  const normalizedTarget = normalizeRecipient(input.channel, recipient);
+  const matched = expectedList.find((item) => normalizeRecipient(input.channel, item) === normalizedTarget);
+  if (!matched) {
     fail(
       "PROSPECT_OUTREACH_CHANNEL_MISMATCH",
       "实际收件目标必须与 CRM 中已保存的联系方式一致",
@@ -284,7 +296,7 @@ export function assertCrmOutreachEligible(
   return {
     mode: "historical",
     channel: input.channel,
-    recipient: expected
+    recipient: matched
   };
 }
 

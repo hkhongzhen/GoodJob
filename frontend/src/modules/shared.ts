@@ -230,7 +230,7 @@ export interface AppState {
   selectedQuestionId: string | null;
   selectedDocumentId: string | null;
   selectedLeadFinderId: string | null;
-  leadFinderFilter: "all" | "pending" | "high" | "duplicate" | "shortlisted";
+  leadFinderFilter: "all" | "pending" | "high" | "duplicate" | "shortlisted" | "excluded";
   leadFinderPage: number;
   selectedProspectId: string | null;
   selectedProspectIds: string[];

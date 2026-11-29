@@ -108,7 +108,7 @@ export async function bindEmailVerifyControls(root: HTMLElement) {
 // ── 邮箱设置 → 邮箱验证 ───────────────────────────────────────────────────
 interface VerificationConfigView {
   enabled: boolean;
-  provider: "none" | "zerobounce" | "neverbounce" | "reoon";
+  provider: "none" | "zerobounce" | "neverbounce" | "reoon" | "clearout" | "hunter";
   apiKeyConfigured: boolean;
   staleDays: number;
   blockStatuses: EmailVerificationStatus[];
@@ -136,7 +136,7 @@ function renderVerificationConfig(config: VerificationConfigView) {
     status.innerHTML = !config.enabled
       ? badge("已关闭", "gray")
       : config.provider !== "none" && config.apiKeyConfigured
-        ? badge(`预筛 + ${({ zerobounce: "ZeroBounce", neverbounce: "NeverBounce", reoon: "Reoon" } as Record<string, string>)[config.provider]}`, "green")
+        ? badge(`预筛 + ${({ clearout: "Clearout.io", hunter: "Hunter.io", zerobounce: "ZeroBounce", neverbounce: "NeverBounce", reoon: "Reoon" } as Record<string, string>)[config.provider] || config.provider}`, "green")
         : badge("仅免费预筛（语法 / MX / 一次性）", "amber");
   }
 }

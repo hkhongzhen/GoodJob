@@ -60,6 +60,8 @@ type PersistCandidate = (candidate: WebsiteOpportunity) => Promise<void>;
 
 interface WebsiteProbeOptions {
   extractPublicContacts?: WebsiteContactAiExtractor;
+  /** 用户在「网址一键调查」或明确指定海外官网背调时，跳过“国家未填写”的拦截；仍硬阻断中国及港澳台国家与域名 */
+  allowUnidentifiedCountry?: boolean;
 }
 
 function featureEnabled() {
@@ -86,7 +88,7 @@ function normalizedCountry(value: string) {
     .replace(/[.\s_()\-]+/gu, "");
 }
 
-function isChinaRestrictedCountry(value: string) {
+function isExplicitChinaCountry(value: string) {
   return new Set([
     "cn",
     "china",
@@ -109,15 +111,28 @@ function isChinaRestrictedCountry(value: string) {
     "tw",
     "taiwan",
     "台湾",
-    "中国台湾",
+    "中国台湾"
+  ]).has(normalizedCountry(value));
+}
+
+function isUnidentifiedCountry(value: string) {
+  const normalized = normalizedCountry(value);
+  if (!normalized) return true;
+  return new Set([
     "unknown",
     "未知",
     "未识别",
     "待补充",
     "待维护",
+    "待人工核实",
+    "待核实",
     "n/a",
     "na"
-  ]).has(normalizedCountry(value));
+  ]).has(normalized);
+}
+
+function isChinaRestrictedCountry(value: string) {
+  return isExplicitChinaCountry(value) || isUnidentifiedCountry(value);
 }
 
 function isChinaRestrictedDomain(hostname: string) {
@@ -144,7 +159,7 @@ function attemptById(
   );
 }
 
-function canonicalTarget(candidate: WebsiteOpportunity) {
+function canonicalTarget(candidate: WebsiteOpportunity, options: { allowUnidentifiedCountry?: boolean } = {}) {
   let url: URL;
   try {
     url = new URL(candidate.website);
@@ -166,7 +181,15 @@ function canonicalTarget(candidate: WebsiteOpportunity) {
       400
     );
   }
-  if (!candidate.country?.trim() || isChinaRestrictedCountry(candidate.country)) {
+  const rawCountry = candidate.country?.trim() || "";
+  if (isExplicitChinaCountry(rawCountry)) {
+    throw new WebsiteProbeError(
+      "WEBSITE_PROBE_COUNTRY_BLOCKED",
+      "Automated contact review is unavailable for China or unidentified countries",
+      403
+    );
+  }
+  if (!options.allowUnidentifiedCountry && isUnidentifiedCountry(rawCountry)) {
     throw new WebsiteProbeError(
       "WEBSITE_PROBE_COUNTRY_BLOCKED",
       "Automated contact review is unavailable for China or unidentified countries",
@@ -538,7 +561,7 @@ function decodeCloudflareEmail(value: string) {
   return decoded;
 }
 
-function publicContactEmail(
+function publicContactEmailsList(
   html: string,
   nodes: Array<Record<string, unknown>>,
   domain: string
@@ -576,18 +599,23 @@ function publicContactEmail(
   const preferredLocalParts = [
     "sales", "info", "contact", "hello", "export", "business", "office", "support"
   ];
-  const values = [
-    ...explicitValues.map(normalizedPublicEmail),
+  const explicitNormalized = explicitValues.map(normalizedPublicEmail).filter(Boolean);
+  const sameDomainValues = [
+    ...explicitNormalized.map((value) => publicSameDomainEmail(value, domain)),
     ...visibleValues.map((value) => publicSameDomainEmail(value, domain))
-  ];
-  return [...new Set(values.filter(Boolean))]
+  ].filter(Boolean);
+  const candidates = sameDomainValues.length
+    ? sameDomainValues
+    : explicitNormalized.slice(0, 1);
+  return [...new Set(candidates)]
     .sort((left, right) => {
       const leftRank = preferredLocalParts.indexOf(left.split("@")[0] || "");
       const rightRank = preferredLocalParts.indexOf(right.split("@")[0] || "");
       return (leftRank < 0 ? preferredLocalParts.length : leftRank)
         - (rightRank < 0 ? preferredLocalParts.length : rightRank)
         || left.localeCompare(right);
-    })[0] || "";
+    })
+    .slice(0, 8);
 }
 
 const contactPathPattern = /(?:^|\/)(?:contact(?:-us)?|kontakt|impressum|contacto|contatti|nous-contacter|support|customer-service|sales|about|team)(?:\/|$)/iu;
@@ -692,7 +720,10 @@ export function buildExtractedContacts(
   domain: string
 ): ExtractedWebsiteContact[] {
   const out: ExtractedWebsiteContact[] = [];
-  const emails = evidence.publicContactEmail ? [evidence.publicContactEmail] : [];
+  const emails = [...new Set([
+    ...(evidence.publicContactEmail ? [evidence.publicContactEmail] : []),
+    ...(evidence.publicContactEmails || [])
+  ])];
   const phones = evidence.publicContactPhones || [];
   if (emails.length || phones.length) {
     out.push({
@@ -788,6 +819,12 @@ function mergePageEvidence(
     addressCountry: home.addressCountry || contact.addressCountry,
     businessCategory: home.businessCategory || contact.businessCategory,
     publicContactEmail: contact.publicContactEmail || home.publicContactEmail,
+    publicContactEmails: [
+      ...new Set([
+        ...(contact.publicContactEmails || (contact.publicContactEmail ? [contact.publicContactEmail] : [])),
+        ...(home.publicContactEmails || (home.publicContactEmail ? [home.publicContactEmail] : []))
+      ])
+    ].slice(0, 8),
     publicContactPhones: [
       ...new Set([...(contact.publicContactPhones || []), ...(home.publicContactPhones || [])])
     ],
@@ -849,7 +886,8 @@ export function extractEvidence(
     node.industry || node.category || node.description,
     240
   );
-  const contactEmail = publicContactEmail(html, nodes, domain);
+  const contactEmails = publicContactEmailsList(html, nodes, domain);
+  const contactEmail = contactEmails[0] || "";
   const contactPhones = publicContactPhones(html, nodes);
   const contactNames = publicContactPersons(html);
   const facts = {
@@ -861,6 +899,7 @@ export function extractEvidence(
     addressCountry,
     businessCategory,
     publicContactEmail: contactEmail,
+    publicContactEmails: contactEmails,
     publicContactPhones: contactPhones,
     publicContactNames: contactNames,
     sourceUrl,
@@ -1407,7 +1446,7 @@ export async function resumeWebsiteProbeAttempt(
       403
     );
   }
-  const target = canonicalTarget(candidate);
+  const target = canonicalTarget(candidate, options);
   if (target.domain !== attempt.domain) {
     throw new WebsiteProbeError(
       "WEBSITE_PROBE_URL_INVALID",
@@ -1439,7 +1478,7 @@ export async function queueWebsiteProbe(
       403
     );
   }
-  const target = canonicalTarget(candidate);
+  const target = canonicalTarget(candidate, options);
   const createdAt = nowIso();
   const attempt: WebsiteProbeAttempt = {
     id: `wpa_${randomUUID()}`,
@@ -1538,6 +1577,23 @@ export async function queueWebsiteProbe(
   await persist(candidate);
   scheduleAttemptWork(store, candidate, attempt, target, persist, options);
   return { attempt, replayed: false };
+}
+
+export async function waitForWebsiteProbeAttempt(
+  store: CrmStore,
+  candidateId: string,
+  attemptId: string,
+  timeoutMs = 15_000
+): Promise<WebsiteProbeAttempt | null> {
+  const deadline = Date.now() + Math.max(500, timeoutMs);
+  while (Date.now() < deadline) {
+    const attempt = attemptById(store, candidateId, attemptId);
+    if (!attempt || attempt.status === "completed" || attempt.status === "failed") {
+      return attempt || null;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  return attemptById(store, candidateId, attemptId) || null;
 }
 
 export function websiteProbeDetail(

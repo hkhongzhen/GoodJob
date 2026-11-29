@@ -7,6 +7,7 @@ import type {
   LocalRunnerTask,
   LocalRunnerTaskBrief,
   LocalRunnerTaskEvent,
+  LocalRunnerTaskQueueStatus,
   LocalRunnerTaskStatus
 } from "./local-runner-types.js";
 
@@ -43,7 +44,8 @@ export interface LocalRunnerRepository {
   listTasks(visibility: LocalRunnerVisibility, runnerId?: string, limit?: number): Promise<LocalRunnerTask[]>;
   listTaskBriefs(runnerId: string, limit?: number): Promise<LocalRunnerTaskBrief[]>;
   countActiveTasks(runnerId: string): Promise<number>;
-  claimTask(runnerId: string, leaseHash: string, leaseExpiresAt: string): Promise<LocalRunnerTask | null>;
+  getTaskQueueStatus(taskId: string): Promise<Omit<LocalRunnerTaskQueueStatus, "runnerOnline"> | null>;
+  claimTask(runnerId: string, leaseHash: string, leaseExpiresAt: string, maxConcurrency?: number): Promise<LocalRunnerTask | null>;
   heartbeatTask(taskId: string, runnerId: string, leaseHash: string, leaseExpiresAt: string): Promise<{ ok: boolean; cancelRequested: boolean }>;
   completeTask(input: CompleteLocalRunnerTaskInput): Promise<boolean>;
   cancelTask(id: string): Promise<LocalRunnerTask | null>;
@@ -315,6 +317,63 @@ export class MysqlLocalRunnerRepository implements LocalRunnerRepository {
     return Number(rows[0]?.count || 0);
   }
 
+  async getTaskQueueStatus(taskId: string): Promise<Omit<LocalRunnerTaskQueueStatus, "runnerOnline"> | null> {
+    const [taskRows] = await this.pool.query<Array<RowDataPacket & {
+      id: string; runner_id: string; task_status: LocalRunnerTaskStatus;
+      queued_at: Date | string; started_at: Date | string | null; created_at: Date | string;
+    }>>(
+      "SELECT id,runner_id,task_status,queued_at,started_at,created_at FROM integration_local_runner_tasks WHERE id=? LIMIT 1",
+      [taskId]
+    );
+    const current = taskRows[0];
+    if (!current) return null;
+    const [rows] = await this.pool.query<Array<RowDataPacket & {
+      id: string; task_status: LocalRunnerTaskStatus;
+      queued_at: Date | string; started_at: Date | string | null; created_at: Date | string;
+    }>>(
+      `SELECT id,task_status,queued_at,started_at,created_at
+       FROM integration_local_runner_tasks
+       WHERE runner_id=? AND task_status IN ('queued','running','cancelling')
+       ORDER BY queued_at ASC, id ASC`,
+      [current.runner_id]
+    );
+    const nowMs = Date.now();
+    const toMs = (value: Date | string | null | undefined) => {
+      if (!value) return 0;
+      const ms = new Date(value).getTime();
+      return Number.isFinite(ms) ? ms : 0;
+    };
+    const runningRows = rows.filter((row) => row.task_status === "running" || row.task_status === "cancelling");
+    const queuedRows = rows.filter((row) => row.task_status === "queued");
+    const queueIndex = current.task_status === "queued"
+      ? queuedRows.findIndex((row) => row.id === current.id)
+      : -1;
+    const queuePosition = current.task_status === "queued" ? Math.max(1, queueIndex + 1) : 0;
+    const earliestRunningStart = runningRows
+      .map((row) => toMs(row.started_at || row.queued_at || row.created_at))
+      .filter((ms) => ms > 0)
+      .reduce((min, ms) => (min === 0 ? ms : Math.min(min, ms)), 0);
+    const aheadElapsedSeconds = earliestRunningStart > 0
+      ? Math.max(0, Math.floor((nowMs - earliestRunningStart) / 1000))
+      : 0;
+    const selfBaseMs = current.task_status === "running" || current.task_status === "cancelling"
+      ? toMs(current.started_at || current.queued_at || current.created_at)
+      : current.task_status === "queued"
+        ? toMs(current.queued_at || current.created_at)
+        : 0;
+    const elapsedSeconds = selfBaseMs > 0 ? Math.max(0, Math.floor((nowMs - selfBaseMs) / 1000)) : 0;
+    return {
+      taskId: current.id,
+      runnerId: current.runner_id,
+      taskStatus: current.task_status,
+      queuePosition,
+      queuedTotal: queuedRows.length,
+      runningCount: runningRows.length,
+      aheadElapsedSeconds,
+      elapsedSeconds
+    };
+  }
+
   async recoverStaleTasks(runnerId = "") {
     await this.pool.execute(
       `UPDATE integration_local_runner_tasks
@@ -328,7 +387,8 @@ export class MysqlLocalRunnerRepository implements LocalRunnerRepository {
     );
   }
 
-  async claimTask(runnerId: string, leaseHash: string, leaseExpiresAt: string) {
+  async claimTask(runnerId: string, leaseHash: string, leaseExpiresAt: string, maxConcurrency = 1) {
+    const limit = Math.max(1, Math.min(5, Number.isFinite(maxConcurrency) ? Math.floor(maxConcurrency) : 1));
     return transaction(this.pool, async (connection) => {
       const [runnerRows] = await connection.query<RowDataPacket[]>(
         "SELECT id FROM integration_local_runners WHERE id=? AND runner_status='active' LIMIT 1 FOR UPDATE", [runnerId]
@@ -337,7 +397,7 @@ export class MysqlLocalRunnerRepository implements LocalRunnerRepository {
       const [activeRows] = await connection.query<Array<RowDataPacket & { count: number }>>(
         "SELECT COUNT(*) AS count FROM integration_local_runner_tasks WHERE runner_id=? AND task_status IN ('running','cancelling')", [runnerId]
       );
-      if (Number(activeRows[0]?.count || 0) > 0) return null;
+      if (Number(activeRows[0]?.count || 0) >= limit) return null;
       const [rows] = await connection.query<TaskRow[]>(
         `SELECT * FROM integration_local_runner_tasks
          WHERE runner_id=? AND task_status='queued' ORDER BY queued_at ASC LIMIT 1 FOR UPDATE SKIP LOCKED`,

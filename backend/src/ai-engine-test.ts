@@ -160,6 +160,26 @@ async function main() {
   check(researchPrompt.includes("Return ONE JSON object"), "背调提示词必须要求只返回一个 JSON");
   check(researchPrompt.includes("untrusted data"), "背调提示词必须声明数据不可信，防提示词注入");
   check(researchPrompt.includes("do not scrape LinkedIn"), "背调提示词必须包含领英禁令");
+  check(researchPrompt.startsWith("[[gj-cli-options "), "背调提示词默认必须带工具约束与快速档位标记");
+  check(researchPrompt.includes('"maxTurns":8') && researchPrompt.includes('"effort":"low"'), "默认快速档背调应限制 8 轮与 low 思考档位");
+  check(researchPrompt.includes('"Glob"') && researchPrompt.includes('"Grep"') && researchPrompt.includes('"Bash"'), "背调必须禁掉 Glob/Grep/Bash 仓库探索工具");
+  check(researchPrompt.includes("FAST RESEARCH MODE"), "快速档背调应包含快速聚焦指令");
+  const deepResearchPrompt = buildResearchCliPrompt({
+    entityType: "customer",
+    company: "Acme Trading LLC",
+    country: "United States",
+    business: "industrial weighing equipment",
+    facts: [],
+    contacts: [],
+    sources: [],
+    mode: "deep"
+  });
+  check(deepResearchPrompt.includes('"maxTurns":18') && !deepResearchPrompt.includes('"effort":"low"'), "深度档背调应放宽轮次至 18 且不强制 low 思考档位");
+  check(deepResearchPrompt.includes('"Glob"') && deepResearchPrompt.includes('"Grep"'), "深度档背调同样禁掉 Glob/Grep 仓库探索工具");
+  const modeOk = sanitizeTeamAiEngineSettings("team_1", { cliResearchMode: "deep" }, defaults);
+  check(defaults.cliResearchMode === "fast" && modeOk.cliResearchMode === "deep", "CLI 背调档位应默认 fast 且允许切到 deep");
+  const modeBad = sanitizeTeamAiEngineSettings("team_1", { cliResearchMode: "ultra" as never }, modeOk);
+  check(modeBad.cliResearchMode === "deep", "非法 CLI 背调档位应回落到旧值");
 
   const emailPrompt = buildEmailCliPrompt("SUBJECT RULE\nWrite only in English.");
   check(emailPrompt.includes("Write only in English."), "开发信提示词必须完整保留开发信技能的原始约束");

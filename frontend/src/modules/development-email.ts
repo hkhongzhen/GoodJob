@@ -6,15 +6,16 @@
  */
 import {
   activateNavView, backgroundResearchLoading, backgroundResearchProgressNote, backgroundResearchResult,
-  backgroundResearchStage, backgroundResearchSubject, confirmAction, runBackgroundResearch, state
+  backgroundResearchStage, backgroundResearchSubject, closeModal, confirmAction, openAiSettings, openModal,
+  renderProspectList, runBackgroundResearch, state
 } from "../prototype-api";
 import {
   type AiEngineJobView, type BackgroundResearch, type BackgroundResearchEntity, type CompanyProfile,
-  type DevelopmentEmailBriefInfo, type DevelopmentEmailDraft, type DevelopmentEmailQuality,
+  type Customer, type DevelopmentEmailBriefInfo, type DevelopmentEmailDraft, type DevelopmentEmailQuality,
   type DevelopmentEmailReadiness, type DevelopmentEmailScenario, type DevelopmentEmailStageInfo,
-  type EmailEngineSource, type ResearchEngineSource, type User
+  type EmailEngineSource, type Lead, type ResearchEngineSource, type User, type WebsiteOpportunity
 } from "./models";
-import { appendHostThemeParams, markInstantCommunicationReady, normalizeWhatsAppPhone, setInstantCommunicationState } from "./customers";
+import { appendHostThemeParams, markInstantCommunicationReady, normalizeWhatsAppPhone, renderCustomers, setInstantCommunicationState } from "./customers";
 import { prospectRequestId } from "./prospecting";
 import { badge, developmentEmailScenarioDrafts, escapeHtml, qs, qsa, storage } from "./shared";
 import { closeCustomerDrawer, renderCustomerDetailPage } from "./customer-detail";
@@ -25,7 +26,7 @@ import {
 import { whatsAppWebLink } from "./whatsapp";
 import { api, toast } from "./ui";
 import { applyAuthedUser } from "./auth";
-import { closeLeadDrawer } from "./leads";
+import { closeLeadDrawer, reloadLeads } from "./leads";
 import { formatDateTime } from "./deals";
 
 let developmentEmailSubject: { entityType: BackgroundResearchEntity; entityId: string; company: string; backView: string; phone?: string } | null = null;
@@ -48,6 +49,7 @@ let developmentEmailLoading = false;
 let developmentEmailLastError = "";
 let developmentEmailSending = false;
 let developmentEmailRequestId = "";
+let developmentEmailSelectedRecipients: string[] = [];
 let developmentEmailTone: "professional" | "concise" | "warm" = "professional";
 let developmentEmailScenario: DevelopmentEmailScenario = "first_touch";
 let developmentEmailGoal = "";
@@ -56,6 +58,10 @@ let companyProfileCanManage = false;
 /** 本次操作的来源覆盖：留空表示跟随团队默认值 */
 export let backgroundResearchSourceOverride: ResearchEngineSource | "" = "";
 export let developmentEmailSourceOverride: EmailEngineSource | "" = "";
+
+export function setBackgroundResearchSourceOverride(source: ResearchEngineSource | "") {
+  backgroundResearchSourceOverride = source;
+}
 
 function installInstantCommunicationFrame() {
   const frame = qs<HTMLIFrameElement>("#whatsapp .whatsapp-plugin-frame");
@@ -197,15 +203,20 @@ export function renderBackgroundResearch() {
       if (!fact.sourceUrl || !/^https?:\/\//i.test(fact.sourceUrl)) return "";
       return `<a class="research-fact-source" href="${escapeHtml(fact.sourceUrl)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(fact.sourceTitle || fact.sourceUrl)}">来源 ↗</a>`;
     };
-    const angleChecks = (report.sourceChecks || []).filter((item) => item.providerId.startsWith("angle:"));
+    const angleChecks = (report.sourceChecks || []).filter((item) =>
+      item.providerId.startsWith("angle:") || item.providerId === "controlled_website" || item.providerId.startsWith("web:")
+    );
+    const applyLabel = report.entityType === "lead" ? "保存并写回线索" : report.entityType === "customer" ? "保存并写回客户" : "保存并写回候选";
     box.innerHTML = `
       <header class="research-header">
         <div class="research-identity">
           <button class="customer-page-back" type="button" data-research-back title="返回" aria-label="返回"><svg viewBox="0 0 24 24"><path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg></button>
-          <div><h1>${escapeHtml(report.company)}</h1><span>${report.entityType === "lead" ? "线索背调" : "客户背调"} · ${escapeHtml(formatDateTime(report.completedAt))}</span></div>
+          <div><h1>${escapeHtml(report.company)}</h1><span>${report.entityType === "lead" ? "线索背调" : report.entityType === "customer" ? "客户背调" : "候选背调"} · ${escapeHtml(formatDateTime(report.completedAt))} · ${badge("已自动留档", "green")}</span></div>
         </div>
         <div class="inline-actions">
           <div class="research-source-row"><span>背调来源</span>${engineSourceSelectHtml("backgroundResearchSource", "research", effectiveResearchSource())}</div>
+          <button class="btn" type="button" data-research-enrich>查决策人邮箱</button>
+          <button class="btn primary" type="button" data-research-apply>${applyLabel}</button>
           <button class="btn" type="button" data-research-copy>复制报告</button>
           <button class="btn research-run-button" type="button" data-research-run>${researchButtonIcon()}重新背调</button>
         </div>
@@ -217,7 +228,7 @@ export function renderBackgroundResearch() {
         <div class="research-next"><span>下一步</span><b>${escapeHtml(report.nextAction)}</b></div>
       </section>
 
-      ${report.crmOnly ? `<section class="research-note warning">本轮未获取到公开网络证据（未配置可用模型、目标地区合规限制或检索失败），以下结论仅基于 CRM 内部资料，建议先补全 AI 模型配置后重新背调。</section>` : ""}
+      ${report.crmOnly ? `<section class="research-note warning">本轮未获取到公开网络证据（模型不支持原生搜索、目标地区合规限制或检索失败）。建议：① 补全公司官网链接，或 ② 将右上角背调来源切换为「本机 CLI」后点「重新背调」。</section>` : ""}
 
       <div class="research-layout">
         <main class="research-main">
@@ -243,6 +254,7 @@ export function renderBackgroundResearch() {
           <section class="research-block">
             <h2>关键联系人</h2>
             <dl class="research-facts">${report.contacts.length ? report.contacts.map((contact) => `<div><dt>${escapeHtml(contact.channel)}</dt><dd>${escapeHtml(contact.value)}</dd></div>`).join("") : `<div><dt>状态</dt><dd>待核实</dd></div>`}</dl>
+            <div style="margin-top:10px"><button class="btn tiny" type="button" data-research-enrich>用 Hunter / Apollo / Clearout 查决策人邮箱</button></div>
           </section>
           <section class="research-block">
             <h2>证据来源</h2>
@@ -255,7 +267,7 @@ export function renderBackgroundResearch() {
                 : `<div><b>${title}</b>${tag}<span>${escapeHtml(source.observedAt ? formatDateTime(source.observedAt) : "")}</span></div>`;
             }).join("") : `<div class="research-empty">暂无公开来源</div>`}</div>
           </section>
-          ${angleChecks.length ? `<section class="research-block"><h2>联网检索 · 四路角度</h2><dl class="research-facts">${angleChecks.map((item) => `<div><dt>${escapeHtml(item.providerName)}</dt><dd><span class="research-angle-status ${item.status}">${item.status === "matched" ? "命中" : item.status === "empty" ? "有来源" : item.status === "skipped" ? "跳过" : "失败"}</span> ${escapeHtml(item.message)}</dd></div>`).join("")}</dl></section>` : ""}
+          ${angleChecks.length ? `<section class="research-block"><h2>联网与官网检索记录</h2><dl class="research-facts">${angleChecks.map((item) => `<div><dt>${escapeHtml(item.providerName)}</dt><dd><span class="research-angle-status ${item.status}">${item.status === "matched" ? "命中" : item.status === "empty" ? "有来源" : item.status === "skipped" ? "跳过" : "失败"}</span> ${escapeHtml(item.message)}</dd></div>`).join("")}</dl></section>` : ""}
           <div class="research-engine"><span>分析引擎</span><b>${escapeHtml(report.engine)}</b></div>
         </aside>
       </div>`;
@@ -266,6 +278,21 @@ export function renderBackgroundResearch() {
     backgroundResearchSourceOverride = (event.currentTarget as HTMLSelectElement).value as ResearchEngineSource;
     renderBackgroundResearch();
   });
+  qs<HTMLButtonElement>("[data-research-apply]", box)?.addEventListener("click", () => {
+    if (backgroundResearchResult) openResearchApplyModal(backgroundResearchResult);
+  });
+  qsa<HTMLButtonElement>("[data-research-enrich]", box).forEach((btn) => btn.addEventListener("click", () => {
+    const report = backgroundResearchResult;
+    if (!report) return;
+    const defaults = extractResearchWritebackDefaults(report);
+    openDecisionMakerLookupModal({
+      entityType: report.entityType,
+      entityId: report.entityId,
+      company: report.company,
+      domain: defaults.website,
+      contactName: defaults.contact
+    });
+  }));
   qs<HTMLButtonElement>("[data-research-copy]", box)?.addEventListener("click", () => {
     const report = backgroundResearchResult;
     if (!report) return;
@@ -299,6 +326,452 @@ export function renderBackgroundResearch() {
 function backgroundResearchOrbitLabel() {
   const source = effectiveResearchSource();
   return source === "cli" ? "CLI" : source === "crm" ? "CRM" : "AI";
+}
+
+function extractResearchWritebackDefaults(report: BackgroundResearch) {
+  const pickFact = (pattern: RegExp) =>
+    report.facts.find((fact) => pattern.test(fact.label) && fact.value && !/^(?:待核实|未知|尚无明确业务资料|—)$/u.test(fact.value.trim()))?.value.trim() || "";
+  const primaryPerson = report.keyPeople?.find((item) => item.name || item.email || item.phone);
+  const emailList: string[] = [];
+  const seenEmails = new Set<string>();
+  const pushEmail = (raw?: string) => {
+    const matches = String(raw || "").match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/giu) || [];
+    for (const m of matches) {
+      const clean = m.trim();
+      const key = clean.toLowerCase();
+      if (!seenEmails.has(key)) {
+        seenEmails.add(key);
+        emailList.push(clean);
+      }
+    }
+  };
+  for (const p of report.keyPeople || []) pushEmail(p.email);
+  for (const c of report.contacts || []) pushEmail(c.value);
+  for (const f of report.facts || []) {
+    if (/邮箱|email/iu.test(f.label)) pushEmail(f.value);
+  }
+  const phoneFromContacts = report.contacts.find((item) => /电话|phone|whatsapp/iu.test(item.channel))?.value || "";
+  const contactFromContacts = report.contacts.find((item) => /联系人/u.test(item.channel))?.value || "";
+  const companyFact = pickFact(/核实公司名|企业名称|公司名称/u) || (!/^https?:\/\//iu.test(report.company) ? report.company : "");
+  const countryFact = pickFact(/核实国家|国家/u) || (report.country && report.country !== "待核实" ? report.country : "");
+  const websiteFact = report.website || pickFact(/官网|网址/u) || report.sources.find((item) => /^https?:\/\//iu.test(item.url))?.url || "";
+  const businessFact = pickFact(/主营业务|业务/u) || "";
+  return {
+    company: companyFact,
+    country: countryFact,
+    website: websiteFact,
+    business: businessFact,
+    contact: primaryPerson?.name ? [primaryPerson.name, primaryPerson.title].filter(Boolean).join(" · ") : contactFromContacts,
+    email: emailList[0] || "",
+    extraEmails: emailList.slice(1),
+    phone: primaryPerson?.phone || phoneFromContacts
+  };
+}
+
+function openResearchApplyModal(report: BackgroundResearch) {
+  const defaults = extractResearchWritebackDefaults(report);
+  const targetLabel = report.entityType === "lead" ? "线索" : report.entityType === "customer" ? "客户" : "候选";
+  openModal(
+    `保存背调结果到${targetLabel}`,
+    `<form id="researchApplyForm" class="form-grid">
+      <p class="form-field full" style="margin:0 0 6px;color:var(--text-2,#666);font-size:13px">本次报告已自动留档。确认并微调下方字段后，将同步写回${targetLabel}资料，并记入一条跟进记录：</p>
+      <label class="form-field full">公司名称<input name="company" value="${escapeHtml(defaults.company)}" placeholder="核实后的公司正式名称"></label>
+      <label class="form-field">国家 / 地区<input name="country" value="${escapeHtml(defaults.country)}" placeholder="如 Saudi Arabia / Germany"></label>
+      <label class="form-field">公司官网<input name="website" value="${escapeHtml(defaults.website)}" placeholder="https://example.com"></label>
+      <label class="form-field">联系人<input name="contact" value="${escapeHtml(defaults.contact)}" placeholder="姓名与职位"></label>
+      <label class="form-field">主邮箱<input name="email" type="email" value="${escapeHtml(defaults.email)}" placeholder="公开工作邮箱"></label>
+      <label class="form-field">电话 / WhatsApp<input name="phone" value="${escapeHtml(defaults.phone)}" placeholder="联系电话"></label>
+      <label class="form-field full">更多备用邮箱（每行一个，可同时保存多个）<textarea name="extraEmailsText" rows="2" placeholder="例如 info@company.com&#10;sales@company.com">${escapeHtml(defaults.extraEmails.join("\n"))}</textarea></label>
+      <label class="form-field full">主营业务 / 备注<textarea name="business" rows="2" placeholder="核心产品与业务描述">${escapeHtml(defaults.business)}</textarea></label>
+      <label class="form-field full" style="display:flex;align-items:center;gap:8px;flex-direction:row"><input type="checkbox" name="recordNote" checked style="width:auto">同时将背调结论（${report.score} 分 · ${escapeHtml(report.verdict)}）写入跟进记录</label>
+    </form>`,
+    `<button class="btn" data-modal-close>取消</button><button class="btn primary" type="submit" form="researchApplyForm">确认保存并写回</button>`
+  );
+  const form = qs<HTMLFormElement>("#researchApplyForm");
+  form?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = qs<HTMLButtonElement>('button[form="researchApplyForm"]');
+    if (button) { button.disabled = true; button.textContent = "保存中…"; }
+    const data = new FormData(form);
+    const extraEmails = String(data.get("extraEmailsText") || "")
+      .split(/[\n,;]+/)
+      .map((item) => item.trim())
+      .filter((item) => item.includes("@"))
+      .map((email) => ({ email, source: "背调保存" }));
+    const payload = {
+      company: String(data.get("company") || "").trim() || undefined,
+      country: String(data.get("country") || "").trim() || undefined,
+      website: String(data.get("website") || "").trim() || undefined,
+      business: String(data.get("business") || "").trim() || undefined,
+      contact: String(data.get("contact") || "").trim() || undefined,
+      email: String(data.get("email") || "").trim() || undefined,
+      extraEmails: extraEmails.length ? extraEmails : undefined,
+      phone: String(data.get("phone") || "").trim() || undefined,
+      summary: report.summary,
+      verdict: report.verdict,
+      score: report.score,
+      recordNote: Boolean(data.get("recordNote"))
+    };
+    try {
+      const res = await api<{ ok: boolean; updatedFields: string[] }>(
+        `/api/ai-background-research/${encodeURIComponent(report.entityType)}/${encodeURIComponent(report.entityId)}/apply`,
+        { method: "POST", body: JSON.stringify(payload) }
+      );
+      closeModal();
+      if (report.entityType === "lead") await reloadLeads();
+      else if (report.entityType === "customer") {
+        const refreshed = await api<{ customers: Customer[] }>("/api/customers");
+        state.customers = refreshed.customers;
+        renderCustomers(state.customers);
+      } else {
+        const refreshed = await api<{ opportunities: WebsiteOpportunity[] }>("/api/website-opportunities");
+        state.websiteOpportunities = refreshed.opportunities;
+        renderProspectList();
+      }
+      if (payload.company && backgroundResearchResult) {
+        backgroundResearchResult.company = payload.company;
+        if (backgroundResearchSubject) backgroundResearchSubject.company = payload.company;
+        renderBackgroundResearch();
+      }
+      toast(res.updatedFields.length ? `已保存并写回：${res.updatedFields.join("、")}` : "背调结论已保存到跟进记录", "success");
+    } catch (error) {
+      toast(error instanceof Error ? error.message : "保存失败", "error");
+    } finally {
+      if (button) { button.disabled = false; button.textContent = "确认保存并写回"; }
+    }
+  });
+}
+
+/**
+ * 手动触发决策人邮箱查找弹窗（Hunter.io / Apollo.io / Clearout.io）。
+ * 仅由用户手动点击调用，避免自动消耗付费 API 额度。
+ */
+export function openDecisionMakerLookupModal(input: {
+  entityType: BackgroundResearchEntity;
+  entityId: string;
+  company: string;
+  domain?: string;
+  contactName?: string;
+  onSaved?: () => Promise<void> | void;
+}) {
+  const extractHost = (raw?: string) => {
+    const text = String(raw || "").trim();
+    if (!text) return "";
+    try {
+      const url = /^https?:\/\//iu.test(text) ? text : `https://${text}`;
+      return new URL(url).hostname.replace(/^www\./i, "");
+    } catch {
+      return text;
+    }
+  };
+  const initialDomain = extractHost(input.domain);
+  openModal(
+    `查找决策人邮箱 · ${input.company}`,
+    `<div id="dmLookupRoot" class="form-grid">
+      <p class="form-field full" style="margin:0 0 6px;color:var(--text-2,#666);font-size:13px">当官网只找到 <code>info@</code> / <code>sales@</code> 或未找到决策人邮箱时，可手动选择已配置的第三方 API 按需查询并验证真伪（不会自动消耗额度）。</p>
+      <label class="form-field">企业域名 *<input id="dmLookupDomain" value="${escapeHtml(initialDomain)}" placeholder="例如 alarabia-alu.com"></label>
+      <label class="form-field">决策人姓名（可选，提高精准度）<input id="dmLookupContactName" value="${escapeHtml(input.contactName || "")}" placeholder="例如 Ahmed Hassan"></label>
+      <div class="form-field full">
+        <label style="display:flex;justify-content:space-between;align-items:center"><span>选择要手动调用的 API</span><button class="btn tiny" type="button" id="dmLookupConfigBtn">去 AI 配置填写 Key ↗</button></label>
+        <div id="dmLookupProviders" style="display:flex;gap:12px;flex-wrap:wrap;margin-top:6px">加载已配置接口中…</div>
+      </div>
+      <label class="form-field full" style="display:flex;align-items:center;gap:8px;flex-direction:row"><input type="checkbox" id="dmLookupVerifyNow" style="width:auto">查到后立即调用邮箱验证服务核验真伪（不勾选则仅做免费 MX 预筛）</label>
+      <div class="form-field full" style="display:flex;gap:8px;align-items:center">
+        <button class="btn primary" type="button" id="dmLookupRunBtn">开始手动查询</button>
+        <span id="dmLookupStatusText" style="font-size:12.5px;color:var(--text-2,#666)"></span>
+      </div>
+      <div id="dmLookupResults" class="form-field full"></div>
+    </div>`,
+    `<button class="btn" data-modal-close>关闭</button><button class="btn primary" type="button" id="dmLookupSaveBtn" disabled>保存勾选邮箱</button>`,
+    { closeOnBackdrop: false }
+  );
+
+  type LookupItem = {
+    name: string;
+    title: string;
+    email: string;
+    confidence: number;
+    source: string;
+    sourceLabel: string;
+    alreadySaved: boolean;
+    verifiedStatus: string;
+    verifiedReason: string;
+  };
+  let lastResults: LookupItem[] = [];
+
+  qs<HTMLButtonElement>("#dmLookupConfigBtn")?.addEventListener("click", () => {
+    closeModal();
+    openAiSettings("sources");
+  });
+
+  void api<{ providers: Array<{ id: "hunter" | "apollo" | "clearout"; label: string; configured: boolean }> }>("/api/contacts/enrich-providers")
+    .then(({ providers }) => {
+      const box = qs<HTMLElement>("#dmLookupProviders");
+      if (!box) return;
+      box.innerHTML = providers.map((p) => `
+        <label style="display:inline-flex;align-items:center;gap:6px;padding:6px 10px;border:1px solid var(--line,#dce3ee);border-radius:8px;cursor:pointer">
+          <input type="checkbox" name="dmProvider" value="${p.id}" ${p.configured ? "checked" : ""} style="width:auto">
+          <b>${escapeHtml(p.label)}</b>
+          ${p.configured ? badge("已配置", "green") : badge("未配置", "gray")}
+        </label>`).join("");
+    })
+    .catch(() => {
+      const box = qs<HTMLElement>("#dmLookupProviders");
+      if (box) box.innerHTML = `<span class="empty-inline">读取接口状态失败，仍可尝试勾选查询</span>`;
+    });
+
+  qs<HTMLButtonElement>("#dmLookupRunBtn")?.addEventListener("click", async () => {
+    const runBtn = qs<HTMLButtonElement>("#dmLookupRunBtn");
+    const statusText = qs<HTMLElement>("#dmLookupStatusText");
+    const resultsBox = qs<HTMLElement>("#dmLookupResults");
+    const saveBtn = qs<HTMLButtonElement>("#dmLookupSaveBtn");
+    const domain = qs<HTMLInputElement>("#dmLookupDomain")?.value.trim() || "";
+    const contactName = qs<HTMLInputElement>("#dmLookupContactName")?.value.trim() || "";
+    const verifyFound = Boolean(qs<HTMLInputElement>("#dmLookupVerifyNow")?.checked);
+    const providers = qsa<HTMLInputElement>('input[name="dmProvider"]:checked').map((el) => el.value);
+    if (!domain) { toast("请先输入企业域名（例如 alarabia-alu.com）", "error"); return; }
+    if (!providers.length) { toast("请至少勾选一个要调用的 API", "error"); return; }
+    if (runBtn) { runBtn.disabled = true; runBtn.textContent = "查询中…"; }
+    if (statusText) statusText.textContent = `正在调用 ${providers.join(" / ")} 查询 ${domain}…`;
+    try {
+      const res = await api<{
+        domain: string;
+        results: LookupItem[];
+        providerStatuses: Array<{ provider: string; label: string; configured: boolean; status: string; count: number; message: string }>;
+      }>("/api/contacts/enrich-lookup", {
+        method: "POST",
+        body: JSON.stringify({
+          entityType: input.entityType,
+          entityId: input.entityId,
+          providers,
+          domain,
+          contactName,
+          verifyFound
+        })
+      });
+      lastResults = res.results || [];
+      if (statusText) statusText.textContent = `共查到 ${lastResults.length} 条记录`;
+      const statusHtml = res.providerStatuses.map((s) =>
+        `<div style="font-size:12px;margin-bottom:4px"><b>${escapeHtml(s.label)}</b>：${badge(s.status === "ok" ? `命中 ${s.count}` : s.status === "unconfigured" ? "未配置" : "失败", s.status === "ok" ? "green" : s.status === "unconfigured" ? "gray" : "red")} ${escapeHtml(s.message)}</div>`
+      ).join("");
+      const listHtml = lastResults.length
+        ? `<div style="margin-top:8px;max-height:240px;overflow:auto;border:1px solid var(--line,#dce3ee);border-radius:8px;padding:8px">
+            <label style="display:flex;align-items:center;gap:6px;font-size:12px;margin-bottom:8px;color:var(--text-2,#555)"><input type="checkbox" id="dmPromoteFirstPrimary" style="width:auto">将第一条勾选的决策人邮箱设为主邮箱（原主邮箱保留为备用）</label>
+            ${lastResults.map((item, idx) => `
+              <label style="display:flex;align-items:center;gap:8px;padding:6px 4px;border-top:1px solid var(--line-soft,#eef1f6);cursor:pointer">
+                <input type="checkbox" data-dm-pick="${idx}" ${!item.alreadySaved && item.email ? "checked" : ""} ${!item.email ? "disabled" : ""} style="width:auto">
+                <span style="flex:1;min-width:0">
+                  <b>${escapeHtml(item.email || "无邮箱")}</b>
+                  ${item.name || item.title ? `<small style="display:block;color:var(--text-2,#666)">${escapeHtml([item.name, item.title].filter(Boolean).join(" · "))}</small>` : ""}
+                </span>
+                <span>
+                  ${badge(item.sourceLabel, "blue")}
+                  ${item.verifiedStatus ? badge(item.verifiedStatus, ["DELIVERABLE", "DOMAIN_VALID"].includes(item.verifiedStatus) ? "green" : ["INVALID", "DISPOSABLE"].includes(item.verifiedStatus) ? "red" : "amber") : ""}
+                  ${item.alreadySaved ? badge("已保存", "gray") : ""}
+                </span>
+              </label>`).join("")}
+          </div>`
+        : `<div class="empty-inline" style="margin-top:8px">本次未查到新的决策人邮箱。</div>`;
+      if (resultsBox) resultsBox.innerHTML = statusHtml + listHtml;
+      if (saveBtn) saveBtn.disabled = !lastResults.some((item) => Boolean(item.email));
+    } catch (error) {
+      if (statusText) statusText.textContent = "";
+      toast(error instanceof Error ? error.message : "查询失败", "error");
+    } finally {
+      if (runBtn) { runBtn.disabled = false; runBtn.textContent = "开始手动查询"; }
+    }
+  });
+
+  qs<HTMLButtonElement>("#dmLookupSaveBtn")?.addEventListener("click", async () => {
+    const saveBtn = qs<HTMLButtonElement>("#dmLookupSaveBtn");
+    const picked = qsa<HTMLInputElement>("[data-dm-pick]:checked")
+      .map((el) => lastResults[Number(el.dataset.dmPick)])
+      .filter((item): item is LookupItem => Boolean(item?.email));
+    if (!picked.length) { toast("请先勾选要保存的邮箱", "error"); return; }
+    const promoteFirst = Boolean(qs<HTMLInputElement>("#dmPromoteFirstPrimary")?.checked);
+    if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = "保存中…"; }
+    try {
+      const payload: Record<string, unknown> = {
+        extraEmails: picked.map((item) => ({
+          email: item.email,
+          name: item.name,
+          title: item.title,
+          source: item.sourceLabel,
+          verifiedStatus: item.verifiedStatus
+        })),
+        recordNote: true,
+        summary: `通过 ${[...new Set(picked.map((p) => p.sourceLabel))].join("/")} 补全 ${picked.length} 个联系人邮箱：${picked.map((p) => p.email).join("、")}`
+      };
+      if (promoteFirst && picked[0]) {
+        payload.email = picked[0].email;
+        if (picked[0].name) payload.contact = [picked[0].name, picked[0].title].filter(Boolean).join(" · ");
+      }
+      await api(`/api/ai-background-research/${encodeURIComponent(input.entityType)}/${encodeURIComponent(input.entityId)}/apply`, {
+        method: "POST",
+        body: JSON.stringify(payload)
+      });
+      closeModal();
+      if (input.entityType === "lead") await reloadLeads();
+      else if (input.entityType === "customer") {
+        const refreshed = await api<{ customers: Customer[] }>("/api/customers");
+        state.customers = refreshed.customers;
+        renderCustomers(state.customers);
+      }
+      await input.onSaved?.();
+      toast(`已保存 ${picked.length} 个联系人邮箱`, "success");
+    } catch (error) {
+      toast(error instanceof Error ? error.message : "保存失败", "error");
+    } finally {
+      if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = "保存勾选邮箱"; }
+    }
+  });
+}
+
+interface WebsiteInvestigateTaskView {
+  id: string;
+  url: string;
+  domain: string;
+  company: string;
+  entityType: "lead" | "prospect";
+  entityId: string;
+  status: "queued" | "probing" | "researching" | "completed" | "failed";
+  stageText: string;
+  probeEmails: string[];
+  score?: number;
+  verdict?: string;
+  queue?: import("./models").EngineCliQueueStatus | null;
+  error?: string;
+}
+
+const watchedInvestigateTaskIds = new Set<string>();
+let investigatePollTimer: number | null = null;
+let investigatePollTicks = 0;
+
+function startWebsiteInvestigatePolling(taskIds: string[]) {
+  taskIds.forEach((id) => watchedInvestigateTaskIds.add(id));
+  investigatePollTicks = 0;
+  if (investigatePollTimer !== null) return;
+  const poll = async () => {
+    investigatePollTicks += 1;
+    if (!watchedInvestigateTaskIds.size || investigatePollTicks > 90) {
+      if (investigatePollTimer !== null) {
+        window.clearInterval(investigatePollTimer);
+        investigatePollTimer = null;
+      }
+      watchedInvestigateTaskIds.clear();
+      return;
+    }
+    try {
+      const { tasks } = await api<{ tasks: WebsiteInvestigateTaskView[] }>("/api/website-investigate/tasks");
+      let anyFinished = false;
+      for (const task of tasks) {
+        if (!watchedInvestigateTaskIds.has(task.id)) continue;
+        if (task.status === "completed") {
+          watchedInvestigateTaskIds.delete(task.id);
+          anyFinished = true;
+          const emailNote = task.probeEmails?.length ? ` · 发现 ${task.probeEmails.length} 个邮箱` : "";
+          const scoreNote = typeof task.score === "number" ? `（${task.score} 分）` : "";
+          toast(`「${task.company || task.domain}」后台调查已完成并自动保存${scoreNote}${emailNote}，请前往审阅`, "success");
+        } else if (task.status === "failed") {
+          watchedInvestigateTaskIds.delete(task.id);
+          anyFinished = true;
+          toast(`「${task.company || task.domain}」后台调查未完成：${task.error || task.stageText}`, "error");
+        }
+      }
+      if (anyFinished) {
+        void reloadLeads().catch(() => undefined);
+        void api<{ opportunities: WebsiteOpportunity[] }>("/api/tools/website-opportunities")
+          .then((res) => { state.websiteOpportunities = res.opportunities; renderProspectList(); })
+          .catch(() => undefined);
+      }
+      if (!watchedInvestigateTaskIds.size && investigatePollTimer !== null) {
+        window.clearInterval(investigatePollTimer);
+        investigatePollTimer = null;
+      }
+    } catch {
+      // 网络抖动时静默等待下次轮询
+    }
+  };
+  investigatePollTimer = window.setInterval(() => void poll(), 4000);
+}
+
+/** 网址后台自动调查弹窗：粘贴 1 个或多个海外潜在客户网址，提交后立即返回，后台自动完成建档 + 探测 + 背调 + 自动保存并通知审阅 */
+export function openWebsiteInvestigateModal(prefill: {
+  url?: string;
+  country?: string;
+  target?: "lead" | "prospect";
+  source?: ResearchEngineSource;
+} = {}) {
+  const defaultTarget = prefill.target || "lead";
+  const defaultSource = prefill.source || effectiveResearchSource();
+  openModal(
+    "提交网址 · 后台自动调查",
+    `<form id="websiteInvestigateForm" class="form-grid">
+      <p class="form-field full" style="margin:0 0 6px;color:var(--text-2,#666);font-size:13px">粘贴 1 个或多个海外潜在客户网址（每行一个，最多 10 个）。<b>提交后立即返回</b>，系统在后台自动完成：<b>① 登记建档 → ② 官网探测（提取全部公开邮箱） → ③ 背景调查 → ④ 自动保存结果并发送审阅通知</b>。</p>
+      <label class="form-field full">客户官网网址 *（可粘贴多行批量提交）<textarea name="urls" rows="3" required placeholder="例如：&#10;https://alarabia-alu.com/en/&#10;https://example-company.com">${escapeHtml(prefill.url || "")}</textarea></label>
+      <label class="form-field">国家 / 地区（选填）<input name="country" placeholder="留空自动从官网或域名识别" value="${escapeHtml(prefill.country || "")}"></label>
+      <label class="form-field">调查方式${engineSourceSelectHtml("websiteInvestigateSource", "research", defaultSource)}</label>
+      <label class="form-field full">建档位置<select name="target">
+        <option value="lead" ${defaultTarget === "lead" ? "selected" : ""}>线索管理（自动创建/关联线索，推荐）</option>
+        <option value="prospect" ${defaultTarget === "prospect" ? "selected" : ""}>搜客清单（登记为候选企业）</option>
+      </select></label>
+      <div id="websiteInvestigateStatus" class="form-field full" style="font-size:12.5px;color:var(--accent,#3157d5);min-height:18px"></div>
+    </form>`,
+    `<button class="btn" data-modal-close>取消</button><button class="btn primary" type="submit" form="websiteInvestigateForm">提交后台调查</button>`,
+    { closeOnBackdrop: false }
+  );
+  void ensureAiEngineSettings().then(() => {
+    const sel = qs<HTMLSelectElement>("#websiteInvestigateSource");
+    if (sel && !prefill.source) sel.value = effectiveResearchSource();
+  });
+  const form = qs<HTMLFormElement>("#websiteInvestigateForm");
+  form?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = qs<HTMLButtonElement>('button[form="websiteInvestigateForm"]');
+    const statusBox = qs<HTMLElement>("#websiteInvestigateStatus");
+    const data = new FormData(form);
+    const urls = String(data.get("urls") || "")
+      .split(/[\n,;]+/)
+      .map((item) => item.trim())
+      .filter(Boolean)
+      .slice(0, 10);
+    const country = String(data.get("country") || "").trim();
+    const target = (String(data.get("target") || "lead") === "prospect" ? "prospect" : "lead") as "lead" | "prospect";
+    const source = (qs<HTMLSelectElement>("#websiteInvestigateSource")?.value || effectiveResearchSource()) as ResearchEngineSource;
+    if (!urls.length) { toast("请输入至少一个客户官网网址", "error"); return; }
+    if (button) { button.disabled = true; button.textContent = "正在提交…"; }
+    if (statusBox) statusBox.textContent = `正在登记 ${urls.length} 个网址并加入后台调查队列…`;
+    setBackgroundResearchSourceOverride(source);
+    try {
+      const result = await api<{
+        accepted?: boolean;
+        async?: boolean;
+        tasks?: WebsiteInvestigateTaskView[];
+        rejected?: Array<{ url: string; message: string }>;
+        message?: string;
+      }>("/api/website-investigate", {
+        method: "POST",
+        body: JSON.stringify({ urls, country, target, source, async: true })
+      });
+      closeModal();
+      void reloadLeads().catch(() => undefined);
+      void api<{ opportunities: WebsiteOpportunity[] }>("/api/tools/website-opportunities")
+        .then((res) => { state.websiteOpportunities = res.opportunities; renderProspectList(); })
+        .catch(() => undefined);
+      const taskIds = (result.tasks || []).map((t) => t.id).filter(Boolean);
+      if (taskIds.length) startWebsiteInvestigatePolling(taskIds);
+      const rejectHint = result.rejected?.length ? `（${result.rejected.length} 条跳过：${result.rejected[0].message}）` : "";
+      toast(
+        `${result.message || `已提交 ${taskIds.length} 个网址至后台自动调查，完成后将自动保存并通知审阅`}${rejectHint}`,
+        "success"
+      );
+    } catch (error) {
+      if (statusBox) statusBox.textContent = "";
+      toast(error instanceof Error ? error.message : "提交后台调查失败", "error");
+    } finally {
+      if (button) { button.disabled = false; button.textContent = "提交后台调查"; }
+    }
+  });
 }
 
 function developmentEmailBack() {
@@ -432,7 +905,30 @@ function renderDevelopmentEmailPage() {
       <aside class="mail-studio-context">
         <section>
           <h2>收件人</h2>
-          <label><span>邮箱</span><input id="developmentEmailTo" value="${escapeHtml(draft.to)}" placeholder="name@company.com"></label>
+          <label><span>主发邮箱</span><input id="developmentEmailTo" value="${escapeHtml(draft.to)}" placeholder="name@company.com"></label>
+          ${draft.candidateEmails && draft.candidateEmails.length > 0 ? (() => {
+            const primaryBounced = draft.candidateEmails.find((item) => item.isPrimary)?.bouncedAt;
+            const selectedSet = new Set(developmentEmailSelectedRecipients.map((item) => item.toLowerCase()));
+            return `
+              ${primaryBounced ? `<div style="margin:6px 0;font-size:12px;color:#b45309">主邮箱曾发生退信，已自动优先选择可用备用邮箱</div>` : ""}
+              <div class="mail-candidate-emails" style="margin-top:8px;display:flex;flex-direction:column;gap:6px">
+                <small style="color:var(--text-2,#666)">已保存的邮箱（可单选切换，或勾选多个分别独立发送）：</small>
+                ${draft.candidateEmails.map((opt) => {
+                  const checked = selectedSet.has(opt.email.toLowerCase());
+                  const tags = [
+                    opt.isPrimary ? badge("主", "green") : badge("备", "gray"),
+                    opt.repliedAt ? badge("已回复", "green") : "",
+                    opt.bouncedAt ? badge("已退信", "red") : "",
+                    opt.verifiedStatus === "DELIVERABLE" ? badge("有效", "green") : opt.verifiedStatus === "INVALID" ? badge("无效", "red") : ""
+                  ].filter(Boolean).join("");
+                  return `<label style="display:flex;align-items:flex-start;gap:6px;font-size:12px;padding:5px 7px;border:1px solid var(--line,#e2e8f0);border-radius:6px;cursor:pointer">
+                    <input type="checkbox" data-mail-recipient-check="${escapeHtml(opt.email)}" ${checked ? "checked" : ""} style="width:auto;margin-top:2px">
+                    <span style="flex:1;min-width:0;word-break:break-all"><b>${escapeHtml(opt.email)}</b>${opt.name || opt.title ? `<small style="display:block;color:var(--text-2,#666)">${escapeHtml([opt.name, opt.title].filter(Boolean).join(" · "))}</small>` : ""}</span>
+                    <span style="display:flex;gap:3px;flex-wrap:wrap">${tags}</span>
+                  </label>`;
+                }).join("")}
+              </div>`;
+          })() : ""}
           <dl><div><dt>联系人</dt><dd>${escapeHtml(draft.recipientName)}</dd></div><div><dt>公司</dt><dd>${escapeHtml(draft.recipientCompany)}</dd></div></dl>
         </section>
         <section>
@@ -585,6 +1081,21 @@ function renderDevelopmentEmailPage() {
   });
   qs<HTMLTextAreaElement>("#developmentEmailGoal", box)?.addEventListener("input", (event) => { developmentEmailGoal = (event.currentTarget as HTMLTextAreaElement).value; });
   qs<HTMLInputElement>("#developmentEmailNext", box)?.addEventListener("input", (event) => { developmentEmailNextFollowAt = (event.currentTarget as HTMLInputElement).value; });
+  qsa<HTMLInputElement>("[data-mail-recipient-check]", box).forEach((checkbox) => checkbox.addEventListener("change", () => {
+    const checked = qsa<HTMLInputElement>("[data-mail-recipient-check]:checked", box)
+      .map((el) => el.dataset.mailRecipientCheck || "")
+      .filter(Boolean);
+    developmentEmailSelectedRecipients = checked;
+    if (checked.length && developmentEmailDraft) {
+      developmentEmailDraft.to = checked[0];
+      const toInput = qs<HTMLInputElement>("#developmentEmailTo", box);
+      if (toInput) toInput.value = checked[0];
+    }
+    const sendBtn = qs<HTMLButtonElement>("[data-mail-send]", box);
+    if (sendBtn && developmentEmailChannel === "email" && !developmentEmailSending) {
+      sendBtn.textContent = checked.length > 1 ? `分别发送 (${checked.length} 个邮箱)` : "发送邮件";
+    }
+  }));
   qsa<HTMLButtonElement>("[data-mail-config]", box).forEach((button) => button.addEventListener("click", () => activateNavView(button.dataset.mailConfig || "profile")));
 }
 
@@ -604,6 +1115,7 @@ function applyDevelopmentEmailDraftResponse(result: DevelopmentEmailDraftRespons
   developmentEmailBriefInfo = result.brief || null;
   developmentEmailQuality = result.quality || null;
   developmentEmailDraft = result.draft;
+  developmentEmailSelectedRecipients = result.draft.to ? [result.draft.to] : [];
   developmentEmailScenarioDrafts.set(developmentEmailScenario, {
     subject: result.draft.subject,
     body: result.draft.body,
@@ -758,38 +1270,74 @@ async function sendDevelopmentEmailFromStudio() {
   if (!subject || !developmentEmailDraft || developmentEmailSending) return;
   syncDevelopmentEmailDraft();
   developmentEmailNextFollowAt = qs<HTMLInputElement>("#developmentEmailNext")?.value.trim() || developmentEmailNextFollowAt;
+  const targets = [...new Set(
+    (developmentEmailSelectedRecipients.length > 1
+      ? developmentEmailSelectedRecipients
+      : [developmentEmailDraft.to]
+    ).map((item) => item.trim()).filter(Boolean)
+  )];
+  if (!targets.length) {
+    toast("请至少填写或勾选一个收件邮箱", "error");
+    return;
+  }
+  const multi = targets.length > 1;
   if (!await confirmAction({
-    title: "确认发送开发信",
-    message: "邮件将通过绑定邮箱真实发出。打开和点击仅作为追踪信号，不能等同于客户意向。",
+    title: multi ? `确认分别发送给 ${targets.length} 个邮箱` : "确认发送开发信",
+    message: multi
+      ? "系统将向每个勾选邮箱单独发送一封邮件（互不抄送），每封独立追踪打开、退信与回信；任意一封收到回复都会自动关联到此档案并将回信邮箱提升为主邮箱。"
+      : "邮件将通过绑定邮箱真实发出。打开和点击仅作为追踪信号，不能等同于客户意向。",
     detailLabel: "发件 / 收件",
-    detail: `${developmentEmailDraft.from || state.user?.outboundEmail || "待配置"} → ${developmentEmailDraft.to}`,
+    detail: `${developmentEmailDraft.from || state.user?.outboundEmail || "待配置"} → ${targets.join("、")}`,
     consequences: [`客户：${developmentEmailDraft.recipientCompany}`, `主题：${developmentEmailDraft.subject}`],
-    confirmLabel: "确认发送",
+    confirmLabel: multi ? `确认分别发送 (${targets.length})` : "确认发送",
     tone: "normal"
   })) return;
   developmentEmailRequestId ||= prospectRequestId("development-email-studio");
   developmentEmailSending = true;
   renderDevelopmentEmailPage();
+  const succeeded: string[] = [];
+  const failed: Array<{ email: string; reason: string }> = [];
+  let lastSimulated = false;
+  let lastReplayed = false;
   try {
-    const result = await api<{ sent: { simulated: boolean; replayed?: boolean }; user: User }>("/api/development-email/send", {
-      method: "POST",
-      body: JSON.stringify({
-        entityType: subject.entityType,
-        entityId: subject.entityId,
-        to: developmentEmailDraft.to,
-        subject: developmentEmailDraft.subject,
-        body: developmentEmailDraft.body,
-        nextFollowAt: developmentEmailNextFollowAt,
-        requestId: developmentEmailRequestId
-      })
-    });
-    state.user = result.user;
-    localStorage.setItem(storage.user, JSON.stringify(result.user));
-    applyAuthedUser(result.user);
+    for (let idx = 0; idx < targets.length; idx++) {
+      const targetEmail = targets[idx];
+      const reqId = multi ? `${developmentEmailRequestId}:${idx + 1}` : developmentEmailRequestId;
+      try {
+        const result = await api<{ sent: { simulated: boolean; replayed?: boolean }; user: User }>("/api/development-email/send", {
+          method: "POST",
+          body: JSON.stringify({
+            entityType: subject.entityType,
+            entityId: subject.entityId,
+            to: targetEmail,
+            subject: developmentEmailDraft.subject,
+            body: developmentEmailDraft.body,
+            nextFollowAt: developmentEmailNextFollowAt,
+            requestId: reqId
+          })
+        });
+        state.user = result.user;
+        localStorage.setItem(storage.user, JSON.stringify(result.user));
+        applyAuthedUser(result.user);
+        succeeded.push(targetEmail);
+        lastSimulated = result.sent.simulated;
+        lastReplayed = Boolean(result.sent.replayed);
+      } catch (err) {
+        failed.push({ email: targetEmail, reason: err instanceof Error ? err.message : "发送失败" });
+      }
+    }
     developmentEmailRequestId = "";
-    toast(result.sent.replayed ? "发送结果已确认，未重复发送" : result.sent.simulated ? "开发信已发送（测试记录）" : "开发信已发送");
-  } catch (error) {
-    toast(error instanceof Error ? error.message : "开发信发送失败", "error");
+    if (multi) {
+      if (failed.length === 0) {
+        toast(`已分别向 ${succeeded.length} 个邮箱独立发送成功${lastSimulated ? "（测试记录）" : ""}`, "success");
+      } else {
+        toast(`成功 ${succeeded.length} 个，失败 ${failed.length} 个（${failed[0].email}：${failed[0].reason}）`, succeeded.length ? "warn" : "error");
+      }
+    } else if (failed.length) {
+      toast(failed[0].reason, "error");
+    } else {
+      toast(lastReplayed ? "发送结果已确认，未重复发送" : lastSimulated ? "开发信已发送（测试记录）" : "开发信已发送");
+    }
   } finally {
     developmentEmailSending = false;
     renderDevelopmentEmailPage();
@@ -807,6 +1355,7 @@ export function openDevelopmentEmail(entityType: BackgroundResearchEntity, entit
   developmentEmailScenarioDrafts.clear();
   developmentEmailNextFollowAt = "";
   developmentEmailRequestId = "";
+  developmentEmailSelectedRecipients = [];
   closeLeadDrawer();
   closeCustomerDrawer();
   activateNavView("development-email", () => void generateDevelopmentEmailDraftPage());

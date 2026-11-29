@@ -109,6 +109,27 @@ check("精确邮箱优先于域名匹配", () => {
   assert.equal(hit?.matchSource, "address");
 });
 
+check("多邮箱（extraEmails）精确匹配与官网域名兜底关联", () => {
+  const multiIndex = buildContactIndex(
+    [],
+    [
+      {
+        id: "lead_arabia",
+        company: "Al Arabia Aluminum",
+        email: "Sales@alarabia-alu.com",
+        extraEmails: [{ email: "info@alarabia-alu.com" }],
+        sourceUrl: "https://alarabia-alu.com/en/"
+      }
+    ]
+  );
+  const backupHit = resolveMailEntity(multiIndex, "info@alarabia-alu.com", []);
+  assert.equal(backupHit?.entityId, "lead_arabia");
+  assert.equal(backupHit?.matchSource, "address");
+  const colleagueHit = resolveMailEntity(multiIndex, "ceo@alarabia-alu.com", []);
+  assert.equal(colleagueHit?.entityId, "lead_arabia");
+  assert.equal(colleagueHit?.matchSource, "domain");
+});
+
 // 回归：收件箱同步只传发件人。传 to 会把每封来信都挂到「邮箱登记成我方地址」的那个主体上。
 check("收件箱归属绝不能拿我方收件地址去匹配", () => {
   const selfIndex = buildContactIndex([], [{ id: "lead_self", company: "Self", email: "me@demo-supplier.com" }]);

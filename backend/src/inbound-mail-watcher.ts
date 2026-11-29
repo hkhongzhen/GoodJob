@@ -304,6 +304,56 @@ export class InboundMailWatcher {
     return summary;
   }
 
+  private emailDomainPart(address: string): string {
+    const idx = address.indexOf("@");
+    return idx > 0 ? address.slice(idx + 1).trim().toLowerCase() : "";
+  }
+
+  private isPublicWebmailDomain(domain: string): boolean {
+    return /^(gmail|googlemail|outlook|hotmail|live|yahoo|qq|163|126|sina|foxmail|aol|icloud|mail)\./.test(domain)
+      || ["gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "yahoo.com", "qq.com", "163.com", "126.com", "sina.com", "foxmail.com", "aol.com", "icloud.com", "mail.com"].includes(domain);
+  }
+
+  private promoteReplyingEmail(
+    entity: { email?: string; extraEmails?: Array<{ email: string; name?: string; title?: string; source?: string; verifiedStatus?: string; bouncedAt?: string; repliedAt?: string }> },
+    replyAddress: string,
+    occurredAt: string
+  ): { promoted: boolean; previousPrimary: string } {
+    const cleanReply = replyAddress.trim();
+    if (!cleanReply || !cleanReply.includes("@")) return { promoted: false, previousPrimary: entity.email || "" };
+    const replyKey = cleanReply.toLowerCase();
+    const prevPrimary = String(entity.email || "").trim();
+    const extras = [...(entity.extraEmails || [])];
+    if (prevPrimary.toLowerCase() === replyKey) {
+      return { promoted: false, previousPrimary: prevPrimary };
+    }
+    const remaining = extras.filter((item) => String(item.email || "").trim().toLowerCase() !== replyKey);
+    if (prevPrimary && !remaining.some((item) => String(item.email || "").trim().toLowerCase() === prevPrimary.toLowerCase())) {
+      remaining.unshift({ email: prevPrimary, source: "原主邮箱" });
+    }
+    entity.email = cleanReply;
+    entity.extraEmails = remaining.slice(0, 12);
+    void occurredAt;
+    return { promoted: true, previousPrimary: prevPrimary };
+  }
+
+  private markBouncedExtraEmail(
+    entity: { email?: string; extraEmails?: Array<{ email: string; bouncedAt?: string }> },
+    bouncedAddress: string,
+    occurredAt: string
+  ): { nextBackupEmail: string } {
+    const key = bouncedAddress.trim().toLowerCase();
+    for (const item of entity.extraEmails || []) {
+      if (String(item.email || "").trim().toLowerCase() === key) {
+        item.bouncedAt = occurredAt;
+      }
+    }
+    const nextBackup = (entity.extraEmails || []).find((item) =>
+      item.email && !item.bouncedAt && item.email.trim().toLowerCase() !== key
+    )?.email || "";
+    return { nextBackupEmail: nextBackup };
+  }
+
   private findLog(user: User, messageIds: string[], fromAddress: string, recipients: string[]) {
     const owned = this.store.outboundEmailLogs.filter((item) => item.ownerId === user.id);
     for (const id of messageIds) {
@@ -316,6 +366,18 @@ export class InboundMailWatcher {
         .filter((item) => (item.to || "").toLowerCase() === address)
         .sort((a, b) => new Date(b.sentAt).getTime() - new Date(a.sentAt).getTime())[0];
       if (hit) return hit;
+    }
+    // 同域名兜底：当发给 info@ / sales@，由该公司同事（如 boss@同域）直接回信且无 In-Reply-To 时，
+    // 仅当该企业域名在该用户外发日志中唯一指向同一实体时才自动关联，避免串线。
+    const fromDomain = this.emailDomainPart(fromAddress);
+    if (fromDomain && !this.isPublicWebmailDomain(fromDomain)) {
+      const domainHits = owned
+        .filter((item) => this.emailDomainPart((item.to || "").toLowerCase()) === fromDomain)
+        .sort((a, b) => new Date(b.sentAt).getTime() - new Date(a.sentAt).getTime());
+      const entityKeys = new Set(domainHits.map((item) => `${item.entityType}:${item.entityId}`));
+      if (domainHits.length && entityKeys.size === 1) {
+        return domainHits[0];
+      }
     }
     return undefined;
   }
@@ -385,31 +447,55 @@ export class InboundMailWatcher {
         requestId: inboundRequestId
       })?.id || "";
     }
+    const replyFromAddress = senderAddress(parsed) || log.to;
     if (log.entityType === "lead" && log.entityId) {
       const lead = this.store.leads.find((item) => item.id === log.entityId);
+      let extraNote = "";
       if (lead && !bounce) {
         // 回复闭环标记：线索列表绿色邮箱图标 + stopOnReply 都依赖该字段
         lead.lastEmailReplyAt = occurredAt;
+        const promoted = this.promoteReplyingEmail(lead, replyFromAddress, occurredAt);
+        if (promoted.promoted) {
+          extraNote = `（已自动将回信邮箱 ${replyFromAddress} 设为主邮箱${promoted.previousPrimary ? `，原主邮箱 ${promoted.previousPrimary} 已保留为备用` : ""}）`;
+        }
+      } else if (lead && bounce) {
+        const bounceInfo = this.markBouncedExtraEmail(lead, log.to || replyFromAddress, occurredAt);
+        if (bounceInfo.nextBackupEmail) {
+          extraNote = `（该邮箱已退信，下次写开发信将自动优先切换至备用邮箱 ${bounceInfo.nextBackupEmail}）`;
+        }
       }
       this.store.leadActivities.unshift({
         id: `la_imap_${inboundMessageId.slice(0, 24)}_${Date.now()}`,
         leadId: log.entityId,
         type: "email",
-        content: bounce
-          ? `开发信退信：${subject}`
-          : `收到客户回信：${subject}`,
+        content: (bounce
+          ? `开发信退信（${log.to}）：${subject}`
+          : `收到客户回信（${replyFromAddress}）：${subject}`) + extraNote,
         operatorId: log.ownerId,
         nextFollowAt: "",
         createdAt: occurredAt
       });
     } else if (log.entityType === "customer" && log.entityId) {
+      const customer = this.store.customers.find((item) => item.id === log.entityId);
+      let extraNote = "";
+      if (customer && !bounce) {
+        const promoted = this.promoteReplyingEmail(customer, replyFromAddress, occurredAt);
+        if (promoted.promoted) {
+          extraNote = `（已自动将回信邮箱 ${replyFromAddress} 设为主邮箱${promoted.previousPrimary ? `，原主邮箱 ${promoted.previousPrimary} 已保留为备用` : ""}）`;
+        }
+      } else if (customer && bounce) {
+        const bounceInfo = this.markBouncedExtraEmail(customer, log.to || replyFromAddress, occurredAt);
+        if (bounceInfo.nextBackupEmail) {
+          extraNote = `（该邮箱已退信，下次写开发信将自动优先切换至备用邮箱 ${bounceInfo.nextBackupEmail}）`;
+        }
+      }
       this.store.customerActivities.unshift({
         id: `ca_imap_${inboundMessageId.slice(0, 24)}_${Date.now()}`,
         customerId: log.entityId,
         type: "email",
-        content: bounce
-          ? `开发信退信：${subject}`
-          : `收到客户回信：${subject}`,
+        content: (bounce
+          ? `开发信退信（${log.to}）：${subject}`
+          : `收到客户回信（${replyFromAddress}）：${subject}`) + extraNote,
         operatorId: log.ownerId,
         nextReminder: "",
         createdAt: occurredAt

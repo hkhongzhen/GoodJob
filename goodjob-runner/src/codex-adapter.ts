@@ -145,8 +145,12 @@ export function parseCodexCliProfile(prompt: string): { prompt: string; profile:
 
 /** `-c` 覆盖项（放在子命令之前）与 exec 子命令参数（放在 exec 之后） */
 export function codexProfileArgs(profile: CodexCliProfile): { config: string[]; exec: string[] } {
+  // gpt-6.* 系列模型最低支持 low，传 minimal 会触发 400 unsupported_value，自动兜底到 low
+  const effectiveEffort = profile.effort === "minimal" && /^gpt-6/iu.test(profile.model)
+    ? "low"
+    : profile.effort;
   return {
-    config: profile.effort ? ["-c", `model_reasoning_effort=${JSON.stringify(profile.effort)}`] : [],
+    config: effectiveEffort ? ["-c", `model_reasoning_effort=${JSON.stringify(effectiveEffort)}`] : [],
     exec: profile.model ? ["-m", profile.model] : []
   };
 }
@@ -225,9 +229,11 @@ export async function executeCodexTask(task: ClaimedTask, options: CodexExecutio
   // CRM 写在首行的模型 / 思考档位标记：翻译成 Codex 参数，并从提示词里剥掉
   const { prompt: taskBody, profile } = parseCodexCliProfile(task.prompt);
   const profileArgs = codexProfileArgs(profile);
+  const enableLiveWebSearch = String(process.env.GOODJOB_CODEX_WEB_SEARCH || "live").trim().toLowerCase() !== "off";
   const args = [
     ...(options.codexArgumentPrefix || []),
     ...(options.browserMcpUrl ? ["-c", `mcp_servers.goodjob_browser.url=${JSON.stringify(options.browserMcpUrl)}`] : []),
+    ...(enableLiveWebSearch ? ["-c", 'web_search="live"'] : []),
     ...profileArgs.config,
     "--approve-for-me",
     "exec", ...profileArgs.exec, "-C", workspace,
@@ -243,6 +249,7 @@ export async function executeCodexTask(task: ClaimedTask, options: CodexExecutio
 
   let finalText = "";
   let stderr = "";
+  let streamError = "";
   let fallbackOutput = "";
   let codexThreadId = "";
   let outputTruncated = false;
@@ -265,6 +272,13 @@ export async function executeCodexTask(task: ClaimedTask, options: CodexExecutio
     try {
       const event = JSON.parse(line) as Record<string, unknown>;
       if (event.type === "thread.started") codexThreadId = String(event.thread_id || "");
+      if (event.type === "error") {
+        const msg = clipped(event.message || record(event.error).message || "", 1200);
+        if (msg) streamError = msg;
+      } else if (event.type === "turn.failed") {
+        const msg = clipped(record(event.error).message || event.message || "", 1200);
+        if (msg) streamError = msg;
+      }
       if (event.type === "turn.completed") {
         turnCompleted = true;
         completionStop = setTimeout(() => {
@@ -325,7 +339,7 @@ export async function executeCodexTask(task: ClaimedTask, options: CodexExecutio
   const resultText = redact(finalText || (exit.code === 0 ? fallbackOutput.trim() : ""));
   const errorMessage = redact(timedOut
     ? `Codex 执行超过 ${task.timeoutSeconds} 秒，已停止`
-    : exit.error?.message || (exit.code === 0 || turnCompleted ? "" : stderr.trim() || `Codex CLI 退出码：${exit.code ?? exit.signal ?? "unknown"}`));
+    : exit.error?.message || (exit.code === 0 || turnCompleted ? "" : stderr.trim() || streamError || `Codex CLI 退出码：${exit.code ?? exit.signal ?? "unknown"}`));
   return {
     status: cancelled ? "cancelled" : (exit.code === 0 || turnCompleted) && !timedOut ? "succeeded" : "failed",
     resultText,

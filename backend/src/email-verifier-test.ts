@@ -111,6 +111,33 @@ assert.equal(reoonBad.status, "INVALID");
 assert.match(reoonBad.reason, /Reoon/);
 apiBody = { status: "safe", overall_score: 98 };
 assert.equal((await verifyEmail(team, "r2@good.com")).status, "DELIVERABLE");
+
+// Clearout.io
+setEmailVerificationPolicyRuntime(serializeEmailVerificationPolicy({
+  enabled: true, provider: "clearout", apiKey: "clearout-key", staleDays: 10, blockStatuses: ["INVALID", "DISPOSABLE"], requireVerified: false
+}));
+apiBody = { status: "success", data: { status: "valid", safe_to_send: "yes", catch_all: "no", disposable: "no", role: "no" } };
+const clearoutOk = await verifyEmail(team, "c1@good.com");
+assert.equal(clearoutOk.status, "DELIVERABLE");
+assert.equal(clearoutOk.provider, "clearout");
+assert.match(clearoutOk.reason, /Clearout/);
+apiBody = { status: "success", data: { status: "valid", catch_all: "yes", disposable: "no", role: "yes" } };
+const clearoutCatch = await verifyEmail(team, "c2@good.com");
+assert.equal(clearoutCatch.status, "CATCH_ALL");
+assert.equal(clearoutCatch.isCatchAll, true);
+
+// Hunter.io Verifier
+setEmailVerificationPolicyRuntime(serializeEmailVerificationPolicy({
+  enabled: true, provider: "hunter", apiKey: "hunter-key", staleDays: 10, blockStatuses: ["INVALID", "DISPOSABLE"], requireVerified: false
+}));
+apiBody = { data: { status: "valid", score: 94, accept_all: false, disposable: false, role: false } };
+const hunterOk = await verifyEmail(team, "h1@good.com");
+assert.equal(hunterOk.status, "DELIVERABLE");
+assert.equal(hunterOk.provider, "hunter");
+assert.match(hunterOk.reason, /Hunter/);
+apiBody = { data: { status: "invalid", score: 12, accept_all: false, disposable: false, role: false } };
+assert.equal((await verifyEmail(team, "h2@good.com")).status, "INVALID");
+
 setEmailVerificationPolicyRuntime(raw);
 
 // 自动预筛：只做免费预筛，不调 API；手动验证再补调 API
