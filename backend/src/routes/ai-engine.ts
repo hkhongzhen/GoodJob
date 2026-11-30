@@ -379,7 +379,20 @@ export function registerAiEngineRoutes(app: Express) {
     if (body.business) { prospect.business = body.business; updatedFields.push("主营业务"); }
     if (body.contact) { prospect.contact = body.contact; updatedFields.push("联系人"); }
     if (body.email || body.phone) {
-      prospect.contactInfo = [body.email, body.phone].filter(Boolean).join(" / ");
+      const incoming = [body.email, body.phone].filter(Boolean) as string[];
+      const existingTokens = String(prospect.contactInfo || "")
+        .split(/\s*(?:\||\/|;|；|,|，)\s*/u)
+        .map((token) => token.trim())
+        .filter(Boolean);
+      const seen = new Set<string>();
+      const merged: string[] = [];
+      for (const token of [...incoming, ...existingTokens]) {
+        const key = token.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        merged.push(token);
+      }
+      prospect.contactInfo = merged.join(" | ").slice(0, 320);
       updatedFields.push("联系方式");
     }
     await persistCandidateChanges(store, [prospect], false);

@@ -70,6 +70,26 @@ export function renderProfile(user = state.user) {
 // 发件邮箱池：登记多个 SMTP 发件邮箱，自动发信方案按「每 N 封」轮换使用
 // ---------------------------------------------------------------------------
 
+export interface SenderMailboxRuntimeStats {
+  sentToday: number;
+  dailyLimit: number;
+  dailyLimitReached: boolean;
+  dailyResetAt: string;
+  windowDays: number;
+  windowSent: number;
+  windowBounced: number;
+  bouncePercent: number;
+  accountWindowSent: number;
+  accountWindowBounced: number;
+  accountBouncePercent: number;
+  bounceGuardEnabled: boolean;
+  bounceGuardTriggered: boolean;
+  bounceGuardUnlockAt: string;
+  riskTriggered: boolean;
+  riskReason: string;
+  unlockAt: string;
+}
+
 export interface SenderMailboxView {
   id: string;
   label: string;
@@ -95,6 +115,7 @@ export interface SenderMailboxView {
   isDefault?: boolean;
   syncEnabled?: boolean;
   syncIntervalMinutes?: number;
+  runtimeStats?: SenderMailboxRuntimeStats;
 }
 
 // ── 已读追踪配置（个人设置 → 已读追踪）─────────────────────────────
@@ -141,14 +162,78 @@ export async function saveEmailTrackingConfig(button?: HTMLButtonElement | null)
   }
 }
 
-// ── 退信保护（邮箱设置 → 退信保护）─────────────────────────────────────
+// ── 退信保护（邮箱设置 → 退信保护，按单个邮箱独立统计与熔断）────────────────
+interface BounceGuardMailboxStat {
+  email: string;
+  label: string;
+  sent: number;
+  bounced: number;
+  percent: number;
+  triggered: boolean;
+  unlockAt?: string;
+  unlockInMs?: number;
+}
+
 interface BounceGuardView {
+  scope?: "per_mailbox";
   config: { enabled: boolean; maxBouncePercent: number; windowDays: number; minSample: number; source: string };
-  stats: { sent: number; bounced: number; percent: number; triggered: boolean };
+  mailboxes?: BounceGuardMailboxStat[];
+  stats: {
+    sent: number;
+    bounced: number;
+    percent: number;
+    triggered: boolean;
+    triggeredCount?: number;
+    totalMailboxes?: number;
+    unlockAt?: string;
+    unlockInMs?: number;
+  };
+}
+
+let mailboxUnlockCountdownTimer: number | null = null;
+
+function formatUnlockCountdown(unlockAtIso?: string): string {
+  if (!unlockAtIso) return "";
+  const targetMs = Date.parse(unlockAtIso);
+  if (!Number.isFinite(targetMs)) return "";
+  const remaining = targetMs - Date.now();
+  if (remaining <= 0) return "即将解除（刷新即可）";
+  const totalSec = Math.ceil(remaining / 1000);
+  const days = Math.floor(totalSec / 86_400);
+  const hours = Math.floor((totalSec % 86_400) / 3_600);
+  const minutes = Math.floor((totalSec % 3_600) / 60);
+  const seconds = totalSec % 60;
+  if (days > 0) return `${days}天${hours}小时${minutes}分`;
+  if (hours > 0) return `${hours}小时${minutes}分`;
+  if (minutes > 0) return `${minutes}分${seconds}秒`;
+  return `${seconds}秒`;
+}
+
+function tickUnlockCountdowns() {
+  const nodes = qsa<HTMLElement>("[data-unlock-at]");
+  if (!nodes.length) {
+    if (mailboxUnlockCountdownTimer !== null) {
+      window.clearInterval(mailboxUnlockCountdownTimer);
+      mailboxUnlockCountdownTimer = null;
+    }
+    return;
+  }
+  nodes.forEach((node) => {
+    const iso = node.dataset.unlockAt || "";
+    const prefix = node.dataset.unlockPrefix || "解除倒计时 ";
+    node.textContent = `${prefix}${formatUnlockCountdown(iso)}`;
+  });
+}
+
+function ensureUnlockCountdownTicker() {
+  tickUnlockCountdowns();
+  if (mailboxUnlockCountdownTimer !== null) return;
+  if (!qsa<HTMLElement>("[data-unlock-at]").length) return;
+  mailboxUnlockCountdownTimer = window.setInterval(tickUnlockCountdowns, 1000);
 }
 
 function renderBounceGuard(view: BounceGuardView) {
-  const { config, stats } = view;
+  const { config, stats, mailboxes } = view;
   const enabled = qs<HTMLInputElement>("#bounceGuardEnabled");
   if (enabled) enabled.checked = config.enabled;
   setFieldValue("#bounceGuardPercent", String(config.maxBouncePercent));
@@ -156,15 +241,44 @@ function renderBounceGuard(view: BounceGuardView) {
   setFieldValue("#bounceGuardMinSample", String(config.minSample));
   const box = qs<HTMLElement>("#bounceGuardStatus");
   if (!box) return;
+  if (Array.isArray(mailboxes) && mailboxes.length > 0) {
+    const triggeredList = mailboxes.filter((item) => item.triggered);
+    const summaryBadge = !config.enabled
+      ? badge("已关闭", "gray")
+      : triggeredList.length > 0
+        ? badge(`${triggeredList.length}/${mailboxes.length} 个邮箱风控暂停中`, "red")
+        : badge(`全部 ${mailboxes.length} 个邮箱正常（按单箱独立判定）`, "green");
+    const itemsHtml = mailboxes.map((item) => {
+      const name = item.label && item.label !== item.email ? `${item.label}（${item.email}）` : item.email;
+      const statusBadge = !config.enabled
+        ? badge("已关闭", "gray")
+        : item.triggered
+          ? badge("风控暂停", "red")
+          : item.sent < config.minSample
+            ? badge(`样本不足 ${config.minSample} 封`, "gray")
+            : badge("正常", "green");
+      const unlockHtml = config.enabled && item.triggered && item.unlockAt
+        ? ` <span class="badge red" title="预计可持续发信解除时间：${escapeHtml(new Date(item.unlockAt).toLocaleString("zh-CN", { hour12: false }))}" data-unlock-at="${escapeHtml(item.unlockAt)}" data-unlock-prefix="风控解除倒计时 ">风控解除倒计时 ${escapeHtml(formatUnlockCountdown(item.unlockAt))}</span>`
+        : "";
+      return `<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:6px">${statusBadge}<b>${escapeHtml(name)}</b><small>近 ${config.windowDays} 天发出 <b>${item.sent}</b> 封，退信 <b>${item.bounced}</b> 封（<b>${item.percent}%</b>）</small>${unlockHtml}</div>`;
+    }).join("");
+    box.innerHTML = `<div>${summaryBadge}</div>${itemsHtml}`;
+    ensureUnlockCountdownTicker();
+    return;
+  }
   const figures = `近 ${config.windowDays} 天发出 <b>${stats.sent}</b> 封，退信 <b>${stats.bounced}</b> 封，退信率 <b>${stats.percent}%</b>`;
+  const unlockHtml = stats.triggered && stats.unlockAt
+    ? ` <span class="badge red" title="预计可持续发信解除时间：${escapeHtml(new Date(stats.unlockAt).toLocaleString("zh-CN", { hour12: false }))}" data-unlock-at="${escapeHtml(stats.unlockAt)}" data-unlock-prefix="预计解除倒计时 ">预计解除倒计时 ${escapeHtml(formatUnlockCountdown(stats.unlockAt))}</span>`
+    : "";
   const state = !config.enabled
     ? badge("已关闭", "gray")
     : stats.triggered
-      ? badge("已触发 · 外发暂停中", "amber")
+      ? badge("已触发 · 外发暂停中", "red")
       : stats.sent < config.minSample
         ? badge(`样本不足 ${config.minSample} 封 · 不判定`, "green")
         : badge("正常", "green");
-  box.innerHTML = `${state} <small>${figures}</small>`;
+  box.innerHTML = `${state}${unlockHtml} <small>${figures}</small>`;
+  ensureUnlockCountdownTicker();
 }
 
 export async function loadBounceGuardConfig() {
@@ -199,6 +313,7 @@ export async function saveBounceGuardConfig(button?: HTMLButtonElement | null) {
       body: JSON.stringify({ enabled, maxBouncePercent, windowDays, minSample })
     });
     renderBounceGuard(view);
+    void loadSenderMailboxes();
     toast(enabled ? "退信保护已保存，立即生效" : "退信保护已关闭", "success");
   } catch (error) {
     toast(error instanceof Error ? error.message : "保存退信保护失败", "error");
@@ -237,19 +352,35 @@ function renderSenderMailboxList() {
     return;
   }
   list.innerHTML = senderMailboxes.map((mailbox, index) => {
+    const rt = mailbox.runtimeStats;
     const status = !mailbox.enabled ? `<span class="badge gray">已停用</span>`
-      : mailbox.hasSmtpPassword ? `<span class="badge green">可用</span>`
-      : `<span class="badge amber">缺授权码</span>`;
+      : !mailbox.hasSmtpPassword ? `<span class="badge amber">缺授权码</span>`
+      : rt?.bounceGuardTriggered ? `<span class="badge red" title="${escapeHtml(rt.riskReason)}">退信风控中</span>`
+      : rt?.dailyLimitReached ? `<span class="badge amber" title="${escapeHtml(rt.riskReason)}">今日达上限</span>`
+      : `<span class="badge green">可用</span>`;
     const isDefault = mailbox.isDefault ?? (mailbox.email.toLowerCase() === (state.user?.outboundEmail || "").toLowerCase());
     const primary = isDefault ? `<span class="badge green">默认</span>` : "";
     const dkim = mailbox.dkimDomain && mailbox.dkimSelector ? `<span class="badge" style="background:#f0fdf4;border-color:#bbf7d0;color:#15803d">DKIM ${escapeHtml(mailbox.dkimSelector)}.${escapeHtml(mailbox.dkimDomain)}</span>` : "";
     const signature = mailbox.signature?.trim()
       ? `<span class="badge" style="background:#eef4fc;border-color:#d5e3f6;color:#1f5fa8" title="${escapeHtml(mailbox.signature)}">专属尾缀</span>`
       : `<span class="badge gray" title="沿用「邮件签名」里的账号级签名">通用尾缀</span>`;
+    const runtimeLine = rt ? (() => {
+      const todayBadge = `<span class="badge ${rt.dailyLimitReached ? "amber" : "gray"}">今日发信 ${rt.sentToday}/${rt.dailyLimit} 封</span>`;
+      const bounceTone = rt.bounceGuardTriggered ? "red" : rt.windowBounced > 0 ? "amber" : "gray";
+      const bounceText = rt.windowSent > 0
+        ? `近${rt.windowDays}天退信 ${rt.windowBounced}/${rt.windowSent} 封 (${rt.bouncePercent}%)`
+        : `近${rt.windowDays}天退信 ${rt.windowBounced} 封`;
+      const bounceBadge = `<span class="badge ${bounceTone}" title="该邮箱独立统计近 ${rt.windowDays} 天：发出 ${rt.windowSent} 封，退信 ${rt.windowBounced} 封 (${rt.bouncePercent}%)">${escapeHtml(bounceText)}</span>`;
+      const countdownBadge = rt.riskTriggered && rt.unlockAt
+        ? `<span class="badge ${rt.bounceGuardTriggered ? "red" : "amber"}" title="${escapeHtml(rt.riskReason)} · 预计 ${escapeHtml(new Date(rt.unlockAt).toLocaleString("zh-CN", { hour12: false }))} 自动解除" data-unlock-at="${escapeHtml(rt.unlockAt)}" data-unlock-prefix="${rt.bounceGuardTriggered ? "风控解除倒计时 " : "日限重置倒计时 "}">${rt.bounceGuardTriggered ? "风控解除倒计时 " : "日限重置倒计时 "}${escapeHtml(formatUnlockCountdown(rt.unlockAt))}</span>`
+        : "";
+      return `<small class="mailbox-runtime-stats" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:4px">${todayBadge}${bounceBadge}${countdownBadge}</small>`;
+    })() : "";
     return `<div class="mailbox-pool-row${mailbox.enabled ? "" : " is-off"}" style="--mb-i:${index}">
       <div class="mailbox-pool-main">
         <b>${escapeHtml(mailbox.label || mailbox.email)}${primary}</b>
         <small>${escapeHtml(mailbox.email)} · ${escapeHtml(mailbox.smtpHost)}:${mailbox.smtpPort} ${mailbox.smtpSecure ? "SSL" : "STARTTLS"}${mailbox.fromName ? ` · 发件人 ${escapeHtml(mailbox.fromName)}` : ""} · 日限额 ${mailbox.dailyLimit || 50}</small>
+        ${runtimeLine}
         ${dkim ? `<small>${dkim}</small>` : ""}
         <small>${signature}</small>
       </div>
@@ -262,6 +393,7 @@ function renderSenderMailboxList() {
       </div>
     </div>`;
   }).join("");
+  ensureUnlockCountdownTicker();
   qsa<HTMLButtonElement>("[data-mailbox-default]", list).forEach((button) => button.addEventListener("click", () => void setMailboxDefault(button.dataset.mailboxDefault || "", button)));
   qsa<HTMLButtonElement>("[data-mailbox-test]", list).forEach((button) => button.addEventListener("click", () => void testSenderMailbox(button.dataset.mailboxTest || "", button)));
   qsa<HTMLButtonElement>("[data-mailbox-edit]", list).forEach((button) => button.addEventListener("click", () => {

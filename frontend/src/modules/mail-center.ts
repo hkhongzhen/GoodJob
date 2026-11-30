@@ -4,7 +4,7 @@
  * 由 prototype-api.ts 拆分而来：代码逐字迁移。本模块只包含函数、类型和字面量初始化的状态，
  * 加载期执行的代码（顶层语句与依赖其他变量的初始化）都留在入口 prototype-api.ts，按原顺序执行。
  */
-import { activateNavView, closeModal, confirmAction, openModal, state } from "../prototype-api";
+import { activateNavView, closeModal, confirmAction, openModal, renderProspectList, state } from "../prototype-api";
 import { escapeHtml, qs, qsa } from "./shared";
 import { openCustomerDetailPage } from "./customer-detail";
 import { api, setButtonPending, toast } from "./ui";
@@ -308,12 +308,13 @@ function syncMailCenterColumnHeight() {
   const inbox = qs<HTMLElement>(".mc-inbox");
   const main = qs<HTMLElement>(".main");
   if (!inbox || !main) return;
-  // 整行高度 = 可视高度 − 这一行顶部在滚动容器里的位置 − 下方全部留白。
-  // 用「相对滚动容器」的偏移，页面已经往下滚过也不会算错。
+  // 保证收件列表与邮件阅读区具备充足阅读高度（至少接近整屏高度，下限 620px）：
+  // 顶部有多个账号统计卡时，整页可顺畅向下滚动，滚动后两张卡片可铺满视野放大查看；
+  // 超高屏幕下仍会顺带吃满剩余可视高度。
   const topInMain = inbox.getBoundingClientRect().top - main.getBoundingClientRect().top + main.scrollTop;
   const inset = mailCenterBottomInset(inbox, main);
-  // 下限 240：再往下两栏都只剩一条缝；窗口实在太矮时宁可整页滚一点
-  const available = Math.max(240, Math.round(main.clientHeight - topInMain - inset));
+  const comfortable = Math.max(620, Math.round(main.clientHeight - 84));
+  const available = Math.max(comfortable, Math.round(main.clientHeight - topInMain - inset));
   inbox.style.setProperty("--mc-inbox-h", `${available}px`);
 }
 
@@ -619,12 +620,31 @@ function openMailCenterCrmRecord(message: MailCenterMessage) {
 async function openMailLeadByAddress(message: MailCenterMessage, address: string) {
   try {
     const params = new URLSearchParams({ email: address });
-    const { entityId } = await api<{ entityId: string }>(`/api/mail-center/messages/${encodeURIComponent(message.id)}/contact?${params}`);
+    const result = await api<{ entityType?: "lead" | "customer" | "prospect" | ""; entityId: string }>(
+      `/api/mail-center/messages/${encodeURIComponent(message.id)}/contact?${params}`
+    );
     if (mailCenterState.activeMessageId !== message.id || qs(".view.active")?.id !== "mail-center") return;
-    if (entityId) activateNavView("leads", () => void openLead(entityId));
-    else toast("这个邮箱没有唯一可查看的线索", "info");
+    if (!result.entityId) {
+      toast("该邮箱暂未匹配到线索、客户或搜客候选", "info");
+      return;
+    }
+    if (result.entityType === "customer") {
+      const customer = state.customers.find((item) => item.id === result.entityId);
+      if (customer) {
+        activateNavView("customers", () => openCustomerDetailPage(customer));
+      } else {
+        activateNavView("customers");
+      }
+      return;
+    }
+    if (result.entityType === "prospect") {
+      state.selectedProspectId = result.entityId;
+      activateNavView("prospect-list", () => renderProspectList());
+      return;
+    }
+    activateNavView("leads", () => void openLead(result.entityId));
   } catch (error) {
-    toast(error instanceof Error ? error.message : "查找线索失败", "error");
+    toast(error instanceof Error ? error.message : "查找关联档案失败", "error");
   }
 }
 

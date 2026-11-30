@@ -1,6 +1,6 @@
 # GoodJob 个人部署交接文档
 
-更新：2026-11-28。给下一次对话（或下一位维护者）接着调试用。
+更新：2026-11-30。给下一次对话（或下一位维护者）接着调试用。
 本文刻意不含服务器 IP、SSH 密钥路径、邮箱账号和任何密码；这些在维护者本机的私有笔记里。
 
 ## 1. 现状一览
@@ -8,11 +8,11 @@
 | 项目 | 状态 |
 |---|---|
 | 部署位置 | 新加坡 VPS，Docker compose 项目名 `goodjobcrm`，网关只监听 `127.0.0.1:4188`，前面由 Caddy 反代到 `https://goodjob.360sanit.com`（**未安装**宝塔面板，`baota-update.sh` 仅为占位） |
-| 线上版本 / 分支 | `3.4.0-bc311fd-20261128-163553`；当前开发与线上一致分支：`feat/unified-mail-settings`（本仓库 fork：`hkhongzhen/GoodJob`，上游 `huangguojia/GoodJob`） |
-| 镜像模式 | `GOODJOB_IMAGE_MODE=local`（在服务器上构建；官方 registry 镜像不含本 fork 的代码）；VPS 内存 3.6GB，升级需带 `GOODJOB_ALLOW_LOW_MEMORY=true` |
+| 线上版本 / 分支 | 后端 `3.4.0-111bece-q20261130-005055` / 前端 `3.4.0-111bece-q20261130-004219`（基于完整包 `3.4.0-111bece-20261129-203115`）；当前主分支已合并同步至 `master`（本仓库 fork：`hkhongzhen/GoodJob`，上游 `huangguojia/GoodJob`） |
+| 镜像模式 | `GOODJOB_IMAGE_MODE=local`（在服务器上构建；官方 registry 镜像不含本 fork 的代码）；VPS 内存 3.6GB，完整升级需带 `GOODJOB_ALLOW_LOW_MEMORY=true`；日常纯前/后端改动走 `deploy/personal/quick-deploy.sh`（约 30–60 秒） |
 | 时区 | 所有容器统一 `America/Los_Angeles`（mysql 与 Node 容器必须同一时区，否则 `expires_at > NOW()` 类判断错位） |
-| 数据库规模 | MySQL 8.4.6，262 张表 / 3910 列（含 `leads.extra_emails_json`、`customers.extra_emails_json`） |
-| Runner（双端并发） | ① **新加坡 VPS · Codex CLI**（systemd `goodjob-vps-codex-runner.service`，`arlo` 用户，`/home/arlo/.local/bin/codex` `0.171.0`，模型 `gpt-6.2-sol`，并发 `2`，已开 `GOODJOB_CODEX_WEB_SEARCH=live` + `GOODJOB_RUNNER_DISABLE_BROWSER=1`，直连 `127.0.0.1:4188`，单条背调均耗时 ~36 秒）<br>② **Mac 本机 Runner**（`com.goodjob.local-runner.prod` LaunchAgent，指向本仓库 `goodjob-runner/dist/cli.js`，WorkBuddy CLI `2.185.0`，并发 `2`） |
+| 数据库规模 | MySQL 8.4.6，262 张表 / 3910 列（含 `leads.extra_emails_json`、`customers.extra_emails_json`、`app_settings`） |
+| Runner（双端并发） | ① **新加坡 VPS · Codex CLI**（systemd `goodjob-vps-codex-runner.service`，`arlo` 用户，`/home/arlo/.local/bin/codex` `0.171.0`，模型 `gpt-6.2-sol`，并发 `2`，已开 `GOODJOB_CODEX_WEB_SEARCH=live` + **无头 Chromium 152 + Playwright MCP `goodjob_browser`** `127.0.0.1:8931/mcp` / CDP `8933` + Ubuntu 24.04 AppArmor 配置 `/etc/apparmor.d/goodjob-playwright-chrome`，直连 `127.0.0.1:4188`）<br>② **Mac 本机 Runner**（`com.goodjob.local-runner.prod` LaunchAgent，指向本仓库 `goodjob-runner/dist/cli.js`，WorkBuddy CLI `2.185.0`，并发 `2`） |
 | WhatsApp | 已允许 Baileys（非官方通道），见第 4 节；账号创建/扫码**尚未验证** |
 
 ## 2. 目录与命令（在服务器上）
@@ -61,6 +61,30 @@
    - 搜客清单新增 **「批量 CLI 背调」** 按钮（带实时进度条与逐条评分刷新）；
    - 「候选校验报告」抽屉宽度加倍至 `min(1040px, calc(100vw - 48px))` 并优化字号、行距与双列排版。
 7. **新增回归测试**：`backend/src/website-investigate-test.ts`、`backend/src/runner-concurrency-test.ts`、`backend/src/prospect-scorecard-unified-test.ts`，以及 `goodjob-runner/src/runner-test.ts` 并发排队用例。
+
+## 3.6 2026-11-29 ~ 11-30 本轮已完成并上线功能
+
+1. **移植上游 3.6.1 自动获客流升级 + 发信 Excel 邮件总结 + 跨主机安全 Excel/CSV 导入（不含企业微信推送）**：
+   - 自动流新增「执行概览 / 候选挑选 / 实时事件 / 归档复盘」与发信完成后自动发送 Excel 总结邮件（`backend/src/outreach-send-summary.ts`）；
+   - Excel/CSV 导入改为后端直接用 `xlsx-js-style` 解析并支持大表格确定性解析（`backend/src/excel-prospect-import.ts`），避免 Docker 容器路径对宿主机/远端 Runner 不可见；
+   - 修复非 Claude 适配器下 Lfind 提示词缺协议导致 0 候选的问题（全适配器内联 `LFIND_RESULT_CONTRACT`，支持 `web_search` + `goodjob_browser` 双通道）。
+2. **VPS 无头浏览器 + Playwright MCP 就绪**：
+   - `goodjob-runner/src/browser-service.ts` 支持 Linux 无头自动探测（`--headless=new --disable-gpu --disable-dev-shm-usage`）；VPS 已配置 AppArmor 放行，启用无头 Chromium + Playwright MCP 支撑搜客与背调。
+3. **自动流第 2 步背调深度升级（决策者邮箱优先 + 邮箱验证淘汰门禁）**：
+   - 强制与手动「CLI 背调」一致（先加载团队引擎配置、CLI 2 并发、快速模式放宽至 12 轮深挖具名决策者个人邮箱），未配个人邮箱且团队启用了 Hunter/Apollo/Clearout 时自动补查；
+   - 新增邮箱验证门禁（`frontend/src/auto-flow-email-gate.ts`）：按「具名决策者个人邮箱 → 普通个人邮箱 → 采购职能邮箱 → 通用角色邮箱」顺序逐一验证，任一通过即采用并写回 CRM，全部未通过自动标记「已放弃」且不进入写信与发信。
+4. **首封开发信质量升级**：
+   - `development-email-skill.ts` 与 `ai-engine-prompts.ts` 新增称呼清洗（剥离 `· 职位`、过滤工业区/地名/泛职位称呼）、4 种首封结构与 4 种主题轮换、禁空话清单与实证价值钩子。
+5. **修复重启/升级丢配置 + 单邮箱独立退信风控与可持续解封倒计时 + 第三方验证多 Key 轮询与 Truelist.io**：
+   - 修复 `server-core.ts` 启动顺序（在 MySQL 连接池就绪后再加载 `app_settings`），彻底解决升级重启后退信保护与邮箱验证密钥丢失；
+   - 退信保护改为**按单个发信邮箱独立统计、独立熔断与独立倒计时**（不跨邮箱累计 20 封；倒计时精确算到旧退信滚出窗口、真正可持续发信的时刻；发信池轮换自动跳过风控邮箱），并在每个邮箱账号后实时展示今日发信、窗口退信与解封倒计时；
+   - 第三方邮箱验证接入 **Truelist.io**（90 秒超时 + 灰名单映射 + 超时不误标 Key 异常），支持每个服务最多 10 个 Key 按顺序轮询、累计用量显示、命中 402/429/鉴权失败自动冷却切换与手动恢复。
+6. **打通「自动获客流 → 搜客清单 → 线索管理 → 邮件中心」全链路闭环 + 邮件中心排版修复**：
+   - `/api/development-email/send` 发候选信同步写回 `website_opportunities` 与触点；
+   - 自动获客流发信完成后自动回流转入「线索管理」，统一资产继承（`hydrateConvertedLeadFromCandidate`）：保留全部邮箱并升级实发邮箱为主邮箱、迁移发信记录至 `leadActivities`、复制 `prospect` 背调至 `lead`、自动置为 `跟进中 / 已联系 / +3 天 10:00` 并自动补归属邮件中心未归属历史邮件；
+   - 邮件中心收件/发件箱双栏最小高度提升至 `620px` 起并允许页面顺畅向下滚动放大查看；发件箱点击收件人邮箱支持按「线索（含备用邮箱）→ 客户（含备用邮箱）→ 搜客候选」三级直达详情；
+   - 线上历史断链数据已完成一次性无损自愈（44 条已发信候选全部补齐并入线索、55 条邮件活动、64 份背调、48 封历史邮件补归属）。
+7. **部署提速**：新增 `deploy/personal/quick-deploy.sh`（日常前/后端增量发布约 30–60 秒）并优化 `pack.sh` 内 `Dockerfile.backend` 的 `--chown` 避免全量扫描 `node_modules`。
 
 ## 4. Baileys（非官方 WhatsApp 通道）
 

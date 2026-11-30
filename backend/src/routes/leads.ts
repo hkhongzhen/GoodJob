@@ -30,6 +30,7 @@ import {
   createLeadFromSource,
   customerWithPipeline,
   dispatchOutboundEmail,
+  markLeadContactedByEmail,
   findDuplicateLead,
   findWritableCustomer,
   leadWritableSchema,
@@ -670,19 +671,17 @@ export function registerLeadsRoutes(app: Express) {
       content: body.body,
       requestId: touchpointRequestId
     });
+    markLeadContactedByEmail(lead, { sentAt, nextFollowAt: body.nextFollowAt });
     const activity = {
       id: `la_${Date.now()}`,
       leadId: lead.id,
       type: "email" as const,
       content: `邮件发送：${body.subject}`,
       operatorId: req.user!.id,
-      nextFollowAt: body.nextFollowAt,
+      nextFollowAt: lead.nextFollowAt || "",
       createdAt: sentAt
     };
     if (!replayedTouchpoint) store.leadActivities.unshift(activity);
-    lead.lastActivityAt = "刚刚";
-    if (body.nextFollowAt) lead.nextFollowAt = body.nextFollowAt;
-    if (lead.status === "new") lead.status = "following";
     await store.persist();
     res.json({
       sent: {

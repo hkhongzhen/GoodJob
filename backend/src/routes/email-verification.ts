@@ -7,13 +7,20 @@ import { z } from "zod";
 import { requireAuth } from "../auth.js";
 import { setAppSetting } from "../app-settings.js";
 import {
+  ACTIVE_EMAIL_VERIFICATION_PROVIDERS,
   EMAIL_VERIFICATION_POLICY_KEY,
+  EMAIL_VERIFICATION_PROVIDERS,
   EMAIL_VERIFICATION_STATUSES,
+  addEmailVerifierKey,
   emailVerificationPolicyView,
   getEmailVerification,
+  removeEmailVerifierKey,
+  resetEmailVerifierKey,
   serializeEmailVerificationPolicy,
   setEmailVerificationPolicyRuntime,
   verifyEmail,
+  type ActiveEmailVerificationProvider,
+  type EmailVerificationProvider,
   type EmailVerificationRecord
 } from "../email-verifier.js";
 import { asyncRoute } from "../server-core.js";
@@ -48,18 +55,81 @@ export function registerEmailVerificationRoutes(app: Express) {
     }
     const body = z.object({
       enabled: z.boolean(),
-      provider: z.enum(["none", "zerobounce", "neverbounce", "reoon", "clearout", "hunter"]),
+      provider: z.enum(EMAIL_VERIFICATION_PROVIDERS as [EmailVerificationProvider, ...EmailVerificationProvider[]]),
       apiKey: z.string().trim().max(300).optional(),
       staleDays: z.number().int().min(1).max(365),
       blockStatuses: z.array(z.enum(EMAIL_VERIFICATION_STATUSES as [string, ...string[]])).max(EMAIL_VERIFICATION_STATUSES.length),
       requireVerified: z.boolean()
     }).parse(req.body || {});
-    const raw = serializeEmailVerificationPolicy({
-      ...body,
-      blockStatuses: body.blockStatuses as never,
-      // 留空表示沿用已保存的 Key；选择 none 时清除
-      apiKey: body.provider === "none" ? "" : body.apiKey || undefined
-    });
+    let raw: string;
+    try {
+      raw = serializeEmailVerificationPolicy({
+        ...body,
+        blockStatuses: body.blockStatuses as never,
+        apiKey: body.provider === "none" ? undefined : body.apiKey || undefined
+      });
+    } catch (error) {
+      res.status(400).json({ message: error instanceof Error ? error.message : "保存邮箱验证配置失败" });
+      return;
+    }
+    await setAppSetting(EMAIL_VERIFICATION_POLICY_KEY, raw);
+    setEmailVerificationPolicyRuntime(raw);
+    res.json({ config: emailVerificationPolicyView() });
+  }));
+
+  app.post("/api/email-delivery/verification/keys", requireAuth, asyncRoute(async (req, res) => {
+    const user = getStore().users.find((item) => item.id === req.user!.id);
+    if (!user || !["admin", "super_admin"].includes(user.role)) {
+      res.status(403).json({ message: "只有管理员可以管理邮箱验证密钥" });
+      return;
+    }
+    const body = z.object({
+      provider: z.enum(ACTIVE_EMAIL_VERIFICATION_PROVIDERS as [ActiveEmailVerificationProvider, ...ActiveEmailVerificationProvider[]]),
+      apiKey: z.string().trim().min(1, "请填写 API Key").max(300)
+    }).parse(req.body || {});
+    let raw: string;
+    try {
+      raw = addEmailVerifierKey(body.provider, body.apiKey);
+    } catch (error) {
+      res.status(400).json({ message: error instanceof Error ? error.message : "添加 API Key 失败" });
+      return;
+    }
+    await setAppSetting(EMAIL_VERIFICATION_POLICY_KEY, raw);
+    setEmailVerificationPolicyRuntime(raw);
+    res.json({ config: emailVerificationPolicyView() });
+  }));
+
+  app.delete("/api/email-delivery/verification/keys/:keyId", requireAuth, asyncRoute(async (req, res) => {
+    const user = getStore().users.find((item) => item.id === req.user!.id);
+    if (!user || !["admin", "super_admin"].includes(user.role)) {
+      res.status(403).json({ message: "只有管理员可以管理邮箱验证密钥" });
+      return;
+    }
+    let raw: string;
+    try {
+      raw = removeEmailVerifierKey(String(req.params.keyId || ""));
+    } catch (error) {
+      res.status(404).json({ message: error instanceof Error ? error.message : "未找到该 API Key" });
+      return;
+    }
+    await setAppSetting(EMAIL_VERIFICATION_POLICY_KEY, raw);
+    setEmailVerificationPolicyRuntime(raw);
+    res.json({ config: emailVerificationPolicyView() });
+  }));
+
+  app.post("/api/email-delivery/verification/keys/:keyId/reset", requireAuth, asyncRoute(async (req, res) => {
+    const user = getStore().users.find((item) => item.id === req.user!.id);
+    if (!user || !["admin", "super_admin"].includes(user.role)) {
+      res.status(403).json({ message: "只有管理员可以管理邮箱验证密钥" });
+      return;
+    }
+    let raw: string;
+    try {
+      raw = resetEmailVerifierKey(String(req.params.keyId || ""));
+    } catch (error) {
+      res.status(404).json({ message: error instanceof Error ? error.message : "未找到该 API Key" });
+      return;
+    }
     await setAppSetting(EMAIL_VERIFICATION_POLICY_KEY, raw);
     setEmailVerificationPolicyRuntime(raw);
     res.json({ config: emailVerificationPolicyView() });

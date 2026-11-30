@@ -8,7 +8,14 @@ import { AI_ENGINE_ADAPTERS, aiEngineAdapterFallbacks, engineCliProfile, readTea
 import { applyCliProfileToPrompt } from "../ai-engine-service.js";
 import type { Express } from "express";
 import { createHash, randomUUID } from "node:crypto";
+import path from "node:path";
 import { z } from "zod";
+import {
+  buildInlineExcelImportPrompt,
+  extractSpreadsheetTables,
+  INLINE_EXCEL_PROMPT_CHAR_LIMIT,
+  parseSpreadsheetDeterministically
+} from "../excel-prospect-import.js";
 import { canSeeOwner, requireAuth } from "../auth.js";
 import { callAiModel, extractJsonObject } from "../ai-model-runtime.js";
 import { aiWebSearchPolicy, webSearchFailureSuggestion } from "../ai-web-search-policy.js";
@@ -308,7 +315,8 @@ const leadSearchSchema = z.object({
   excludeKeywords: z.string().default(""),
   sources: z.array(z.string().trim().min(1).max(64).regex(/^[a-z0-9_]+$/i)).max(64).default([]),
   useAi: z.boolean().default(false),
-  limit: z.number().min(1).max(30).default(12)
+  // 自动流可选每次找 10 / 20 / 30 / 50 家（旧上限 30，Lfind 内部再截到 20，实际常常只回 9 家）
+  limit: z.number().min(1).max(50).default(12)
 });
 
 const lfindSourceSchema = z.object({
@@ -318,29 +326,120 @@ const lfindSourceSchema = z.object({
   fields: z.array(z.string().trim().max(60)).max(20).default([])
 }).passthrough();
 
+/**
+ * CLI 的「来源可信度」用词与后端契约不是一套词汇表：能收敛就收敛，不为一个标签丢整批数据。
+ */
+function lfindAliasKey(value: unknown) {
+  return String(value ?? "").trim().toLowerCase().replace(/[\s-]+/gu, "_");
+}
+
+function lfindSourceAuthenticity(value: unknown) {
+  const aliases: Record<string, "official" | "registry" | "reputable_directory" | "search_result" | "weak"> = {
+    official: "official",
+    official_website: "official",
+    official_site: "official",
+    company_website: "official",
+    official_confirmed: "official",
+    registry: "registry",
+    registry_record: "registry",
+    government_registry: "registry",
+    official_registry: "registry",
+    companies_house: "registry",
+    government: "registry",
+    reputable_directory: "reputable_directory",
+    directory: "reputable_directory",
+    chamber_of_commerce: "reputable_directory",
+    trade_association: "reputable_directory",
+    search_result: "search_result",
+    search: "search_result",
+    web_search: "search_result",
+    third_party: "search_result",
+    weak: "weak",
+    unknown: "weak"
+  };
+  return aliases[lfindAliasKey(value)] ?? "weak";
+}
+
+function lfindSourceAuthenticityOverall(value: unknown) {
+  const aliases: Record<string, "official_confirmed" | "multi_source_supported" | "single_source_supported" | "weak" | "unknown"> = {
+    official: "official_confirmed",
+    official_confirmed: "official_confirmed",
+    registry: "official_confirmed",
+    official_registry: "official_confirmed",
+    government_registry: "official_confirmed",
+    government: "official_confirmed",
+    multi_source_supported: "multi_source_supported",
+    multi_source: "multi_source_supported",
+    corroborated: "multi_source_supported",
+    multiple_sources: "multi_source_supported",
+    single_source_supported: "single_source_supported",
+    single_source: "single_source_supported",
+    search_result: "single_source_supported",
+    reputable_directory: "single_source_supported",
+    directory: "single_source_supported",
+    weak: "weak",
+    unknown: "unknown"
+  };
+  return aliases[lfindAliasKey(value)] ?? "unknown";
+}
+
 const lfindSearchReportSourceSchema = z.object({
   url: z.string().trim().max(1200).default(""),
   title: z.string().trim().max(300).default(""),
-  authenticity: z.enum(["official", "registry", "reputable_directory", "search_result", "weak"]).default("weak"),
+  authenticity: z.preprocess(lfindSourceAuthenticity, z.enum(["official", "registry", "reputable_directory", "search_result", "weak"]).default("weak")),
   verifiedFields: z.array(z.string().trim().max(60)).max(20).default([]),
   finding: z.string().trim().max(1200).default("")
 }).passthrough();
 
 const lfindSearchReportSchema = z.object({
   summary: z.string().trim().max(1600).default(""),
-  sourceAuthenticity: z.enum(["official_confirmed", "multi_source_supported", "single_source_supported", "weak", "unknown"]).default("unknown"),
+  sourceAuthenticity: z.preprocess(
+    lfindSourceAuthenticityOverall,
+    z.enum(["official_confirmed", "multi_source_supported", "single_source_supported", "weak", "unknown"]).default("unknown")
+  ),
   verifiedFields: z.array(z.string().trim().max(60)).max(30).default([]),
   checkedSources: z.array(lfindSearchReportSourceSchema).max(20).default([]),
   contactFinding: z.object({
-    status: z.enum(["source_confirmed", "missing", "conflicting", "unverified"]).default("unverified"),
+    status: z.preprocess(
+      (value) => {
+        const aliases: Record<string, "source_confirmed" | "missing" | "conflicting" | "unverified"> = {
+          source_confirmed: "source_confirmed",
+          confirmed: "source_confirmed",
+          found: "source_confirmed",
+          verified: "source_confirmed",
+          missing: "missing",
+          not_found: "missing",
+          none: "missing",
+          conflicting: "conflicting",
+          conflict: "conflicting",
+          disputed: "conflicting",
+          unverified: "unverified",
+          unknown: "unverified"
+        };
+        return aliases[lfindAliasKey(value)] ?? "unverified";
+      },
+      z.enum(["source_confirmed", "missing", "conflicting", "unverified"]).default("unverified")
+    ),
     value: z.string().trim().max(320).default(""),
     sourceUrl: z.string().trim().max(1200).default("")
   }).passthrough().default({}),
   nextAction: z.string().trim().max(1000).default("")
 }).passthrough();
 
+/** 数字字段容错："20"、"85%"、20.4 都能收；实在解析不出用兜底值，不阻断整份结果 */
+function lfindNumber(value: unknown, fallback: number) {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  const parsed = Number(String(value ?? "").replace(/[^\d.-]/gu, ""));
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function lfindInt(value: unknown, fallback = 0) {
+  return Math.max(0, Math.trunc(lfindNumber(value, fallback)));
+}
+
 export const lfindResultSchema = z.object({
-  version: z.literal("goodjob-lfind-v1").default("goodjob-lfind-v1"),
+  // 契约版本是固定的：模型写成 1.0 / v1 都按同一份结构解析，不为一句话丢整批
+  version: z.preprocess(() => "goodjob-lfind-v1", z.literal("goodjob-lfind-v1").default("goodjob-lfind-v1")),
   // CLI 偶尔把 summary 写成一句话而不是对象（2026-11-19 自动流「获客」因此整份结果被判失败）：
   // 文字按「本次目标」收下，其余字段取默认值，而不是让已跑出来的结果作废。
   summary: z.preprocess((value) => {
@@ -351,9 +450,9 @@ export const lfindResultSchema = z.object({
     markets: z.array(z.string().trim().max(100)).max(30).default([]),
     products: z.array(z.string().trim().max(120)).max(30).default([]),
     customerType: z.string().trim().max(160).default(""),
-    rawFound: z.number().int().min(0).default(0),
-    accepted: z.number().int().min(0).default(0),
-    skipped: z.number().int().min(0).default(0),
+    rawFound: z.preprocess((value) => lfindInt(value, 0), z.number().int().min(0).default(0)),
+    accepted: z.preprocess((value) => lfindInt(value, 0), z.number().int().min(0).default(0)),
+    skipped: z.preprocess((value) => lfindInt(value, 0), z.number().int().min(0).default(0)),
     noResultReason: z.string().trim().max(1000).default("")
   }).passthrough().default({})),
   opportunities: z.array(z.object({
@@ -364,12 +463,32 @@ export const lfindResultSchema = z.object({
     contact: z.string().trim().max(160).default(""),
     contactInfo: z.string().trim().max(320).default(""),
     description: z.string().trim().max(3000).default(""),
-    confidence: z.number().min(0).max(100).default(55),
-    qualification: z.enum(["worth_following", "review_needed", "low_fit"]).default("review_needed"),
+    confidence: z.preprocess((value) => Math.min(100, Math.max(0, lfindNumber(value, 55))), z.number().default(55)),
+    qualification: z.preprocess(
+      (value) => {
+        const aliases: Record<string, "worth_following" | "review_needed" | "low_fit"> = {
+          worth_following: "worth_following",
+          qualified: "worth_following",
+          high: "worth_following",
+          fit: "worth_following",
+          review_needed: "review_needed",
+          review: "review_needed",
+          needs_review: "review_needed",
+          medium: "review_needed",
+          low_fit: "low_fit",
+          low: "low_fit",
+          not_fit: "low_fit",
+          reject: "low_fit",
+          excluded: "low_fit"
+        };
+        return aliases[lfindAliasKey(value)] ?? "review_needed";
+      },
+      z.enum(["worth_following", "review_needed", "low_fit"]).default("review_needed")
+    ),
     uncertainPoints: z.array(z.string().trim().max(400)).max(12).default([]),
     searchReport: lfindSearchReportSchema.optional(),
     sources: z.array(lfindSourceSchema).max(20).default([])
-  }).passthrough()).max(100).default([]),
+  }).passthrough()).max(200).default([]),
   // ⚠️ CLI 经常把「被跳过条数」直接写成数字（summary.skipped 就是数字），这里必须容忍：
   // 以前严格要求数组，模型一写数字就 422 把整份已跑出来的结果全判死，
   // 自动流于是每点一次「继续运行」就失败一次（2026-11-09 卡死事故的根因）。
@@ -405,14 +524,12 @@ function lfindHash(value: unknown) {
 }
 
 /**
- * 给 Claude Code CLI 的 Lfind 执行纪律 + 结果契约。
+ * 通用 goodjob-lfind-v1 结果契约（所有 CLI 适配器均内联附带）。
  *
- * 原提示词是按 Codex 写的：「用 $lfind 技能」「本环境没有联网搜索，只能用 goodjob_browser」。
- * Claude Code 两样都没有——$lfind 技能里才写着 goodjob-lfind-v1 的字段细节，Claude 看不到它就只能猜
- * （实测 summary 写成了字符串，校验直接失败）；它自带 WebSearch / WebFetch，也没有 goodjob_browser。
- * 所以 Claude 版必须：①改用自带联网工具；②把结果契约在提示词里写明白（与 lfindResultSchema 一一对应）。
+ * 背景：VPS Codex CLI / Claude Code / 未安装 $lfind 技能包的本机环境里没有本地 $lfind 技能文件，
+ * 把契约直接写进提示词后，任何 CLI 都不再因找不到 $lfind 技能或本地 schema 而空手返回。
  */
-const LFIND_CLAUDE_CONTRACT = [
+const LFIND_RESULT_CONTRACT = [
   "Result contract goodjob-lfind-v1 (the ONLY accepted output). Return exactly one JSON object with these fields:",
   "{",
   '  "version": "goodjob-lfind-v1",',
@@ -431,32 +548,24 @@ const LFIND_CLAUDE_CONTRACT = [
   'IMPORTANT: "summary" MUST be an object (never a string); "skipped" MUST be an array of objects (never a number); put any explanation in summary.noResultReason or in failures[].reason.'
 ];
 
-function lfindPrompt(input: z.infer<typeof leadSearchSchema>, user: SessionUser, adapter: AiEngineAdapter = "workbuddy") {
-  const store = getStore();
-  const customers = store.customers
-    .filter((item) => item.teamId === user.teamId)
-    .slice(0, 300)
-    .map((item) => ({
-      company: item.company,
-      country: item.billingAddress || item.defaultPortDischarge || "",
-      website: item.website || "",
-      email: item.email || ""
-    }));
-  const leads = store.leads
-    .filter((item) => item.teamId === user.teamId)
-    .slice(0, 300)
-    .map((item) => ({
-      company: item.company,
-      country: item.country || "",
-      sourceUrl: item.sourceUrl || "",
-      email: item.email || ""
-    }));
+/**
+ * 搜索目标数量（发给 CLI 的 quantity target）。
+ * 查重名录移出提示词后改为后端确定性去重，因此将目标量放大 60%（上限 50）补偿净新增。
+ */
+export function lfindTargetCount(limit: number) {
+  return Math.min(50, Math.max(1, Math.ceil(limit * 1.6)));
+}
+
+export function lfindPrompt(input: z.infer<typeof leadSearchSchema>, adapter: AiEngineAdapter = "workbuddy") {
+  const target = lfindTargetCount(input.limit);
   const claude = adapter === "claude";
+  const codex = adapter === "codex";
   return [
-    ...(claude ? [] : ["Use $lfind."]),
+    ...(!claude && !codex ? ["Use $lfind if installed; otherwise follow the inline goodjob-lfind-v1 contract below directly."] : []),
     "Run a GoodJob Lfind public-source overseas B2B prospect discovery task.",
     "Return only the final JSON object following goodjob-lfind-v1. No markdown fences, no explanations after JSON.",
-    ...(claude ? ["", ...LFIND_CLAUDE_CONTRACT] : []),
+    "",
+    ...LFIND_RESULT_CONTRACT,
     "",
     "Execution discipline (important):",
     ...(claude ? [
@@ -469,12 +578,19 @@ function lfindPrompt(input: z.infer<typeof leadSearchSchema>, user: SessionUser,
       "- A phone number or email counts only if it appears as text on a page you opened (or in a search result excerpt you quote in sources[].evidence). Never guess a domain or an email pattern.",
       "- If a source blocks you or returns nothing useful, switch to a different query or site immediately instead of retrying. Guard the total budget: finish within 25 minutes and start writing the final JSON by minute 22 at the latest.",
       "- If time runs short, return fewer candidates (even zero) with a valid JSON object and explain in summary.noResultReason / failures. An empty opportunities array with valid schema is a successful outcome; a timeout without JSON is a failure."
+    ] : codex ? [
+      "- Use your built-in live web_search tool directly for ALL public web lookups (discovering companies, checking official websites, and verifying public contact emails/phones/WhatsApp). If goodjob_browser Playwright tools are also registered you may use them, but do NOT require goodjob_browser and do NOT fail if goodjob_browser or a local $lfind skill is absent.",
+      "- Do NOT run shell commands to inspect local directories, search for $lfind skill files, or probe local MCP/Playwright ports. The complete goodjob-lfind-v1 schema is already inline above; start live web_search immediately.",
+      "- Be thorough and vary your search queries (both English and target-country local language, industrial directories, association member lists, equipment case studies, official contact pages) until you reach the quantity target or time budget.",
+      "- For each candidate, search for its official website and public contact page (e.g. \"<company> contact email\" or \"<company> phone\") so every accepted opportunity has a real, source-backed email, phone, or WhatsApp quoted in sources[].evidence.",
+      "- Guard the total budget: finish within 20 minutes and start writing the final JSON early if needed. An empty opportunities array with valid JSON is only acceptable after genuine web searches fail."
     ] : [
-    "- This environment has no built-in web search. Use the goodjob_browser controlled browser (Playwright tools) for ALL public web lookups; it is the only search channel.",
-    "- If a search engine blocks you (reCAPTCHA, consent wall, 429), do NOT investigate or repair the browser. Immediately switch to a different engine or query (e.g. Bing, DuckDuckGo, Google with different wording) and continue.",
-    "- Spend at most 2 minutes total on browser troubleshooting of any kind. Guard the total budget: finish within 25 minutes and start writing the final JSON by minute 22 at the latest.",
-    "- If time runs short, return fewer candidates (even zero) with a valid JSON object and explain in summary/failures. An empty opportunities array with valid schema is a successful outcome; a timeout with no output is not.",
+      "- Use whatever public web lookup channel is available in this session: goodjob_browser (Playwright tools) if registered, or built-in web search tools if available. Do NOT inspect local directories or abort just because one channel or a local $lfind skill file is absent — the full goodjob-lfind-v1 schema is provided above.",
+      "- If a search engine blocks you (reCAPTCHA, consent wall, 429), do NOT investigate or repair the browser. Immediately switch to a different engine or query (e.g. Bing, DuckDuckGo, Google with different wording) and continue.",
+      "- Spend at most 2 minutes total on browser troubleshooting of any kind. Guard the total budget: finish within 25 minutes and start writing the final JSON by minute 22 at the latest.",
+      "- If time runs short, return fewer candidates (even zero) with a valid JSON object and explain in summary/failures. An empty opportunities array with valid schema is a successful outcome; a timeout with no output is not."
     ]),
+    `- Quantity target: aim for ${target} accepted candidates. Do not stop after the first handful; keep widening queries (more cities, synonyms, distributor/importer/integrator directories, trade-show exhibitor lists, association member lists) until you reach the target or the time budget. Work in batches and keep the JSON valid at every point.`,
     "",
     "GoodJob search request:",
     JSON.stringify({
@@ -484,11 +600,8 @@ function lfindPrompt(input: z.infer<typeof leadSearchSchema>, user: SessionUser,
       industry: input.industry,
       customerType: input.customerType,
       excludeKeywords: input.excludeKeywords,
-      limit: Math.min(input.limit, 20)
+      limit: target
     }, null, 2),
-    "",
-    "Already known CRM records. Skip duplicates by official domain, exact public email, or same company plus country:",
-    JSON.stringify({ customers, leads }, null, 2),
     "",
     "Quality requirements:",
     "- Keep only overseas companies with credible public source evidence.",
@@ -501,7 +614,11 @@ function lfindPrompt(input: z.infer<typeof leadSearchSchema>, user: SessionUser,
   ].join("\n");
 }
 
-async function lfindRunnerPlan(user: SessionUser, preferredAdapter: AiEngineAdapter = "workbuddy") {
+async function lfindRunnerPlan(
+  user: SessionUser,
+  preferredAdapter: AiEngineAdapter = "workbuddy",
+  preferredRunnerId = ""
+) {
   const service = getLocalRunnerService();
   if (!service) return {
     configured: false,
@@ -512,15 +629,20 @@ async function lfindRunnerPlan(user: SessionUser, preferredAdapter: AiEngineAdap
   };
   try {
     const runners = await service.runners(user);
-    // 引擎无关：codex（Codex CLI）、workbuddy（WorkBuddy CLI）与 claude（Claude Code CLI）都按同一份
-    // goodjob-lfind-v1 JSON 契约执行，任务派发只看 prompt + workspace。
-    // 优先挑具备团队首选 CLI 的 Runner；没有再退到具备其它 CLI 的 Runner
+    // 引擎无关：codex / workbuddy / claude 都按同一份 goodjob-lfind-v1 契约执行。
+    // 优先选团队指定的 runnerId，其次选具备首选 CLI 的在线 Runner，再回退到其它在线 Runner。
     const candidates = runners.filter((item) =>
       item.online
       && AI_ENGINE_ADAPTERS.some((adapter) => item.capabilities.includes(adapter))
       && item.workspaces.length
     );
-    const runner = candidates.find((item) => item.capabilities.includes(preferredAdapter)) || candidates[0] || null;
+    const pinned = preferredRunnerId
+      ? candidates.find((item) => item.id === preferredRunnerId) || null
+      : null;
+    const runner = pinned
+      || candidates.find((item) => item.capabilities.includes(preferredAdapter))
+      || candidates[0]
+      || null;
     return runner ? {
       configured: true,
       message: `已选择 ${runner.displayName} 执行 Lfind 深入查询`,
@@ -549,7 +671,8 @@ function lfindEvidenceSnapshot(
   taskId: string,
   opportunity: LfindResult["opportunities"][number],
   source: LfindResult["opportunities"][number]["sources"][number],
-  index: number
+  index: number,
+  providerId = "lfind"
 ): ProviderEvidenceSnapshot {
   const payloadHash = lfindHash({
     company: opportunity.company,
@@ -565,8 +688,8 @@ function lfindEvidenceSnapshot(
     ...(opportunity.contactInfo ? ["contact"] : [])
   ])];
   return {
-    providerId: "lfind",
-    providerRecordId: `lfind:${lfindHash({
+    providerId,
+    providerRecordId: `${providerId}:${lfindHash({
       company: opportunity.company,
       country: opportunity.country,
       website: opportunity.website
@@ -715,19 +838,22 @@ function lfindOpportunitiesFromResult(
   parsed: LfindResult,
   taskId: string,
   user: SessionUser,
-  sourceLabel: string
+  sourceLabel: string,
+  options: { providerId?: string; idPrefix?: string } = {}
 ) {
+  const providerId = options.providerId || "lfind";
+  const idPrefix = options.idPrefix || "lf_lfind";
   return parsed.opportunities.flatMap((item, index): WebsiteOpportunity[] => {
     if (!item.sources.length) return [];
     const website = normalizeWebsite(item.website || "");
     const sourceEvidence = item.sources.map((source, sourceIndex) =>
-      lfindEvidenceSnapshot(taskId, item, source, sourceIndex)
+      lfindEvidenceSnapshot(taskId, item, source, sourceIndex, providerId)
     );
     const uncertain = item.uncertainPoints.length
       ? ` 待复核：${item.uncertainPoints.join("；")}`
       : "";
     return [withProspectVerificationReport({
-      id: `lf_lfind_${lfindHash({ taskId, company: item.company, index }).slice(0, 24)}`,
+      id: `${idPrefix}_${lfindHash({ taskId, company: item.company, index }).slice(0, 24)}`,
       company: item.company,
       business: item.business || "待维护",
       country: item.country || "未知",
@@ -740,7 +866,7 @@ function lfindOpportunitiesFromResult(
       status: "preview",
       createdAt: new Date().toISOString(),
       parseMode: "ai",
-      source: "lfind",
+      source: providerId,
       sourceLabel,
       sourceEvidence,
       extractedContacts: lfindContactEvidence(item, sourceLabel),
@@ -748,6 +874,36 @@ function lfindOpportunitiesFromResult(
       confidence: item.confidence
     })];
   });
+}
+
+/**
+ * 同一个 lfind 任务可能被重复同步（搜客页与自动流页同时轮询、页面刷新后重查）。
+ * 按 (teamId, taskId) 缓存第一次算出的「本轮有效候选（新增或有新证据）」id，
+ * 保证同一任务多次同步结果稳定，同时避免把历史已背调过的候选再次送进第 2、3 步。
+ */
+const lfindRunCandidateIds = new Map<string, string[]>();
+
+function lfindRunCacheKey(user: SessionUser, taskId: string) {
+  return `${user.teamId}:${taskId}`;
+}
+
+function lfindRunCandidateIdsFor(
+  user: SessionUser,
+  taskId: string,
+  persistence: ReturnType<typeof persistProviderOpportunities>
+) {
+  const key = lfindRunCacheKey(user, taskId);
+  const cached = lfindRunCandidateIds.get(key);
+  if (cached) return new Set(cached);
+  const ids = persistence.opportunities
+    .filter((item) => !persistence.unchangedIds.has(item.id))
+    .map((item) => item.id);
+  lfindRunCandidateIds.set(key, ids);
+  if (lfindRunCandidateIds.size > 200) {
+    const oldest = lfindRunCandidateIds.keys().next().value;
+    if (oldest) lfindRunCandidateIds.delete(oldest);
+  }
+  return new Set(ids);
 }
 
 async function syncLfindTaskResult(user: SessionUser, taskId: string) {
@@ -784,6 +940,14 @@ async function syncLfindTaskResult(user: SessionUser, taskId: string) {
       detail: `未找到来源支持的公开邮箱、电话或 WhatsApp；已核验来源：${item.sources.map((source) => source.url || source.title).filter(Boolean).join("；") || "无可用来源"}`,
       sourceUrl: item.sources[0]?.url || item.website || ""
     }));
+  const failureSummary = parsed.failures
+    .map((item) => {
+      const record = item as { reason?: string; detail?: string; suggestion?: string };
+      return [record.detail || record.reason, record.suggestion].filter(Boolean).join("；");
+    })
+    .filter(Boolean)
+    .slice(0, 2)
+    .join(" | ");
   const normalizedLfind = {
     ...parsed,
     opportunities: contactReadyOpportunities,
@@ -794,7 +958,9 @@ async function syncLfindTaskResult(user: SessionUser, taskId: string) {
       skipped: (parsed.summary.skipped || parsed.skipped.length) + contactSkipped.length,
       noResultReason: contactReadyOpportunities.length
         ? parsed.summary.noResultReason
-        : parsed.summary.noResultReason || "没有找到带公开联系方式来源的可跟进候选"
+        : parsed.summary.noResultReason
+          || (!parsed.opportunities.length && failureSummary)
+          || "没有找到带公开联系方式来源的可跟进候选"
     }
   };
   const rawOpportunities = lfindOpportunitiesFromResult(normalizedLfind, detail.task.id, user, sourceLabel);
@@ -807,18 +973,37 @@ async function syncLfindTaskResult(user: SessionUser, taskId: string) {
     existingFilteredCount: existingFilter.skipped.length
   });
   await persistCandidateChanges(store, persistence.opportunities, true);
+  // 只把「本轮新增 / 有新证据」的候选交回前端，避免历史已背调候选被重复送进后续步骤。
+  const hasCachedRun = lfindRunCandidateIds.has(lfindRunCacheKey(user, taskId));
+  const runCandidateIds = lfindRunCandidateIdsFor(user, taskId, persistence);
+  const finishedAt = Date.parse(detail.task.finishedAt || "");
+  const isLateResync = !hasCachedRun
+    && Number.isFinite(finishedAt)
+    && finishedAt > 0
+    && Date.now() - finishedAt > 10 * 60_000;
+  const runOpportunities = isLateResync
+    ? persistence.opportunities
+    : persistence.opportunities.filter((item) => runCandidateIds.has(item.id));
+  const duplicateHistory = persistence.opportunities
+    .filter((item) => persistence.unchangedIds.has(item.id))
+    .slice(0, 12)
+    .map((item) => ({
+      company: item.company,
+      reason: "历史候选重复：已合并证据，不再重复背调/写信"
+    }));
   const runId = `lfind_${taskId}`;
-  for (const candidateId of persistence.opportunities.slice(0, 8).map((item) => item.id)) {
+  for (const candidateId of runOpportunities.slice(0, 8).map((item) => item.id)) {
     void scheduleContactEnrichment(user, candidateId, runId);
   }
   return {
     task: detail.task,
     events: detail.events,
     synced: true,
-    opportunities: persistence.opportunities,
+    opportunities: runOpportunities,
     incrementalStats: persistence.incrementalStats,
     skipped: [
       ...existingFilter.skipped,
+      ...duplicateHistory,
       ...parsed.skipped.map((item) => ({
         company: item.company || "未命名候选",
         reason: item.detail || item.reason
@@ -1384,9 +1569,9 @@ export function registerLeadFinderRoutes(app: Express) {
 
   app.post("/api/lead-finder/lfind-tasks", requireAuth, asyncRoute(async (req, res) => {
     const body = leadSearchSchema.parse(req.body);
-    // 跟随团队「AI 执行设置」里选的 CLI；所选 Runner 没有该 CLI 时自动改用另一个
+    // 跟随团队「AI 执行设置」里选的 CLI 与首选 Runner；所选 Runner 没有该 CLI 时自动改用另一个
     const engineSettings = await readTeamAiEngineSettings(req.user!.teamId);
-    const plan = await lfindRunnerPlan(req.user!, engineSettings.cliAdapter);
+    const plan = await lfindRunnerPlan(req.user!, engineSettings.cliAdapter, engineSettings.runnerId);
     if (!plan.configured || !plan.service || !plan.runner) {
       res.status(409).json({
         message: plan.message,
@@ -1395,14 +1580,12 @@ export function registerLeadFinderRoutes(app: Express) {
       });
       return;
     }
-    // 按选中 Runner 实际具备的适配器声明引擎：团队首选的 CLI 优先，没有就用另一个；
-    // createTask 不传 adapter 时默认 codex，会在只装 WorkBuddy 的机器上误报「未检测到 CLI」。
     const preferredAdapter = engineSettings.cliAdapter;
     const adapter = [preferredAdapter, ...aiEngineAdapterFallbacks(preferredAdapter)]
       .find((item) => plan.runner.capabilities.includes(item)) ?? preferredAdapter;
     const task = await plan.service.createTask(req.user!, {
       runnerId: plan.runner.id,
-      prompt: applyCliProfileToPrompt(lfindPrompt(body, req.user!, adapter), engineCliProfile(engineSettings, adapter)),
+      prompt: applyCliProfileToPrompt(lfindPrompt(body, adapter), engineCliProfile(engineSettings, adapter)),
       workspace: plan.runner.workspaces[0],
       adapter,
       executionMode: "read_only",
@@ -1426,6 +1609,198 @@ export function registerLeadFinderRoutes(app: Express) {
         suggestion: value.suggestion || "请在集成中心查看任务最终回复，确认返回的是 goodjob-lfind-v1 JSON。"
       });
     }
+  }));
+
+  // ---------------------------------------------------------------------------
+  // Excel / CSV 名单导入：
+  // 后端直接解表（兼容 Docker 容器 + 远程/VPS Runner，不依赖共享磁盘路径或 Python）：
+  // - 中小表格（<= 14,500 字符）且有在线 CLI Runner 时，将表格内联发给 CLI 智能识别；
+  // - 超大表格或无在线 CLI Runner 时，走后端确定性表头+单元格形态全量解析。
+  // 两者最终走完全相同的查重、入池与证据合并链路。
+  // ---------------------------------------------------------------------------
+  const EXCEL_IMPORT_MAX_BYTES = 8 * 1024 * 1024;
+  const EXCEL_IMPORT_DISALLOWED_TOOLS = ["Write", "Edit", "NotebookEdit", "Glob", "Grep", "Bash", "TodoWrite"];
+  const directExcelImportResults = new Map<string, {
+    task: {
+      id: string;
+      status: "succeeded";
+      createdAt: string;
+      finishedAt: string;
+      resultText: string;
+      errorMessage: string;
+    };
+    filename: string;
+    parsed: LfindResult;
+  }>();
+
+  app.post("/api/lead-finder/excel-imports", requireAuth, asyncRoute(async (req, res) => {
+    const body = z.object({
+      filename: z.string().trim().min(1).max(160),
+      contentBase64: z.string().min(1)
+    }).parse(req.body);
+    const ext = path.extname(body.filename).toLowerCase();
+    if (![".xlsx", ".xls", ".csv"].includes(ext)) {
+      res.status(400).json({ message: "只支持 .xlsx / .xls / .csv 文件" });
+      return;
+    }
+    const buffer = Buffer.from(body.contentBase64, "base64");
+    if (!buffer.length) {
+      res.status(400).json({ message: "文件内容为空" });
+      return;
+    }
+    if (buffer.length > EXCEL_IMPORT_MAX_BYTES) {
+      res.status(413).json({ message: "Excel 文件不能超过 8MB" });
+      return;
+    }
+    let extracted: ReturnType<typeof extractSpreadsheetTables>;
+    try {
+      extracted = extractSpreadsheetTables(buffer, body.filename);
+    } catch (error) {
+      res.status(400).json({
+        message: `无法解析该表格文件：${error instanceof Error ? error.message : "格式不受支持"}`
+      });
+      return;
+    }
+    if (!extracted.totalRows) {
+      res.status(400).json({ message: "表格中没有可识别的有效数据行" });
+      return;
+    }
+
+    const engineSettings = await readTeamAiEngineSettings(req.user!.teamId);
+    const plan = await lfindRunnerPlan(req.user!, engineSettings.cliAdapter, engineSettings.runnerId);
+    const useInlineCli = Boolean(
+      plan.configured
+      && plan.service
+      && plan.runner
+      && extracted.serializedText.length <= INLINE_EXCEL_PROMPT_CHAR_LIMIT
+    );
+
+    if (useInlineCli && plan.service && plan.runner) {
+      const preferredAdapter = engineSettings.cliAdapter;
+      const adapter: AiEngineAdapter = [preferredAdapter, ...aiEngineAdapterFallbacks(preferredAdapter)]
+        .find((item) => plan.runner!.capabilities.includes(item)) ?? preferredAdapter;
+      const cliProfile = {
+        ...engineCliProfile(engineSettings, adapter),
+        maxTurns: 4,
+        disallowedTools: EXCEL_IMPORT_DISALLOWED_TOOLS
+      };
+      const task = await plan.service.createTask(req.user!, {
+        runnerId: plan.runner.id,
+        prompt: applyCliProfileToPrompt(
+          buildInlineExcelImportPrompt(body.filename, extracted.serializedText),
+          cliProfile
+        ),
+        workspace: plan.runner.workspaces[0],
+        adapter,
+        executionMode: "read_only",
+        timeoutSeconds: 600
+      });
+      res.status(201).json({
+        task,
+        filename: body.filename,
+        mode: "cli_inline",
+        message: `已解表（${extracted.totalRows} 行）并交给 ${plan.runner.displayName} 智能识别`,
+        suggestion: "识别完成后会按域名 / 邮箱 / 公司名自动与候选池查重，重复的合并证据，不新增重复行。"
+      });
+      return;
+    }
+
+    // 超大表格（超出 Runner 提示词上限）或暂无在线 CLI Runner：后端确定性全量解析
+    const deterministic = lfindResultSchema.parse(
+      parseSpreadsheetDeterministically(body.filename, extracted.sheets)
+    );
+    const now = new Date().toISOString();
+    const taskId = `excel_direct_${randomUUID().slice(0, 12)}`;
+    const task = {
+      id: taskId,
+      status: "succeeded" as const,
+      createdAt: now,
+      finishedAt: now,
+      resultText: JSON.stringify(deterministic),
+      errorMessage: ""
+    };
+    const cacheKey = `${req.user!.teamId}:${taskId}`;
+    directExcelImportResults.set(cacheKey, { task, filename: body.filename, parsed: deterministic });
+    if (directExcelImportResults.size > 100) {
+      const oldest = directExcelImportResults.keys().next().value;
+      if (oldest) directExcelImportResults.delete(oldest);
+    }
+    res.status(201).json({
+      task,
+      filename: body.filename,
+      mode: "direct",
+      message: extracted.serializedText.length > INLINE_EXCEL_PROMPT_CHAR_LIMIT
+        ? `表格较大（${extracted.totalRows} 行），已由后端全量解析完成`
+        : `已由后端直接解析完成（${extracted.totalRows} 行）`,
+      suggestion: "识别完成后会按域名 / 邮箱 / 公司名自动与候选池查重，重复的合并证据，不新增重复行。"
+    });
+  }));
+
+  app.get("/api/lead-finder/excel-imports/:taskId", requireAuth, asyncRoute(async (req, res) => {
+    const taskId = req.params.taskId;
+    const directEntry = directExcelImportResults.get(`${req.user!.teamId}:${taskId}`);
+    let task: unknown;
+    let events: unknown[] = [];
+    let parsed: LfindResult;
+
+    if (directEntry) {
+      task = directEntry.task;
+      parsed = directEntry.parsed;
+    } else {
+      const plan = await lfindRunnerPlan(req.user!);
+      if (!plan.service) {
+        res.status(503).json({
+          message: plan.message,
+          errorCode: "LFIND_RUNNER_UNAVAILABLE",
+          suggestion: plan.suggestion
+        });
+        return;
+      }
+      const detail = await plan.service.task(req.user!, taskId);
+      if (detail.task.status !== "succeeded") {
+        res.json({
+          task: detail.task,
+          events: detail.events,
+          synced: false,
+          opportunities: [] as WebsiteOpportunity[],
+          incrementalStats: null,
+          skipped: [] as Array<{ company: string; reason: string }>,
+          lfind: null as LfindResult | null
+        });
+        return;
+      }
+      task = detail.task;
+      events = detail.events;
+      parsed = lfindResultSchema.parse(extractJsonObject(detail.task.resultText));
+    }
+
+    const sourceLabel = `Excel 导入 · ${taskId.slice(-8)}`;
+    // providerId 继续用 lfind 口径：证据记录键与搜客结果一致，同一家公司才能在 isSameProviderOpportunity 里合并
+    const rawOpportunities = lfindOpportunitiesFromResult(
+      parsed,
+      taskId,
+      req.user!,
+      sourceLabel,
+      { idPrefix: "lf_excel" }
+    ).map((item) => ({ ...item, source: "excel_import", sourceLabel }));
+    const store = getStore();
+    const existingFilter = filterExistingCrmOpportunities(rawOpportunities, store, req.user!.teamId);
+    await store.reloadProspectCandidates?.();
+    const persistence = persistProviderOpportunities(existingFilter.opportunities, {
+      rawCount: parsed.summary.rawFound || parsed.opportunities.length,
+      deduplicatedCount: 0,
+      existingFilteredCount: existingFilter.skipped.length
+    });
+    await persistCandidateChanges(store, persistence.opportunities, true);
+    res.json({
+      task,
+      events,
+      synced: true,
+      opportunities: persistence.opportunities,
+      incrementalStats: persistence.incrementalStats,
+      skipped: existingFilter.skipped,
+      lfind: parsed
+    });
   }));
 
   app.post("/api/lead-finder/search", requireAuth, asyncRoute(async (req, res) => {

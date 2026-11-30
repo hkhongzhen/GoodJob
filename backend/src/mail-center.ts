@@ -1007,6 +1007,63 @@ class MysqlMailCenterRepository {
     return (rows as Record<string, unknown>[]).map((row) => this.rowToMessage(row));
   }
 
+  /** 单封未归属邮件按命中线索/客户就地补写归属（点击发件箱邮箱时顺手自愈） */
+  async setMessageEntity(
+    ownerId: string,
+    teamId: string,
+    messageId: string,
+    entityType: "customer" | "lead",
+    entityId: string
+  ) {
+    await this.pool.query(
+      `UPDATE mail_center_messages
+          SET entity_type = ?, entity_id = ?, match_source = 'email'
+        WHERE id = ? AND owner_id = ? AND team_id = ? AND (entity_type = '' OR entity_type IS NULL)`,
+      [entityType, entityId, messageId, ownerId, teamId]
+    );
+  }
+
+  /** 新线索创建/候选转线索后，把邮件中心里尚未归属但收发双方命中该邮箱集合的历史邮件自动补挂到线索名下 */
+  async attributeUnmatchedByEmails(
+    ownerId: string,
+    teamId: string,
+    rawEmails: string[],
+    entityType: "customer" | "lead",
+    entityId: string
+  ): Promise<number> {
+    const emailSet = new Set(rawEmails.map((item) => normalizeAddress(item || "")).filter(Boolean));
+    if (!emailSet.size || !entityId) return 0;
+    const [rows] = await this.pool.query(
+      `SELECT id, from_address, to_addresses, cc_addresses
+         FROM mail_center_messages
+        WHERE owner_id = ? AND team_id = ? AND (entity_type = '' OR entity_type IS NULL)
+        ORDER BY sent_at DESC
+        LIMIT 800`,
+      [ownerId, teamId]
+    );
+    const matchedIds: string[] = [];
+    for (const row of rows as Record<string, unknown>[]) {
+      const fromAddr = normalizeAddress(String(row.from_address || ""));
+      let toList: string[] = [];
+      let ccList: string[] = [];
+      try { toList = JSON.parse(String(row.to_addresses || "[]")); } catch { toList = []; }
+      try { ccList = JSON.parse(String(row.cc_addresses || "[]")); } catch { ccList = []; }
+      const participants = [fromAddr, ...toList, ...ccList].map((addr) => normalizeAddress(String(addr || "")));
+      if (participants.some((addr) => addr && emailSet.has(addr))) {
+        matchedIds.push(String(row.id || ""));
+      }
+    }
+    if (!matchedIds.length) return 0;
+    const placeholders = matchedIds.map(() => "?").join(",");
+    await this.pool.query(
+      `UPDATE mail_center_messages
+          SET entity_type = ?, entity_id = ?, match_source = 'email'
+        WHERE owner_id = ? AND team_id = ? AND id IN (${placeholders})`,
+      [entityType, entityId, ownerId, teamId, ...matchedIds]
+    );
+    return matchedIds.length;
+  }
+
   /** 每个文件夹有多少封 / 多少未读，给界面的文件夹切换用 */
   async folderStats(ownerId: string, teamId: string, mailboxId = "") {
     const where = ["owner_id = ?", "team_id = ?"];

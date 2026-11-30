@@ -111,7 +111,7 @@ import { getSenderMailboxRepository, pickSenderMailbox, senderMailboxOverrides }
 import "./supplier-repository.js"; // 保持模块加载顺序与拆分前一致
 import { getSupplierRepository } from "./supplier-repository.js";
 import "./mail-center.js"; // 保持模块加载顺序与拆分前一致
-import { getMailCenterSyncService } from "./mail-center.js";
+import { getMailCenterRepository, getMailCenterSyncService } from "./mail-center.js";
 import "./file-storage.js"; // 保持模块加载顺序与拆分前一致
 import { evaluateFileAccess, getFileRepository } from "./file-storage.js";
 import "./file-derive.js"; // 保持模块加载顺序与拆分前一致
@@ -120,7 +120,18 @@ import "./file-share.js"; // 保持模块加载顺序与拆分前一致
 import "./file-bundle.js"; // 保持模块加载顺序与拆分前一致
 import "./cli-ai.js"; // 保持模块加载顺序与拆分前一致
 import type { BackgroundResearchRecord } from "./outreach-journey.js";
-import { type ContactEmailEntry, type OutboundEmailLog, type OutreachSequence, type OutreachSequenceStepSnapshot, type OutreachStageKey, type ProspectOutreachBatch, type ProspectOutreachBatchItem, type ProspectOutreachBatchPolicy, type WebsiteProbeEvidence } from "./types.js";
+import {
+  buildOutreachSummaryEmail,
+  collectOutreachSummaryGroups,
+  readOutreachSummarySettings,
+  readOutreachSummaryState,
+  renderOutreachSummaryWorkbook,
+  summaryFileName,
+  writeOutreachSummaryState,
+  type OutreachSummaryDelivery,
+  type SummaryEntityDetail
+} from "./outreach-send-summary.js";
+import { type ContactEmailEntry, type OutboundEmailLog, type OutreachSequence, type OutreachSequenceStepSnapshot, type OutreachStageKey, type ProspectOutreachBatch, type ProspectOutreachBatchItem, type ProspectOutreachBatchPolicy, type ProspectOutreachPlan, type WebsiteProbeEvidence } from "./types.js";
 import "./customer-maintenance.js"; // 保持模块加载顺序与拆分前一致
 import { controlCustomerMaintenanceWatch, createCustomerMaintenanceWatch, CustomerMaintenanceRunner, listCustomerMaintenanceWatches, previewCustomerMaintenance } from "./customer-maintenance.js";
 import "./credential-security.js"; // 保持模块加载顺序与拆分前一致
@@ -1154,39 +1165,65 @@ export async function emailDomainAuthentication(user: ReturnType<typeof getStore
   };
 }
 
+export function filterLogsForSenderMailbox<T extends { senderEmail?: string }>(
+  logs: T[],
+  senderEmail?: string,
+  defaultEmail?: string
+): T[] {
+  const target = (senderEmail || "").trim().toLowerCase();
+  if (!target) return logs;
+  const fallback = (defaultEmail || "").trim().toLowerCase();
+  const isDefault = Boolean(fallback) && target === fallback;
+  return logs.filter((item) => {
+    const sender = (item.senderEmail || "").trim().toLowerCase();
+    return sender ? sender === target : isDefault;
+  });
+}
+
 function assertOutboundEmailRiskPolicy(
   store: ReturnType<typeof getStore>,
   user: ReturnType<typeof getStore>["users"][number],
   recipient: string
 ) {
   const now = Date.now();
-  const sentLogs = store.outboundEmailLogs.filter((item) =>
+  const ownerSentLogs = store.outboundEmailLogs.filter((item) =>
     item.ownerId === user.id
     && (item.dispatchStatus || "sent") === "sent"
   );
+  const baseDefaultEmail = (
+    store.users.find((item) => item.id === user.id)?.outboundEmail
+    || user.outboundEmail
+    || ""
+  ).trim().toLowerCase();
+  const activeSenderEmail = (user.outboundEmail || "").trim().toLowerCase();
+  // 单箱日限额与退信熔断均按单个发件邮箱独立统计，不把多个邮箱混在一起累计
+  const mailboxLogs = filterLogsForSenderMailbox(ownerSentLogs, activeSenderEmail, baseDefaultEmail);
+
   const dailyLimit = positiveEnvironmentNumber(
     "OUTBOUND_EMAIL_DAILY_LIMIT",
     ["test", "e2e"].includes(process.env.NODE_ENV || "") ? 10_000 : 50
   );
   const dayStart = new Date();
   dayStart.setHours(0, 0, 0, 0);
-  if (sentLogs.filter((item) => new Date(item.sentAt).getTime() >= dayStart.getTime()).length >= dailyLimit) {
-    throw new Error(`发信保护：今天已达到每邮箱 ${dailyLimit} 封上限`);
+  if (mailboxLogs.filter((item) => new Date(item.sentAt).getTime() >= dayStart.getTime()).length >= dailyLimit) {
+    throw new Error(`发信保护：邮箱 ${activeSenderEmail || "当前发件箱"} 今天已达到每邮箱 ${dailyLimit} 封上限`);
   }
   const domain = recipient.trim().toLowerCase().split("@")[1] || "";
   const domainWindowMinutes = positiveEnvironmentNumber("OUTBOUND_EMAIL_DOMAIN_WINDOW_MINUTES", 10);
   const domainLimit = positiveEnvironmentNumber("OUTBOUND_EMAIL_DOMAIN_WINDOW_LIMIT", 5);
   const domainSince = now - domainWindowMinutes * 60_000;
-  const domainCount = sentLogs.filter((item) =>
+  const domainCount = ownerSentLogs.filter((item) =>
     item.to.toLowerCase().endsWith(`@${domain}`)
     && new Date(item.sentAt).getTime() >= domainSince
   ).length;
   if (domain && domainCount >= domainLimit) {
     throw new Error(`发信保护：同一收件域名 ${domainWindowMinutes} 分钟内最多发送 ${domainLimit} 封`);
   }
-  const bounce = outboundBounceStats(sentLogs, now);
+  const bounce = outboundBounceStats(mailboxLogs, now);
   if (bounce.triggered) {
-    throw new Error(`发信保护：近 ${bounce.settings.windowDays} 天退信率 ${bounce.percent.toFixed(1)}%，已暂停外发（可在「邮箱设置 → 退信保护」调整阈值或关闭）`);
+    throw new Error(
+      `发信保护：邮箱 ${activeSenderEmail || "当前发件箱"} 近 ${bounce.settings.windowDays} 天退信 ${bounce.bounced}/${bounce.sent} 封（${bounce.percent.toFixed(1)}%），已暂停该邮箱外发（其他正常邮箱不受影响；可在「邮箱设置 → 退信保护」调整阈值或关闭）`
+    );
   }
 }
 
@@ -1235,17 +1272,46 @@ export function outboundBounceGuardSettings(): OutboundBounceGuardSettings {
   };
 }
 
-/** 按当前设置统计某账号窗口内的发信/退信（设置页展示与外发拦截共用一套口径） */
+/** 按当前设置统计某账号窗口内的发信/退信（设置页展示与外发拦截共用一套口径，含精确自动解除时间） */
 export function outboundBounceStats(
   sentLogs: Array<{ sentAt: string; bouncedAt?: string }>,
   now = Date.now()
 ) {
   const settings = outboundBounceGuardSettings();
-  const recent = sentLogs.filter((item) => new Date(item.sentAt).getTime() >= now - settings.windowDays * 86_400_000);
-  const bounced = recent.filter((item) => item.bouncedAt).length;
-  const percent = recent.length ? bounced * 100 / recent.length : 0;
-  const triggered = settings.enabled && recent.length >= settings.minSample && percent >= settings.maxBouncePercent;
-  return { settings, sent: recent.length, bounced, percent, triggered };
+  const windowMs = settings.windowDays * 86_400_000;
+  const recent = sentLogs
+    .map((item) => ({ sentMs: new Date(item.sentAt).getTime(), bounced: Boolean(item.bouncedAt) }))
+    .filter((item) => Number.isFinite(item.sentMs) && item.sentMs >= now - windowMs)
+    .sort((a, b) => a.sentMs - b.sentMs);
+  const sent = recent.length;
+  const bounced = recent.filter((item) => item.bounced).length;
+  const percent = sent ? bounced * 100 / sent : 0;
+  const triggered = settings.enabled && sent >= settings.minSample && percent >= settings.maxBouncePercent;
+
+  // 若已触发：按时间先后模拟最早记录逐条滚出窗口，算到「真正可持续发信」的精确时刻：
+  // 即使剩余样本跌破 minSample，也必须保证按 Math.max(remSent, minSample) 计算的退信率严格低于阈值，
+  // 防止只因一条正常信滑出窗口显示「几分钟解除」、实际再发一封又立刻重新熔断。
+  let unlockAt = "";
+  let unlockInMs = 0;
+  if (triggered && recent.length) {
+    let remSent = sent;
+    let remBounced = bounced;
+    for (let i = 0; i < recent.length; i += 1) {
+      const exitAt = recent[i]!.sentMs + windowMs;
+      remSent -= 1;
+      if (recent[i]!.bounced) remBounced -= 1;
+      const effectiveSample = Math.max(remSent, settings.minSample);
+      const stillBlocked = effectiveSample > 0
+        && (remBounced * 100 / effectiveSample) >= settings.maxBouncePercent;
+      if (!stillBlocked) {
+        const clamped = Math.max(now, exitAt);
+        unlockAt = new Date(clamped).toISOString();
+        unlockInMs = Math.max(0, clamped - now);
+        break;
+      }
+    }
+  }
+  return { settings, sent, bounced, percent, triggered, unlockAt, unlockInMs };
 }
 
 class OutboundEmailDispatchError extends Error {
@@ -1463,6 +1529,95 @@ export let activeMailCenterSync: ReturnType<typeof getMailCenterSyncService> = n
 // W4 · 发信批次：冻结放行 + 受控投递通道
 // ---------------------------------------------------------------------------
 
+const LEAD_AUTO_FOLLOW_UP_DAYS = 3;
+
+/** 发信后默认安排 N 天后 10:00 跟进（格式 YYYY-MM-DD HH:mm，与线索管理日期解析保持一致） */
+export function defaultLeadEmailNextFollowAt(sentAtIso?: string, days = LEAD_AUTO_FOLLOW_UP_DAYS): string {
+  const baseMs = sentAtIso ? Date.parse(sentAtIso) : NaN;
+  const target = new Date((Number.isFinite(baseMs) ? baseMs : Date.now()) + days * 86_400_000);
+  const yyyy = target.getFullYear();
+  const mm = String(target.getMonth() + 1).padStart(2, "0");
+  const dd = String(target.getDate()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd} 10:00`;
+}
+
+function formatScheduledFollowAt(iso?: string): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/**
+ * 统一更新「已发过邮件的线索」状态、阶段与下次跟进时间：
+ * - 状态：待跟进(new) -> 跟进中(following)
+ * - 阶段：新线索 -> 已联系（更靠后的阶段绝不倒退）
+ * - 下次跟进：优先用显式传入的时间；否则若当前未安排，自动设为 3 天后 10:00
+ */
+export function markLeadContactedByEmail(
+  lead: ReturnType<typeof getStore>["leads"][number] | null | undefined,
+  options: { sentAt?: string; nextFollowAt?: string } = {}
+): boolean {
+  if (!lead || lead.deletedAt) return false;
+  let changed = false;
+  if (lead.status === "new") {
+    lead.status = "following";
+    changed = true;
+  }
+  if (!lead.stage || lead.stage === "新线索") {
+    lead.stage = "已联系";
+    changed = true;
+  }
+  const explicitNext = (options.nextFollowAt || "").trim();
+  if (explicitNext) {
+    if (lead.nextFollowAt !== explicitNext) {
+      lead.nextFollowAt = explicitNext;
+      changed = true;
+    }
+  } else if (!(lead.nextFollowAt || "").trim()) {
+    lead.nextFollowAt = defaultLeadEmailNextFollowAt(options.sentAt);
+    changed = true;
+  }
+  if (lead.lastActivityAt !== "刚刚") {
+    lead.lastActivityAt = "刚刚";
+    changed = true;
+  }
+  return changed;
+}
+
+/** 搜客候选发信后，若已关联或同团队存在相同收件邮箱的正式线索，同步更新该线索状态/阶段/下次跟进 */
+export function syncLinkedLeadAfterProspectEmail(
+  store: ReturnType<typeof getStore>,
+  candidate: WebsiteOpportunity,
+  recipient: string,
+  sentAt: string,
+  nextFollowAt?: string
+): boolean {
+  const emailLower = recipient.trim().toLowerCase();
+  const matched = new Map<string, ReturnType<typeof getStore>["leads"][number]>();
+  if (candidate.leadId) {
+    const byId = store.leads.find((item) => item.id === candidate.leadId && !item.deletedAt);
+    if (byId) matched.set(byId.id, byId);
+  }
+  if (emailLower) {
+    for (const lead of store.leads) {
+      if (lead.deletedAt || lead.teamId !== candidate.teamId) continue;
+      const primary = (lead.email || "").trim().toLowerCase();
+      const extras = (lead.extraEmails || []).map((entry) => (entry.email || "").trim().toLowerCase());
+      if (primary === emailLower || extras.includes(emailLower)) {
+        matched.set(lead.id, lead);
+      }
+    }
+  }
+  let changed = false;
+  for (const lead of matched.values()) {
+    if (markLeadContactedByEmail(lead, { sentAt, nextFollowAt })) changed = true;
+  }
+  return changed;
+}
+
 /** 批次投递 runtime 用的候选单发：资格复核 → 投递 → 触点登记 → 候选字段更新 */
 export async function sendProspectBatchEmail(
   store: ReturnType<typeof getStore>,
@@ -1503,64 +1658,253 @@ export async function sendProspectBatchEmail(
     occurredAt: sentAt,
     messageId: dispatch.log.messageId
   });
+  const linkedChanged = syncLinkedLeadAfterProspectEmail(store, candidate, eligibility.recipient, sentAt);
   await persistCandidateChanges(store, [candidate]);
+  if (linkedChanged) await store.persist();
   return { recipient: eligibility.recipient, sentAt, messageId: dispatch.log.messageId };
 }
 
-/** 批次发送成功的候选自动转线索（资格审核链已移除，直接建线索并保留搜客血缘） */
-async function convertBatchCandidateToLead(
+const GENERIC_ROLE_EMAIL_RE = /^(info|sales|contact|office|admin|support|hello|mail|enquiry|enquiries|inquiry|inquiries|service|services|marketing|hr|export|import|general|reception|noreply|no-reply|webmaster|help|team)@/i;
+
+function collectCandidateEmailList(store: ReturnType<typeof getStore>, candidate: WebsiteOpportunity): string[] {
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  const push = (raw?: string) => {
+    const matches = String(raw || "").match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) || [];
+    for (const m of matches) {
+      const clean = m.trim().toLowerCase();
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        ordered.push(clean);
+      }
+    }
+  };
+  // 1) 最近实际发信的收件邮箱优先级最高
+  push(candidate.lastDevelopmentEmailTo);
+  for (const log of store.outboundEmailLogs) {
+    if (log.entityType === "prospect_candidate" && log.entityId === candidate.id && (log.dispatchStatus || "sent") === "sent") {
+      push(log.to);
+    }
+  }
+  for (const tp of store.prospectTouchpoints) {
+    if (tp.prospectCandidateId === candidate.id && tp.channel === "email") {
+      push(tp.contactValue);
+    }
+  }
+  // 2) 候选联系方式与抽取联系人里的全部公开邮箱
+  push(candidate.contactInfo);
+  for (const contact of candidate.extractedContacts || []) {
+    for (const email of contact.emails || []) push(email);
+  }
+  return ordered;
+}
+
+/**
+ * 候选转为正式线索后的统一资产继承（手动转 / 批次自动转 / 自动流自动转共用一套）：
+ * 1. 邮箱无损迁移：优先采用实际发过信的邮箱为主邮箱，其余公开邮箱补进 extraEmails；
+ * 2. 发信历史迁移：把候选阶段的发信台账与外发触点按去重口径迁入 leadActivities，线索抽屉立即可见；
+ * 3. 状态/阶段/跟进同步：只要该候选已发过开发信，自动置为「跟进中 / 已联系 / 最后发信 + 3 天 10:00」；
+ * 4. 背调报告继承：将 prospect 下的最新背调同步复制到新 lead 下；
+ * 5. 邮件中心补归属：把发件箱/收件箱里尚未归属但命中这些邮箱的历史邮件自动归属到新线索。
+ */
+export async function hydrateConvertedLeadFromCandidate(
+  store: ReturnType<typeof getStore>,
+  candidate: WebsiteOpportunity,
+  lead: ReturnType<typeof getStore>["leads"][number],
+  actorId: string
+): Promise<{ migratedEmails: number; migratedActivities: number; contacted: boolean }> {
+  const candidateEmails = collectCandidateEmailList(store, candidate);
+  const existingExtra = Array.isArray(lead.extraEmails) ? [...lead.extraEmails] : [];
+  const primaryLower = (lead.email || "").trim().toLowerCase();
+  const preferredSentEmail = (candidate.lastDevelopmentEmailTo || "").trim().toLowerCase()
+    || candidateEmails.find((email) => !GENERIC_ROLE_EMAIL_RE.test(email))
+    || candidateEmails[0]
+    || "";
+
+  // 若线索原主邮箱为空，或原主邮箱只是泛角色邮箱而实际发过信的/优选邮箱不同，自动升级主邮箱并保留旧邮箱为备用
+  if (preferredSentEmail && (!primaryLower || (GENERIC_ROLE_EMAIL_RE.test(primaryLower) && preferredSentEmail !== primaryLower))) {
+    if (primaryLower && primaryLower !== preferredSentEmail && !existingExtra.some((item) => item.email.trim().toLowerCase() === primaryLower)) {
+      existingExtra.push({ email: lead.email.trim(), source: "prospect_conversion" });
+    }
+    lead.email = preferredSentEmail;
+  }
+
+  const finalPrimaryLower = (lead.email || "").trim().toLowerCase();
+  let migratedEmails = 0;
+  for (const email of candidateEmails) {
+    if (!email || email === finalPrimaryLower) continue;
+    if (existingExtra.some((item) => item.email.trim().toLowerCase() === email)) continue;
+    existingExtra.push({ email, source: "prospect_conversion" });
+    migratedEmails += 1;
+  }
+  if (existingExtra.length) {
+    lead.extraEmails = existingExtra;
+  }
+
+  const allEmailSet = new Set([finalPrimaryLower, ...existingExtra.map((item) => item.email.trim().toLowerCase())].filter(Boolean));
+
+  // 汇总该候选历史上所有已发邮件记录（发信台账 + 候选触点 + 候选字段兜底）
+  const sentEvents: Array<{ key: string; subject: string; sentAt: string; to: string }> = [];
+  const seenEventKeys = new Set<string>();
+  const addSentEvent = (key: string, subject: string, sentAt: string, to: string) => {
+    if (!sentAt) return;
+    const normKey = key.trim().toLowerCase();
+    if (seenEventKeys.has(normKey)) return;
+    seenEventKeys.add(normKey);
+    sentEvents.push({ key: normKey, subject: (subject || "开发信").trim(), sentAt, to: to.trim() });
+  };
+
+  for (const log of store.outboundEmailLogs) {
+    if ((log.dispatchStatus || "sent") !== "sent") continue;
+    const isThisCandidate = log.entityType === "prospect_candidate" && log.entityId === candidate.id;
+    const isSameTeamEmail = log.teamId === candidate.teamId && allEmailSet.has((log.to || "").trim().toLowerCase());
+    if (!isThisCandidate && !isSameTeamEmail) continue;
+    addSentEvent(log.messageId || log.requestId || `${log.sentAt}|${log.subject}`, log.subject, log.sentAt, log.to);
+  }
+  for (const tp of store.prospectTouchpoints) {
+    if (tp.prospectCandidateId !== candidate.id) continue;
+    if (!tp.leadId) tp.leadId = lead.id;
+    if (tp.channel !== "email" || tp.direction !== "outbound") continue;
+    addSentEvent(tp.messageId || tp.requestId || `${tp.occurredAt}|${tp.subject}`, tp.subject, tp.occurredAt, tp.contactValue);
+  }
+  if (candidate.lastDevelopmentEmailAt) {
+    addSentEvent(
+      `last:${candidate.lastDevelopmentEmailAt}|${candidate.lastDevelopmentEmailSubject || ""}`,
+      candidate.lastDevelopmentEmailSubject || "开发信",
+      candidate.lastDevelopmentEmailAt,
+      candidate.lastDevelopmentEmailTo || lead.email
+    );
+  }
+
+  // 按时间升序迁移到 leadActivities（按内容 + 时间去重，避免重复写入）
+  sentEvents.sort((a, b) => a.sentAt.localeCompare(b.sentAt));
+  let migratedActivities = 0;
+  let latestSentAt = "";
+  for (const ev of sentEvents) {
+    if (!latestSentAt || ev.sentAt > latestSentAt) latestSentAt = ev.sentAt;
+    const alreadyExists = store.leadActivities.some((act) =>
+      act.leadId === lead.id
+      && act.type === "email"
+      && (
+        act.createdAt === ev.sentAt
+        || (ev.subject && act.content.includes(ev.subject) && Math.abs(Date.parse(act.createdAt) - Date.parse(ev.sentAt)) < 60_000)
+      )
+    );
+    if (!alreadyExists) {
+      store.leadActivities.unshift({
+        id: `la_mig_${randomUUID().slice(0, 12)}`,
+        leadId: lead.id,
+        type: "email",
+        content: `开发信发送（${ev.to || lead.email}）：${ev.subject}`,
+        operatorId: actorId || lead.ownerId,
+        nextFollowAt: defaultLeadEmailNextFollowAt(ev.sentAt),
+        createdAt: ev.sentAt
+      });
+      migratedActivities += 1;
+    }
+  }
+
+  const contacted = Boolean(latestSentAt);
+  if (contacted) {
+    markLeadContactedByEmail(lead, { sentAt: latestSentAt });
+  }
+
+  // 继承背调报告（prospect -> lead）
+  await getBackgroundResearchRepository()
+    ?.copyEntityResearch(candidate.teamId, "prospect", candidate.id, "lead", lead.id)
+    .catch(() => undefined);
+
+  // 自动补归属邮件中心里匹配该线索邮箱的未归属历史邮件
+  if (allEmailSet.size) {
+    await getMailCenterRepository()
+      ?.attributeUnmatchedByEmails(lead.ownerId, lead.teamId, [...allEmailSet], "lead", lead.id)
+      .catch(() => undefined);
+  }
+
+  return { migratedEmails, migratedActivities, contacted };
+}
+
+/** 批次/自动流发送成功的候选自动转线索（幂等，若同邮箱/同来源线索已存在则直接复用并同步最新状态与历史） */
+export async function convertBatchCandidateToLead(
   store: ReturnType<typeof getStore>,
   owner: ReturnType<typeof getStore>["users"][number],
   candidate: WebsiteOpportunity,
   requestIdPrefix: string
 ) {
-  if (candidate.status === "synced" && candidate.leadId) return candidate.leadId;
-  const convertedAt = new Date().toISOString();
-  const candidateEmail = (candidate.contactInfo || "").match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/iu)?.[0]
-    || (candidate.extractedContacts || []).flatMap((item) => item.emails || [])[0]
-    || candidate.lastDevelopmentEmailTo
-    || "";
-  const conversion = createLeadFromSource({
-    ...owner,
-    authVersion: owner.authVersion ?? 1
-  } as SessionUser, {
-    company: candidate.company,
-    contact: candidate.contact,
-    country: candidate.country,
-    email: candidateEmail,
-    phone: "",
-    wechat: "",
-    source: "智能获客人工确认",
-    intent: "中",
-    stage: "新线索",
-    estimatedAmount: 0,
-    nextFollowAt: "",
-    remark: [candidate.business, candidate.description].filter(Boolean).join("；"),
-    inquiryContent: "",
-    sourceType: "outbound",
-    sourceChannel: PROSPECT_LEAD_SOURCE_CHANNEL,
-    sourceCampaign: (candidate.sourceLabel || "").slice(0, 120),
-    externalId: candidate.id,
-    sourceUrl: (candidate.website || "").slice(0, 500),
-    occurredAt: convertedAt,
-    rawPayload: {
-      candidateId: candidate.id,
-      tenantProspectId: candidate.tenantProspectId || "",
-      organizationId: candidate.organizationId || "",
-      convertedAt,
-      via: requestIdPrefix,
-      sourceEvidence: structuredClone(candidate.sourceEvidence || [])
+  if (candidate.status === "synced" && candidate.leadId) {
+    const existingLead = store.leads.find((item) => item.id === candidate.leadId && !item.deletedAt);
+    if (existingLead) {
+      await hydrateConvertedLeadFromCandidate(store, candidate, existingLead, owner.id);
+      await store.persist();
+      return existingLead.id;
     }
-  });
+  }
+  const convertedAt = new Date().toISOString();
+  const candidateEmails = collectCandidateEmailList(store, candidate);
+  const candidateEmail = candidateEmails[0] || "";
+  // 若同团队下已存在相同邮箱的活跃线索，直接关联复用而不是新建重复线索
+  const existingByEmail = candidateEmail
+    ? store.leads.find((item) =>
+        !item.deletedAt
+        && item.teamId === candidate.teamId
+        && (
+          (item.email || "").trim().toLowerCase() === candidateEmail
+          || (item.extraEmails || []).some((entry) => (entry.email || "").trim().toLowerCase() === candidateEmail)
+        )
+      )
+    : undefined;
+
+  let lead: ReturnType<typeof getStore>["leads"][number];
+  if (existingByEmail) {
+    lead = existingByEmail;
+  } else {
+    const hasSentEmail = Boolean(candidate.lastDevelopmentEmailAt);
+    const conversion = createLeadFromSource({
+      ...owner,
+      authVersion: owner.authVersion ?? 1
+    } as SessionUser, {
+      company: candidate.company,
+      contact: candidate.contact,
+      country: candidate.country,
+      email: candidateEmail,
+      phone: "",
+      wechat: "",
+      source: "智能获客人工确认",
+      intent: "中",
+      stage: hasSentEmail ? "已联系" : "新线索",
+      estimatedAmount: 0,
+      nextFollowAt: hasSentEmail ? defaultLeadEmailNextFollowAt(candidate.lastDevelopmentEmailAt) : "",
+      remark: [candidate.business, candidate.description].filter(Boolean).join("；"),
+      inquiryContent: "",
+      sourceType: "outbound",
+      sourceChannel: PROSPECT_LEAD_SOURCE_CHANNEL,
+      sourceCampaign: (candidate.sourceLabel || "").slice(0, 120),
+      externalId: candidate.id,
+      sourceUrl: (candidate.website || "").slice(0, 500),
+      occurredAt: convertedAt,
+      rawPayload: {
+        candidateId: candidate.id,
+        tenantProspectId: candidate.tenantProspectId || "",
+        organizationId: candidate.organizationId || "",
+        convertedAt,
+        via: requestIdPrefix,
+        sourceEvidence: structuredClone(candidate.sourceEvidence || [])
+      }
+    });
+    lead = conversion.lead;
+  }
+  await hydrateConvertedLeadFromCandidate(store, candidate, lead, owner.id);
   Object.assign(candidate, {
     status: "synced",
-    leadId: conversion.lead.id,
+    leadId: lead.id,
     statusChangedAt: convertedAt,
     excludedReason: ""
   });
-  migrateProspectFollowUpTodos(store, candidate, conversion.lead.id);
-  await persistCandidateChanges(store, [candidate]);
-  return conversion.lead.id;
+  migrateProspectFollowUpTodos(store, candidate, lead.id);
+  linkProcurementContextToLead(store, candidate, lead.id);
+  await persistCandidateChanges(store, [candidate], true);
+  await store.persist();
+  return lead.id;
 }
 
 function batchOwnerFor(batch: ProspectOutreachBatch) {
@@ -5505,11 +5849,10 @@ export const agentExecutionRuntime: AgentExecutionRuntime = {
     stored.lastDevelopmentEmailSubject = draft.subject;
     let activityId = "";
     if (entity.lead) {
-      const activity = { id: `la_agent_${randomUUID()}`, leadId: entity.lead.id, type: "email" as const, content: `开发信已由 AI Agent 后台发送：${draft.subject} ${marker}`, operatorId: actor.id, nextFollowAt, createdAt: sentAt };
+      markLeadContactedByEmail(entity.lead, { sentAt, nextFollowAt });
+      const activity = { id: `la_agent_${randomUUID()}`, leadId: entity.lead.id, type: "email" as const, content: `开发信已由 AI Agent 后台发送：${draft.subject} ${marker}`, operatorId: actor.id, nextFollowAt: entity.lead.nextFollowAt, createdAt: sentAt };
       getStore().leadActivities.unshift(activity);
       activityId = activity.id;
-      entity.lead.lastActivityAt = "刚刚";
-      entity.lead.nextFollowAt = nextFollowAt;
     } else if (entity.customer) {
       const activity = { id: `ca_agent_${randomUUID()}`, customerId: entity.customer.id, type: "email" as const, content: `开发信已由 AI Agent 后台发送：${draft.subject} ${marker}`, operatorId: actor.id, nextReminder: nextFollowAt, createdAt: sentAt };
       getStore().customerActivities.unshift(activity);
@@ -6920,11 +7263,15 @@ export function persistProviderOpportunities(
     unchangedCount: 0,
     excludedCount: 0
   };
+  const newIds = new Set<string>();
+  const changedIds = new Set<string>();
+  const unchangedIds = new Set<string>();
   const persistedOpportunities = opportunities.map((item) => {
     withProspectVerificationReport(item);
     const existing = store.websiteOpportunities.find((row) => isSameProviderOpportunity(row, item));
     if (!existing) {
       store.websiteOpportunities.unshift(item);
+      newIds.add(item.id);
       incrementalStats.newCount += 1;
       if (providerEvidenceSources(item.sourceEvidence).size > 1) {
         incrementalStats.multiSourceMergedCount += 1;
@@ -6943,6 +7290,10 @@ export function persistProviderOpportunities(
     const detailsUpdated = providerOpportunityDetailsChanged(existing, item);
     if (evidenceUpdated) incrementalStats.evidenceUpdatedCount += 1;
     else if (existing.status !== "excluded") incrementalStats.unchangedCount += 1;
+    if (existing.status !== "excluded") {
+      if (evidenceUpdated || detailsUpdated) changedIds.add(existing.id);
+      else unchangedIds.add(existing.id);
+    }
     if (mergedEvidenceSources.size > existingEvidenceSources.size) {
       incrementalStats.multiSourceMergedCount += 1;
     }
@@ -7010,7 +7361,7 @@ export function persistProviderOpportunities(
     if (reportNeedsRefresh) withProspectVerificationReport(existing);
     return existing;
   });
-  return { opportunities: persistedOpportunities, incrementalStats };
+  return { opportunities: persistedOpportunities, incrementalStats, newIds, changedIds, unchangedIds };
 }
 
 export function readProviderConnectionConfiguration(connection?: ProviderConnection) {
@@ -7592,11 +7943,6 @@ export async function startServer() {
     validateAuthSecurity();
     validateWebsiteLeadIngressSecurity();
     validateProviderCredentialSecurity();
-    // 追踪公网地址支持「设置页运行时配置」优先于 env（app_settings 持久化）
-    setEmailTrackingRuntimeBaseUrl(await getAppSetting(EMAIL_TRACKING_BASE_URL_KEY));
-    setOutboundBounceGuardRuntime(await getAppSetting(OUTBOUND_BOUNCE_GUARD_KEY));
-    setEmailVerificationPolicyRuntime(await getAppSetting(EMAIL_VERIFICATION_POLICY_KEY));
-    validateEmailTrackingSecurity();
     validateAgentJobSecurity();
     validateTradeObservationCursorSecurity();
     validateMarketOpportunityCursorSecurity();
@@ -7624,6 +7970,17 @@ export async function startServer() {
       console.error(`GoodJob CRM MySQL unavailable, startup aborted: ${error instanceof Error ? error.message : String(error)}`);
       process.exit(1);
     }
+  }
+  // 必须在 createMysqlStore 初始化 app_settings 连接池之后读取，否则容器重启/升级后会读成空串并回退默认值
+  try {
+    setEmailTrackingRuntimeBaseUrl(await getAppSetting(EMAIL_TRACKING_BASE_URL_KEY));
+    setOutboundBounceGuardRuntime(await getAppSetting(OUTBOUND_BOUNCE_GUARD_KEY));
+    setEmailVerificationPolicyRuntime(await getAppSetting(EMAIL_VERIFICATION_POLICY_KEY));
+    validateEmailTrackingSecurity();
+  } catch (error) {
+    console.error(`GoodJob CRM runtime settings load failed: ${error instanceof Error ? error.message : String(error)}`);
+    process.exit(1);
+    return;
   }
   if (integrationEnabled) {
     try {
@@ -7816,8 +8173,13 @@ export async function startServer() {
       // 单账号日限额：今日台账里该发件邮箱的投递量（uncertain 不计入）达到 dailyLimit 即跳过
       const dayStart = new Date();
       dayStart.setHours(0, 0, 0, 0);
+      const now = Date.now();
       const sentToday = new Map<string, number>();
       const storeNow = getStore();
+      const ownerSentLogs = storeNow.outboundEmailLogs.filter((log) =>
+        log.ownerId === owner.id && (log.dispatchStatus || "sent") === "sent"
+      );
+      const defaultEmailLower = (owner.outboundEmail || "").trim().toLowerCase();
       for (const log of storeNow.outboundEmailLogs) {
         if (!log.senderEmail) continue;
         const ts = Date.parse(log.sentAt);
@@ -7831,16 +8193,29 @@ export async function startServer() {
           .filter((row) => (sentToday.get(row.email.toLowerCase()) || 0) >= (row.dailyLimit || 50))
           .map((row) => row.email.toLowerCase())
       );
-      if (exhausted.size >= enabled.length) {
-        throw new Error(`发件邮箱池今日额度已用完（${enabled.length} 个邮箱全部达到单账号日限额），本批次暂停发送；明日自动恢复或到邮箱设置调高限额`);
+      // 单箱退信风控：仅跳过自身触发退信熔断的邮箱，其他正常邮箱继续轮换外发
+      const bounceBlocked = new Set(
+        enabled
+          .filter((row) => {
+            const boxLogs = filterLogsForSenderMailbox(ownerSentLogs, row.email, defaultEmailLower);
+            return outboundBounceStats(boxLogs, now).triggered;
+          })
+          .map((row) => row.email.toLowerCase())
+      );
+      const unavailable = new Set([...exhausted, ...bounceBlocked]);
+      if (unavailable.size >= enabled.length) {
+        if (exhausted.size >= enabled.length) {
+          throw new Error(`发件邮箱池今日额度已用完（${enabled.length} 个邮箱全部达到单账号日限额），本批次暂停发送；明日自动恢复或到邮箱设置调高限额`);
+        }
+        throw new Error(`发件邮箱池暂无可用邮箱（${enabled.length} 个邮箱均已触发单箱退信风控或达到今日日限额），本批次暂停发送；请到邮箱设置查看解封倒计时`);
       }
-      const mailbox = pickSenderMailbox(mailboxes, sentSteps, every, exhausted);
+      const mailbox = pickSenderMailbox(mailboxes, sentSteps, every, unavailable);
       if (!mailbox) return owner;
       return { ...owner, ...senderMailboxOverrides(mailbox) };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      // 日限额用尽是保护性拦截，必须向上抛而不是回落主邮箱（否则批次流量全压到主发件邮箱）
-      if (message.includes("发件邮箱池今日额度已用完")) throw error;
+      // 日限额用尽 / 全部邮箱退信风控是保护性拦截，必须向上抛而不是回落主邮箱
+      if (message.includes("发件邮箱池今日额度已用完") || message.includes("发件邮箱池暂无可用邮箱")) throw error;
       console.warn(`[outbound-email] 发件邮箱轮换失败，回落主发件邮箱：${message}`);
       return owner;
     }
@@ -7874,13 +8249,19 @@ export async function startServer() {
           contactValue: item.recipient,
           requestId: `batch:${executionId}`
         });
+        const nextPendingStep = item.steps.find((row) => row.index > step.index && row.status === "pending");
+        const plannedNextFollowAt = formatScheduledFollowAt(nextPendingStep?.scheduledAt);
+        markLeadContactedByEmail(lead, {
+          sentAt: dispatch.log.sentAt,
+          ...(plannedNextFollowAt ? { nextFollowAt: plannedNextFollowAt } : {})
+        });
         store.leadActivities.unshift({
           id: `la_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           leadId: lead.id,
           type: "email",
           content: `发信批次发送：${step.subject}`,
           operatorId: owner.id,
-          nextFollowAt: "",
+          nextFollowAt: lead.nextFollowAt || "",
           createdAt: dispatch.log.sentAt
         });
         return { recipient: dispatch.log.to || item.recipient, sentAt: dispatch.log.sentAt, messageId: dispatch.log.messageId };
@@ -8098,6 +8479,8 @@ export async function startServer() {
   startAiEngineRecoveryScheduler();
   // 批量/方案的「按背调 + 按阶段」正文补写工序（缺背调补跑 → 引擎重写）
   startOutreachLetterEnrichmentScheduler();
+  // 开发信发送总结：批次发完后按发件邮箱各生成一份 Excel 发回自己（幂等，失败重试）
+  startOutreachSummarySweeper();
   // 文件派生队列：先把上次进程留下的 processing 落成 failed 再重排，顺手清过期分片
   void startDerivePipeline()
     .then((result) => {
@@ -8123,6 +8506,7 @@ export async function startServer() {
       await stopResourceEventPruneScheduler();
       stopAiEngineRecoveryScheduler();
       stopOutreachLetterEnrichmentScheduler();
+      stopOutreachSummarySweeper();
       // 队列停了就行：正在跑的 soffice 进程有 60s 超时兜底，下次启动会把它落成 failed 重排
       deriveQueue.stop();
       activeSalesTrainingRunner = null;
@@ -8157,4 +8541,319 @@ export async function startServer() {
   };
   process.once("SIGTERM", () => void shutdown("SIGTERM"));
   process.once("SIGINT", () => void shutdown("SIGINT"));
+}
+
+// ---------------------------------------------------------------------------
+// 开发信发送总结：一轮开发信发完，按「实际发件邮箱」各生成一份 Excel 发回自己
+// ---------------------------------------------------------------------------
+
+let outreachSummarySweeping = false;
+let outreachSummarySweeperTimer: NodeJS.Timeout | null = null;
+/** 每个批次的下次检查时间：避免失败/节流中的批次每分钟重算一遍（含逐家背调查库） */
+const outreachSummaryRetryAt = new Map<string, number>();
+/** 已彻底完成（全部 sent / 达到重试上限 / 无任何发出记录）的终态批次，O(1) 跳过避免周期性查库 */
+const outreachSummaryDoneIds = new Set<string>();
+
+export interface OutreachSummaryRunResult {
+  batchId: string;
+  deliveries: OutreachSummaryDelivery[];
+  groups: Array<{ senderEmail: string; customers: number; letters: number }>;
+  /** 本次真正发出去的数量（0 = 这批早就发过了） */
+  sentNow: number;
+  message: string;
+}
+
+function summaryEntityDetailOf(
+  store: ReturnType<typeof getStore>,
+  kind: "candidate" | "lead" | "customer",
+  entityId: string
+): SummaryEntityDetail | null {
+  if (kind === "lead") {
+    const lead = store.leads.find((row) => row.id === entityId && !row.deletedAt);
+    if (!lead) return null;
+    return {
+      company: lead.company,
+      country: lead.country,
+      website: lead.sourceUrl || "",
+      business: lead.intent || lead.remark || "",
+      contact: lead.contact,
+      contactInfo: [lead.email, lead.phone, lead.wechat].filter(Boolean).join(" / "),
+      description: lead.inquiryContent || lead.remark || "",
+      source: lead.sourceChannel || lead.source || ""
+    };
+  }
+  if (kind === "customer") {
+    const customer = store.customers.find((row) => row.id === entityId);
+    if (!customer) return null;
+    return {
+      company: customer.companyFullName || customer.company,
+      country: customer.country,
+      website: "",
+      business: customer.stage || "",
+      contact: customer.contact || customer.documentContact || "",
+      contactInfo: [customer.phone, customer.whatsapp, customer.wechat].filter(Boolean).join(" / "),
+      description: customer.otherNotes || "",
+      source: customer.source || ""
+    };
+  }
+  const candidate = store.websiteOpportunities.find((row) => row.id === entityId);
+  if (!candidate) return null;
+  return {
+    company: candidate.company,
+    country: candidate.country,
+    website: candidate.website,
+    business: candidate.business,
+    contact: candidate.contact,
+    contactInfo: candidate.contactInfo,
+    description: candidate.description,
+    source: candidate.sourceLabel || candidate.source || ""
+  };
+}
+
+/** 背调留档的 entity_type 有 prospect / prospect_candidate 两种历史写法，都查一遍 */
+async function loadSummaryResearchPayload(teamId: string, kind: "candidate" | "lead" | "customer", entityId: string) {
+  const repository = getBackgroundResearchRepository();
+  if (!repository) return null;
+  const entityTypes = kind === "candidate" ? ["prospect", "prospect_candidate"] : [kind];
+  for (const entityType of entityTypes) {
+    try {
+      const rows = await repository.list(teamId, entityType, entityId, 1);
+      const record = rows[0];
+      if (!record) continue;
+      try {
+        return JSON.parse(record.payloadJson || "{}") as unknown;
+      } catch {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * 给一个批次的每个发件邮箱各发一份总结。
+ * - force=false（自动触发）：受团队开关控制，已成功发过的邮箱直接跳过（幂等）
+ * - force=true（人工点按钮）：忽略开关，重新生成并重发
+ */
+export async function sendOutreachSummaryForBatch(
+  batch: ProspectOutreachBatch,
+  options: { force?: boolean; onlyEmail?: string; teamLogs?: OutboundEmailLog[] } = {}
+): Promise<OutreachSummaryRunResult> {
+  const store = getStore();
+  if (!options.force) {
+    const settings = await readOutreachSummarySettings(batch.teamId);
+    if (!settings.autoSend) {
+      return { batchId: batch.id, deliveries: [], groups: [], sentNow: 0, message: "团队已关闭自动发送总结" };
+    }
+  }
+  const owner = store.users.find((row) => row.id === batch.ownerId && row.teamId === batch.teamId);
+  if (!owner) {
+    return { batchId: batch.id, deliveries: [], groups: [], sentNow: 0, message: "批次负责人不存在，无法生成总结" };
+  }
+  const mailboxRepository = getSenderMailboxRepository();
+  const mailboxes = mailboxRepository
+    ? await mailboxRepository.list(owner.id, owner.teamId).catch(() => [])
+    : [];
+  const mailboxByEmail = new Map(mailboxes.map((row) => [row.email.trim().toLowerCase(), row]));
+
+  const groups = await collectOutreachSummaryGroups({
+    batch,
+    logs: options.teamLogs ?? store.outboundEmailLogs.filter((log) => log.teamId === batch.teamId),
+    primarySenderEmail: owner.outboundEmail || owner.email,
+    ownerName: owner.name,
+    mailboxLabelFor: (email) => mailboxByEmail.get(email.trim().toLowerCase())?.label || "",
+    loadEntity: async (kind, entityId) => summaryEntityDetailOf(store, kind, entityId),
+    loadResearch: async (kind, entityId) => loadSummaryResearchPayload(batch.teamId, kind, entityId)
+  });
+  if (!groups.length) {
+    return { batchId: batch.id, deliveries: [], groups: [], sentNow: 0, message: "这批还没有成功发出的邮件，没有可总结的内容" };
+  }
+
+  const state = await readOutreachSummaryState(batch.teamId, batch.id);
+  const deliveries = [...state.deliveries];
+  const results: Array<{ senderEmail: string; customers: number; letters: number }> = [];
+  let sentNow = 0;
+
+  for (const group of groups) {
+    const emailKey = group.senderEmail.trim().toLowerCase();
+    if (options.onlyEmail && emailKey !== options.onlyEmail.trim().toLowerCase()) continue;
+    const previousIndex = deliveries.findIndex((row) => row.senderEmail.trim().toLowerCase() === emailKey);
+    const previous = previousIndex >= 0 ? deliveries[previousIndex] : undefined;
+    if (!options.force && previous) {
+      if (previous.status === "sent") {
+        results.push({ senderEmail: group.senderEmail, customers: group.totals.customers, letters: group.totals.letters });
+        continue;
+      }
+      if (previous.attempts >= 3) {
+        results.push({ senderEmail: group.senderEmail, customers: group.totals.customers, letters: group.totals.letters });
+        continue;
+      }
+    }
+
+    const generatedAt = new Date().toISOString();
+    const fileName = summaryFileName(group.senderEmail, batch.id);
+    const content = buildOutreachSummaryEmail({ batch, group, ownerName: owner.name, fileName, generatedAt });
+    let delivery: OutreachSummaryDelivery;
+    try {
+      const workbook = renderOutreachSummaryWorkbook({ batch, group, ownerName: owner.name, generatedAt });
+      if (workbook.byteLength > 20 * 1024 * 1024) {
+        throw new Error(`附件 ${(workbook.byteLength / 1024 / 1024).toFixed(1)}MB，超过单封邮件建议上限，请拆批发送`);
+      }
+      const mailbox = mailboxByEmail.get(emailKey);
+      // 用这台邮箱自己的 SMTP 发给自己：总结落在它自己的收件箱与已发送里，谁发的一目了然
+      const sender = mailbox ? { ...owner, ...senderMailboxOverrides(mailbox) } : owner;
+      const info = await sendOutboundEmail(sender, {
+        to: group.senderEmail,
+        subject: content.subject,
+        body: content.text,
+        html: content.html,
+        htmlAlways: true,
+        appendOptOut: false,
+        attachments: [{
+          filename: fileName,
+          content: workbook,
+          contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        }]
+      });
+      sentNow += 1;
+      delivery = {
+        senderEmail: group.senderEmail,
+        status: "sent",
+        at: new Date().toISOString(),
+        fileName,
+        messageId: String(info?.messageId || ""),
+        error: "",
+        attempts: (previous?.attempts || 0) + 1,
+        customers: group.totals.customers,
+        letters: group.totals.letters
+      };
+    } catch (error) {
+      delivery = {
+        senderEmail: group.senderEmail,
+        status: "failed",
+        at: new Date().toISOString(),
+        fileName,
+        messageId: "",
+        error: error instanceof Error ? error.message : "总结邮件发送失败",
+        attempts: (previous?.attempts || 0) + 1,
+        customers: group.totals.customers,
+        letters: group.totals.letters
+      };
+    }
+    if (previousIndex >= 0) deliveries[previousIndex] = delivery;
+    else deliveries.push(delivery);
+    results.push({ senderEmail: group.senderEmail, customers: group.totals.customers, letters: group.totals.letters });
+    try {
+      await writeOutreachSummaryState(batch.teamId, batch.id, { batchId: batch.id, updatedAt: delivery.at, deliveries });
+    } catch (error) {
+      console.warn(`[outreach-summary] 保存总结发送状态失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  const sent = deliveries.filter((row) => row.status === "sent").length;
+  const failed = deliveries.filter((row) => row.status === "failed").length;
+  const message = sent > 0 || failed > 0
+    ? `总结已发给 ${sent} 个发件邮箱${failed ? `，${failed} 个失败` : ""}`
+    : "没有需要发送的邮箱";
+  return { batchId: batch.id, deliveries, groups: results, sentNow, message };
+}
+
+/** 自动发送方案跑完也按「一轮获客」对待：转成批次形态复用同一套总结逻辑 */
+function summaryBatchViewOfPlan(plan: ProspectOutreachPlan): ProspectOutreachBatch {
+  return {
+    id: plan.id,
+    ownerId: plan.ownerId,
+    teamId: plan.teamId,
+    status: "completed",
+    targetType: plan.items[0]?.entityType === "lead" ? "lead" : "candidate",
+    policy: plan.policy,
+    items: plan.items,
+    counts: { total: plan.items.length, frozen: plan.items.length, skipped: 0 },
+    frozenPayload: null,
+    frozenHash: "",
+    approvedBy: plan.ownerId,
+    approvedAt: plan.createdAt,
+    pauseReason: "",
+    nextSendAt: "",
+    createdAt: plan.createdAt,
+    updatedAt: plan.updatedAt
+  };
+}
+
+/** 扫描已完成批次/方案；失败的下个周期自动重试（同一邮箱最多 3 次） */
+export async function sweepOutreachSummaries() {
+  if (outreachSummarySweeping) return;
+  outreachSummarySweeping = true;
+  try {
+    const store = getStore();
+    const now = Date.now();
+    const pending: Array<{ batch: ProspectOutreachBatch; label: string }> = [];
+    for (const batch of store.prospectOutreachBatches) {
+      if (batch.status !== "completed" || outreachSummaryDoneIds.has(batch.id)) continue;
+      if (!batch.items.some((item) => item.steps.some((step) => step.status === "sent"))) {
+        outreachSummaryDoneIds.add(batch.id);
+        continue;
+      }
+      if (now < (outreachSummaryRetryAt.get(batch.id) || 0)) continue;
+      pending.push({ batch, label: `批次 ${batch.id.slice(-8)}` });
+    }
+    for (const plan of store.prospectOutreachPlans) {
+      if (plan.status !== "completed" || outreachSummaryDoneIds.has(plan.id)) continue;
+      if (!plan.items.some((item) => item.steps.some((step) => step.status === "sent"))) {
+        outreachSummaryDoneIds.add(plan.id);
+        continue;
+      }
+      if (now < (outreachSummaryRetryAt.get(plan.id) || 0)) continue;
+      pending.push({ batch: summaryBatchViewOfPlan(plan), label: `方案「${plan.name || plan.id.slice(-8)}」` });
+    }
+    if (!pending.length) return;
+
+    const logsByTeam = new Map<string, typeof store.outboundEmailLogs>();
+    for (const { batch } of pending) {
+      if (!logsByTeam.has(batch.teamId)) {
+        logsByTeam.set(batch.teamId, store.outboundEmailLogs.filter((log) => log.teamId === batch.teamId));
+      }
+    }
+
+    for (const { batch } of pending) {
+      outreachSummaryRetryAt.set(batch.id, Date.now() + 10 * 60_000);
+      const state = await readOutreachSummaryState(batch.teamId, batch.id);
+      const exhausted = state.deliveries.length > 0
+        && state.deliveries.every((row) => row.status === "sent" || row.attempts >= 3);
+      if (exhausted) {
+        outreachSummaryDoneIds.add(batch.id);
+        outreachSummaryRetryAt.delete(batch.id);
+        continue;
+      }
+      const result = await sendOutreachSummaryForBatch(batch, { teamLogs: logsByTeam.get(batch.teamId) });
+      if (result.deliveries.length > 0 && result.deliveries.every((row) => row.status === "sent" || row.attempts >= 3)) {
+        outreachSummaryDoneIds.add(batch.id);
+        outreachSummaryRetryAt.delete(batch.id);
+      } else if (!result.groups.length && result.message === "这批还没有成功发出的邮件，没有可总结的内容") {
+        outreachSummaryDoneIds.add(batch.id);
+        outreachSummaryRetryAt.delete(batch.id);
+      }
+    }
+  } catch (error) {
+    console.warn(`[outreach-summary] 扫描失败：${error instanceof Error ? error.message : String(error)}`);
+  } finally {
+    outreachSummarySweeping = false;
+  }
+}
+
+/** 60 秒一轮：批次刚变成 completed 就发，失败下轮重试；进程内单飞，不阻塞其它定时任务 */
+export function startOutreachSummarySweeper() {
+  if (outreachSummarySweeperTimer) return;
+  const intervalMs = Math.max(15_000, Number(process.env.OUTREACH_SUMMARY_POLL_MS || 60_000));
+  outreachSummarySweeperTimer = setInterval(() => void sweepOutreachSummaries(), intervalMs);
+  outreachSummarySweeperTimer.unref?.();
+  setTimeout(() => void sweepOutreachSummaries(), 20_000).unref?.();
+}
+
+export function stopOutreachSummarySweeper() {
+  if (!outreachSummarySweeperTimer) return;
+  clearInterval(outreachSummarySweeperTimer);
+  outreachSummarySweeperTimer = null;
 }

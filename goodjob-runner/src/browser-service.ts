@@ -196,7 +196,10 @@ export async function startBrowserService(
     "--disable-sync"
   ];
   if (configuration.proxyServer) browserArgs.push(`--proxy-server=${configuration.proxyServer}`);
-  if (process.env.NODE_ENV === "test") browserArgs.push("--headless=new", "--disable-gpu");
+  const headless = process.env.NODE_ENV === "test"
+    || process.env.GOODJOB_BROWSER_HEADLESS === "1"
+    || (process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY);
+  if (headless) browserArgs.push("--headless=new", "--disable-gpu", "--disable-dev-shm-usage");
   browserArgs.push("about:blank");
   const browserChild = spawn(configuration.executablePath, browserArgs, {
     cwd: configuration.outputDir,

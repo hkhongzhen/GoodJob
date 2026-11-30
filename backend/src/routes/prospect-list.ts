@@ -30,6 +30,7 @@ import {
   allProviderStatuses,
   asyncRoute,
   dispatchOutboundEmail,
+  syncLinkedLeadAfterProspectEmail,
   getAgentProspectSearchProgress,
   getProviderConnection,
   persistCandidateChanges,
@@ -311,7 +312,9 @@ export function registerProspectListRoutes(app: Express) {
       occurredAt: sentAt,
       messageId: dispatch.log.messageId
     });
+    const linkedChanged = syncLinkedLeadAfterProspectEmail(store, opportunity, eligibility.recipient, sentAt);
     await persistCandidateChanges(store, [opportunity]);
+    if (linkedChanged) await store.persist();
     res.json({
       sent: {
         id: `mail_${Date.now()}`,

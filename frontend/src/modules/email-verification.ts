@@ -106,50 +106,325 @@ export async function bindEmailVerifyControls(root: HTMLElement) {
 }
 
 // ── 邮箱设置 → 邮箱验证 ───────────────────────────────────────────────────
+type EmailVerifyProvider = "none" | "truelist" | "zerobounce" | "neverbounce" | "reoon" | "clearout" | "hunter";
+type ActiveEmailVerifyProvider = Exclude<EmailVerifyProvider, "none">;
+
+interface VerificationKeyView {
+  id: string;
+  provider: ActiveEmailVerifyProvider;
+  suffix: string;
+  addedAt: string;
+  usedCount: number;
+  lastUsedAt?: string;
+  lastStatus: "idle" | "ok" | "quota_exceeded" | "rate_limited" | "error";
+  lastError?: string;
+  cooldownUntil?: string;
+  inCooldown: boolean;
+}
+
 interface VerificationConfigView {
   enabled: boolean;
-  provider: "none" | "zerobounce" | "neverbounce" | "reoon" | "clearout" | "hunter";
+  provider: EmailVerifyProvider;
   apiKeyConfigured: boolean;
   staleDays: number;
   blockStatuses: EmailVerificationStatus[];
   requireVerified: boolean;
+  keys?: VerificationKeyView[];
+  keysByProvider?: Record<ActiveEmailVerifyProvider, VerificationKeyView[]>;
 }
+
+const PROVIDER_LABELS: Record<ActiveEmailVerifyProvider, string> = {
+  truelist: "Truelist.io",
+  clearout: "Clearout.io",
+  hunter: "Hunter.io",
+  zerobounce: "ZeroBounce",
+  neverbounce: "NeverBounce",
+  reoon: "Reoon"
+};
+
+const PROVIDER_DOCS: Record<ActiveEmailVerifyProvider, { url: string; hint: string }> = {
+  truelist: {
+    url: "https://truelist.io/docs/api",
+    hint: "Truelist.io 实时验证（POST /api/v1/verify_inline，Bearer Key 认证）；支持添加多个 Key，配额耗尽或限流时自动切换下一个。"
+  },
+  clearout: {
+    url: "https://docs.clearout.io/",
+    hint: "Clearout.io 实时邮箱验证；支持添加多个 Key，按添加顺序轮询。"
+  },
+  hunter: {
+    url: "https://hunter.io/api-documentation/v2#email-verifier",
+    hint: "Hunter.io Email Verifier；支持添加多个 Key，达到月度额度或限流时自动切换。"
+  },
+  zerobounce: {
+    url: "https://www.zerobounce.net/docs/email-validation-api-quickstart/",
+    hint: "ZeroBounce 单条实时验证；支持添加多个 Key，按顺序自动切换。"
+  },
+  neverbounce: {
+    url: "https://developers.neverbounce.com/",
+    hint: "NeverBounce Single Check API；支持添加多个 Key，按顺序自动切换。"
+  },
+  reoon: {
+    url: "https://www.reoon.com/articles/api-documentation-of-reoon-email-verifier/",
+    hint: "Reoon Power 模式实时邮箱验证（单条可达 1 分钟）；支持添加多个 Key 自动切换。"
+  }
+};
 
 const BLOCKABLE: EmailVerificationStatus[] = ["INVALID", "DISPOSABLE", "CATCH_ALL", "UNKNOWN", "ROLE"];
 
+let latestVerificationConfig: VerificationConfigView | null = null;
+let canManageVerification = false;
+let verificationControlsBound = false;
+
+function selectedVerificationProvider(): EmailVerifyProvider {
+  const val = qs<HTMLSelectElement>("#emailVerifyProvider")?.value || "none";
+  return (["none", "truelist", "clearout", "hunter", "zerobounce", "neverbounce", "reoon"].includes(val)
+    ? val
+    : "none") as EmailVerifyProvider;
+}
+
+function keysForProvider(config: VerificationConfigView | null, provider: EmailVerifyProvider): VerificationKeyView[] {
+  if (!config || provider === "none") return [];
+  if (config.keysByProvider && Array.isArray(config.keysByProvider[provider])) {
+    return config.keysByProvider[provider];
+  }
+  if (config.provider === provider && Array.isArray(config.keys)) return config.keys;
+  return [];
+}
+
+function formatKeyTime(iso?: string): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getMonth() + 1}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function keyStatusBadgeHtml(key: VerificationKeyView): string {
+  const errTip = key.lastError ? ` title="${escapeHtml(key.lastError)}"` : "";
+  if (key.lastStatus === "quota_exceeded") {
+    const until = key.inCooldown && key.cooldownUntil ? `（冷却至 ${formatKeyTime(key.cooldownUntil)}）` : "";
+    return `<span${errTip}>${badge(`配额已满 · 自动切换${until}`, "amber")}</span>`;
+  }
+  if (key.lastStatus === "rate_limited") {
+    const until = key.inCooldown && key.cooldownUntil ? `（冷却至 ${formatKeyTime(key.cooldownUntil)}）` : "";
+    return `<span${errTip}>${badge(`触发限流 · 自动切换${until}`, "amber")}</span>`;
+  }
+  if (key.lastStatus === "error") {
+    return `<span${errTip}>${badge("调用异常", "red")}</span>`;
+  }
+  if (key.lastStatus === "ok") {
+    return badge("正常", "green");
+  }
+  return badge("待使用", "gray");
+}
+
+function renderVerificationKeyList(provider: EmailVerifyProvider) {
+  const box = qs<HTMLElement>("#emailVerifyKeyList");
+  const hint = qs<HTMLElement>("#emailVerifyProviderHint");
+  const keyInput = qs<HTMLInputElement>("#emailVerifyApiKey");
+  const addButton = qs<HTMLButtonElement>("#emailVerifyAddKeyButton");
+
+  if (hint) {
+    if (provider === "none") {
+      hint.textContent = "预筛只能挡明显无效的地址，查不出邮箱是否真实存在；接入 Truelist / Clearout / Hunter / ZeroBounce 等第三方后才能确认，按次计费。";
+    } else {
+      const info = PROVIDER_DOCS[provider];
+      hint.innerHTML = `${escapeHtml(info.hint)} <a href="${escapeHtml(info.url)}" target="_blank" rel="noreferrer">查看 API 文档 ↗</a>`;
+    }
+  }
+
+  const keys = keysForProvider(latestVerificationConfig, provider);
+  if (keyInput) {
+    keyInput.disabled = !canManageVerification || provider === "none";
+    keyInput.placeholder = provider === "none"
+      ? "请先选择第三方验证服务"
+      : keys.length
+        ? `新增 ${PROVIDER_LABELS[provider]} API Key（将排在第 ${keys.length + 1} 位）`
+        : `粘贴 ${PROVIDER_LABELS[provider]} 的 API Key`;
+  }
+  if (addButton) {
+    addButton.disabled = !canManageVerification || provider === "none";
+  }
+
+  if (!box) return;
+  if (provider === "none") {
+    box.innerHTML = `<div class="ev-key-empty">当前为「仅免费预筛」模式；如需启用第三方实时验证，请在上方选择服务并添加 API Key。</div>`;
+    return;
+  }
+  if (!keys.length) {
+    box.innerHTML = `<div class="ev-key-empty">尚未添加 ${escapeHtml(PROVIDER_LABELS[provider])} 的 API Key。请在上方输入并点击「添加 Key」，支持添加多个 Key 按顺序自动切换。</div>`;
+    return;
+  }
+  box.innerHTML = keys.map((key, index) => {
+    const mask = key.suffix ? `••••${escapeHtml(key.suffix)}` : "已加密保存";
+    const usageText = `已用 ${key.usedCount} 次${key.lastUsedAt ? ` · 最近 ${formatKeyTime(key.lastUsedAt)}` : ""}`;
+    const needsReset = key.inCooldown || key.lastStatus === "quota_exceeded" || key.lastStatus === "rate_limited" || key.lastStatus === "error";
+    return `
+      <div class="ev-key-item" data-ev-key-id="${escapeHtml(key.id)}">
+        <div class="ev-key-main">
+          <span class="ev-key-order">#${index + 1}</span>
+          <span class="ev-key-mask">${mask}</span>
+          ${keyStatusBadgeHtml(key)}
+          <span class="ev-key-meta">${escapeHtml(usageText)}</span>
+        </div>
+        ${canManageVerification ? `
+          <div class="ev-key-actions">
+            ${needsReset ? `<button class="btn tiny" type="button" data-ev-key-reset="${escapeHtml(key.id)}">恢复使用</button>` : ""}
+            <button class="btn tiny" type="button" data-ev-key-remove="${escapeHtml(key.id)}">移除</button>
+          </div>` : ""}
+      </div>`;
+  }).join("");
+}
+
+function renderVerificationStatus(config: VerificationConfigView) {
+  const status = qs<HTMLElement>("#emailVerifyStatus");
+  if (!status) return;
+  const activeKeys = keysForProvider(config, config.provider);
+  const readyCount = activeKeys.filter((item) => !item.inCooldown).length;
+  const totalUsed = activeKeys.reduce((sum, item) => sum + (item.usedCount || 0), 0);
+  if (!config.enabled) {
+    status.innerHTML = badge("已关闭", "gray");
+    return;
+  }
+  if (config.provider !== "none" && activeKeys.length > 0) {
+    const label = PROVIDER_LABELS[config.provider] || config.provider;
+    const poolSummary = `${activeKeys.length} 个 Key（可用 ${readyCount} 个 · 累计已用 ${totalUsed} 次）`;
+    status.innerHTML = `${badge(`预筛 + ${label}`, readyCount > 0 ? "green" : "amber")} <small>${escapeHtml(poolSummary)}</small>`;
+    return;
+  }
+  status.innerHTML = badge("仅免费预筛（语法 / MX / 一次性）", "amber");
+}
+
 function renderVerificationConfig(config: VerificationConfigView) {
+  latestVerificationConfig = config;
   const enabled = qs<HTMLInputElement>("#emailVerifyEnabled");
   if (enabled) enabled.checked = config.enabled;
   const require = qs<HTMLInputElement>("#emailVerifyRequire");
   if (require) require.checked = config.requireVerified;
-  setFieldValue("#emailVerifyProvider", config.provider === "none" ? "" : config.provider);
+  setFieldValue("#emailVerifyProvider", config.provider);
   setFieldValue("#emailVerifyStaleDays", String(config.staleDays));
   setFieldValue("#emailVerifyApiKey", "");
-  const key = qs<HTMLInputElement>("#emailVerifyApiKey");
-  if (key) key.placeholder = config.apiKeyConfigured ? "已保存（留空保持不变）" : "第三方验证服务的 API Key";
   BLOCKABLE.forEach((status) => {
     const box = qs<HTMLInputElement>(`[data-email-verify-block="${status}"]`);
     if (box) box.checked = config.blockStatuses.includes(status);
   });
-  const status = qs<HTMLElement>("#emailVerifyStatus");
-  if (status) {
-    status.innerHTML = !config.enabled
-      ? badge("已关闭", "gray")
-      : config.provider !== "none" && config.apiKeyConfigured
-        ? badge(`预筛 + ${({ clearout: "Clearout.io", hunter: "Hunter.io", zerobounce: "ZeroBounce", neverbounce: "NeverBounce", reoon: "Reoon" } as Record<string, string>)[config.provider] || config.provider}`, "green")
-        : badge("仅免费预筛（语法 / MX / 一次性）", "amber");
+  renderVerificationKeyList(config.provider);
+  renderVerificationStatus(config);
+}
+
+async function addVerificationApiKey(button?: HTMLButtonElement | null) {
+  const provider = selectedVerificationProvider();
+  if (provider === "none") {
+    toast("请先选择第三方验证服务", "error");
+    return;
+  }
+  const input = qs<HTMLInputElement>("#emailVerifyApiKey");
+  const apiKey = input?.value.trim() || "";
+  if (!apiKey) {
+    toast("请先粘贴 API Key", "error");
+    input?.focus();
+    return;
+  }
+  setButtonPending(button ?? null, true, "添加 Key", "添加中");
+  try {
+    const { config } = await api<{ config: VerificationConfigView }>("/api/email-delivery/verification/keys", {
+      method: "POST",
+      body: JSON.stringify({ provider, apiKey })
+    });
+    if (input) input.value = "";
+    latestVerificationConfig = config;
+    // 保留用户在下拉框中选中的服务视图（若后端仍是其他服务，用户可点击保存切换生效）
+    renderVerificationKeyList(provider);
+    renderVerificationStatus(config);
+    toast(
+      config.provider === provider
+        ? `已添加 ${PROVIDER_LABELS[provider]} Key，已按顺序加入轮询池`
+        : `已添加 ${PROVIDER_LABELS[provider]} Key（点击右上角「保存」即可切换为当前生效服务）`,
+      "success"
+    );
+  } catch (error) {
+    toast(error instanceof Error ? error.message : "添加 API Key 失败", "error");
+  } finally {
+    setButtonPending(button ?? null, false, "添加 Key", "添加中");
   }
 }
 
+function bindVerificationPanelEvents() {
+  if (verificationControlsBound) return;
+  verificationControlsBound = true;
+  const providerSelect = qs<HTMLSelectElement>("#emailVerifyProvider");
+  providerSelect?.addEventListener("change", () => {
+    renderVerificationKeyList(selectedVerificationProvider());
+  });
+  const addButton = qs<HTMLButtonElement>("#emailVerifyAddKeyButton");
+  addButton?.addEventListener("click", () => void addVerificationApiKey(addButton));
+  const keyInput = qs<HTMLInputElement>("#emailVerifyApiKey");
+  keyInput?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      void addVerificationApiKey(addButton);
+    }
+  });
+  const keyList = qs<HTMLElement>("#emailVerifyKeyList");
+  keyList?.addEventListener("click", async (event) => {
+    const target = event.target as HTMLElement | null;
+    const removeBtn = target?.closest<HTMLButtonElement>("[data-ev-key-remove]");
+    if (removeBtn) {
+      const keyId = removeBtn.dataset.evKeyRemove || "";
+      if (!keyId) return;
+      const provider = selectedVerificationProvider();
+      setButtonPending(removeBtn, true, "移除", "移除中");
+      try {
+        const { config } = await api<{ config: VerificationConfigView }>(
+          `/api/email-delivery/verification/keys/${encodeURIComponent(keyId)}`,
+          { method: "DELETE" }
+        );
+        latestVerificationConfig = config;
+        renderVerificationKeyList(provider);
+        renderVerificationStatus(config);
+        toast("已移除该 API Key", "success");
+      } catch (error) {
+        toast(error instanceof Error ? error.message : "移除 API Key 失败", "error");
+        setButtonPending(removeBtn, false, "移除", "移除中");
+      }
+      return;
+    }
+    const resetBtn = target?.closest<HTMLButtonElement>("[data-ev-key-reset]");
+    if (resetBtn) {
+      const keyId = resetBtn.dataset.evKeyReset || "";
+      if (!keyId) return;
+      const provider = selectedVerificationProvider();
+      setButtonPending(resetBtn, true, "恢复使用", "恢复中");
+      try {
+        const { config } = await api<{ config: VerificationConfigView }>(
+          `/api/email-delivery/verification/keys/${encodeURIComponent(keyId)}/reset`,
+          { method: "POST" }
+        );
+        latestVerificationConfig = config;
+        renderVerificationKeyList(provider);
+        renderVerificationStatus(config);
+        toast("已解除该 Key 的冷却/异常状态，恢复参与轮询", "success");
+      } catch (error) {
+        toast(error instanceof Error ? error.message : "恢复失败", "error");
+        setButtonPending(resetBtn, false, "恢复使用", "恢复中");
+      }
+    }
+  });
+}
+
 export async function loadEmailVerificationConfig(canManage: boolean) {
+  canManageVerification = canManage;
+  bindVerificationPanelEvents();
   const panel = qs<HTMLElement>('[data-ai-settings-panel="verification"]');
   const status = qs<HTMLElement>("#emailVerifyStatus");
   if (!panel || !status) return;
   const controls = qsa<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>("input, select, button", panel);
   controls.forEach((control) => { control.disabled = true; });
   try {
-    renderVerificationConfig((await api<{ config: VerificationConfigView }>("/api/email-delivery/verification")).config);
+    const config = (await api<{ config: VerificationConfigView }>("/api/email-delivery/verification")).config;
     if (canManage) controls.forEach((control) => { control.disabled = false; });
+    renderVerificationConfig(config);
   } catch (error) {
     status.innerHTML = `${badge("读取失败", "amber")} <small>${escapeHtml(error instanceof Error ? error.message : "未知错误")}</small>`;
   }
@@ -158,7 +433,7 @@ export async function loadEmailVerificationConfig(canManage: boolean) {
 export async function saveEmailVerificationConfig(button?: HTMLButtonElement | null) {
   const staleDays = Math.round(Number(qs<HTMLInputElement>("#emailVerifyStaleDays")?.value || 30));
   if (!(staleDays >= 1 && staleDays <= 365)) { toast("验证有效期需在 1–365 天之间", "error"); return; }
-  const provider = (qs<HTMLSelectElement>("#emailVerifyProvider")?.value || "none") as VerificationConfigView["provider"];
+  const provider = selectedVerificationProvider();
   const apiKey = qs<HTMLInputElement>("#emailVerifyApiKey")?.value.trim() || "";
   if (apiKey && provider === "none") {
     toast("请先选择第三方验证服务", "error");

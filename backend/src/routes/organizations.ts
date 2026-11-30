@@ -23,6 +23,9 @@ import { refreshProspectScorecard } from "../prospect-scorecard.js";
 import {
   asyncRoute,
   createLeadFromSource,
+  defaultLeadEmailNextFollowAt,
+  hydrateConvertedLeadFromCandidate,
+  markLeadContactedByEmail,
   engineJobRepositoryOrNull,
   latestProspectResearchSnapshots,
   notifyNewLead,
@@ -360,6 +363,7 @@ export function registerOrganizationsRoutes(app: Express) {
       const candidateEmail = (stored.contactInfo || "").match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/iu)?.[0]
         || (stored.extractedContacts || []).flatMap((item) => item.emails || [])[0]
         || "";
+      const hasSentEmail = Boolean(stored.lastDevelopmentEmailAt);
       const conversion = createLeadFromSource(req.user!, {
         company: stored.company,
         contact: stored.contact,
@@ -369,9 +373,9 @@ export function registerOrganizationsRoutes(app: Express) {
         wechat: "",
         source: "智能获客人工确认",
         intent: "中",
-        stage: "新线索",
+        stage: hasSentEmail ? "已联系" : "新线索",
         estimatedAmount: 0,
-        nextFollowAt: "",
+        nextFollowAt: hasSentEmail ? defaultLeadEmailNextFollowAt(stored.lastDevelopmentEmailAt) : "",
         remark: [stored.business, stored.description]
           .filter(Boolean).join("；"),
         inquiryContent: "",
@@ -389,6 +393,7 @@ export function registerOrganizationsRoutes(app: Express) {
           sourceEvidence: structuredClone(stored.sourceEvidence || [])
         }
       });
+      await hydrateConvertedLeadFromCandidate(store, stored, conversion.lead, req.user!.id);
       Object.assign(stored, {
         status: "synced",
         leadId: conversion.lead.id,

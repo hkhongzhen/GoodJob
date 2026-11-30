@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import {
+  addEmailVerifierKey,
   assertEmailVerifiedForSend,
   autoPrecheckEmails,
   candidateEmailAddresses,
+  classifyVerifierError,
   emailVerificationBlockReason,
   emailVerificationPolicy,
   emailVerificationPolicyView,
@@ -10,7 +12,9 @@ import {
   mapProviderStatus,
   mapReoonStatus,
   precheckEmail,
+  removeEmailVerifierKey,
   resetEmailVerificationForTest,
+  resetEmailVerifierKey,
   serializeEmailVerificationPolicy,
   setEmailVerificationPolicyRuntime,
   setEmailVerifierDepsForTest,
@@ -138,6 +142,116 @@ assert.match(hunterOk.reason, /Hunter/);
 apiBody = { data: { status: "invalid", score: 12, accept_all: false, disposable: false, role: false } };
 assert.equal((await verifyEmail(team, "h2@good.com")).status, "INVALID");
 
+// Truelist.io + 多 Key 顺序轮询 + 用量计数 + 配额/限流自动切换 + 重置/移除
+setEmailVerificationPolicyRuntime(serializeEmailVerificationPolicy({
+  enabled: true, provider: "truelist", staleDays: 10, blockStatuses: ["INVALID", "DISPOSABLE"], requireVerified: false
+}));
+const withTl1 = addEmailVerifierKey("truelist", "truelist-key-aaaa-0001");
+setEmailVerificationPolicyRuntime(withTl1);
+const withTl2 = addEmailVerifierKey("truelist", "truelist-key-bbbb-0002");
+assert.ok(!withTl2.includes("truelist-key-aaaa-0001") && !withTl2.includes("truelist-key-bbbb-0002"), "所有多 Key 必须加密存储");
+setEmailVerificationPolicyRuntime(withTl2);
+const tlView0 = emailVerificationPolicyView();
+assert.equal(tlView0.keys.length, 2);
+assert.equal(tlView0.keys[0].suffix, "0001");
+assert.equal(tlView0.keys[1].suffix, "0002");
+assert.equal(tlView0.keys[0].usedCount, 0);
+assert.throws(() => addEmailVerifierKey("truelist", "truelist-key-aaaa-0001"), /已添加/);
+
+const seenAuthHeaders: string[] = [];
+let key1Mode: "ok" | "quota" | "rate_limit" = "ok";
+const truelistFetch = (async (input: string | URL, init?: RequestInit) => {
+  const url = String(input);
+  assert.ok(url.startsWith("https://api.truelist.io/api/v1/verify_inline?email="));
+  assert.equal(init?.method, "POST");
+  const auth = String((init?.headers as Record<string, string>)?.Authorization || "");
+  seenAuthHeaders.push(auth);
+  if (auth === "Bearer truelist-key-aaaa-0001" && key1Mode === "quota") {
+    return new Response(JSON.stringify({ error: "Monthly quota exceeded" }), { status: 402 });
+  }
+  if (auth === "Bearer truelist-key-aaaa-0001" && key1Mode === "rate_limit") {
+    return new Response(JSON.stringify({ error: "Rate limit exceeded" }), { status: 429 });
+  }
+  if (url.includes("invalid%40good.com")) {
+    return new Response(JSON.stringify({ emails: [{ address: "invalid@good.com", email_state: "email_invalid", email_sub_state: "failed_smtp_check" }] }), { status: 200 });
+  }
+  if (url.includes("catchall%40good.com")) {
+    return new Response(JSON.stringify({ emails: [{ address: "catchall@good.com", email_state: "accept_all", email_sub_state: "accept_all" }] }), { status: 200 });
+  }
+  if (url.includes("disp%40good.com")) {
+    return new Response(JSON.stringify({ emails: [{ address: "disp@good.com", email_state: "risky", email_sub_state: "disposable_address" }] }), { status: 200 });
+  }
+  if (url.includes("grey%40good.com")) {
+    return new Response(JSON.stringify({ emails: [{ address: "grey@good.com", email_state: "unknown", email_sub_state: "failed_greylisted" }] }), { status: 200 });
+  }
+  if (url.includes("slow%40good.com")) {
+    throw Object.assign(new Error("This operation was aborted"), { name: "AbortError" });
+  }
+  return new Response(JSON.stringify({ emails: [{ address: "tl@good.com", email_state: "ok", email_sub_state: "email_ok" }] }), { status: 200 });
+}) as unknown as typeof fetch;
+setEmailVerifierDepsForTest({ fetch: truelistFetch });
+
+// 按添加顺序优先使用 Key #1，并累计用量
+const tlOk = await verifyEmail(team, "tl1@good.com");
+assert.equal(tlOk.status, "DELIVERABLE");
+assert.equal(tlOk.provider, "truelist");
+assert.match(tlOk.reason, /Truelist: ok\/email_ok/);
+assert.equal(seenAuthHeaders[0], "Bearer truelist-key-aaaa-0001");
+assert.equal(emailVerificationPolicyView().keys[0].usedCount, 1);
+assert.equal(emailVerificationPolicyView().keys[1].usedCount, 0);
+
+// Truelist 其他状态映射（含 greylisted 应为 UNKNOWN 而非 INVALID）
+assert.equal((await verifyEmail(team, "invalid@good.com")).status, "INVALID");
+assert.equal((await verifyEmail(team, "catchall@good.com")).status, "CATCH_ALL");
+assert.equal((await verifyEmail(team, "disp@good.com")).status, "DISPOSABLE");
+assert.equal((await verifyEmail(team, "grey@good.com")).status, "UNKNOWN");
+assert.equal(emailVerificationPolicyView().keys[0].usedCount, 5);
+
+// 目标邮局超时（AbortError）应抛出清晰中文提示，且不污染 Key 状态、不重复切备用 Key
+const callsBeforeTimeout = seenAuthHeaders.length;
+await assert.rejects(() => verifyEmail(team, "slow@good.com"), /验证请求超时（超过 90 秒）/);
+assert.equal(seenAuthHeaders.length, callsBeforeTimeout + 1, "超时不应重复消耗备用 Key");
+assert.equal(emailVerificationPolicyView().keys[0].lastStatus, "ok", "超时不应把正常 Key 标红异常");
+
+// Key #1 命中 402 配额耗尽 -> 自动切换到 Key #2 并成功，Key #1 进入冷却
+key1Mode = "quota";
+const failoverRes = await verifyEmail(team, "tl-failover@good.com");
+assert.equal(failoverRes.status, "DELIVERABLE");
+const afterFailover = emailVerificationPolicyView();
+assert.equal(afterFailover.keys[0].lastStatus, "quota_exceeded");
+assert.equal(afterFailover.keys[0].inCooldown, true);
+assert.equal(afterFailover.keys[1].lastStatus, "ok");
+assert.equal(afterFailover.keys[1].usedCount, 1);
+
+// 下一次调用直接跳过冷却中的 Key #1，直接使用 Key #2
+const lenBefore = seenAuthHeaders.length;
+await verifyEmail(team, "tl-next@good.com");
+assert.equal(seenAuthHeaders.length, lenBefore + 1);
+assert.equal(seenAuthHeaders[lenBefore], "Bearer truelist-key-bbbb-0002");
+assert.equal(emailVerificationPolicyView().keys[1].usedCount, 2);
+
+// 手动重置 Key #1 后，重新恢复优先顺序；再测 429 限流自动切换
+setEmailVerificationPolicyRuntime(resetEmailVerifierKey(afterFailover.keys[0].id));
+assert.equal(emailVerificationPolicyView().keys[0].inCooldown, false);
+key1Mode = "rate_limit";
+await verifyEmail(team, "tl-ratelimit@good.com");
+assert.equal(emailVerificationPolicyView().keys[0].lastStatus, "rate_limited");
+assert.equal(emailVerificationPolicyView().keys[0].inCooldown, true);
+assert.equal(emailVerificationPolicyView().keys[1].usedCount, 3);
+
+// 移除 Key #1 后仅剩 Key #2
+setEmailVerificationPolicyRuntime(removeEmailVerifierKey(afterFailover.keys[0].id));
+assert.equal(emailVerificationPolicyView().keys.length, 1);
+assert.equal(emailVerificationPolicyView().keys[0].suffix, "0002");
+
+// 错误分类单元测试
+assert.equal(classifyVerifierError(402, "Payment required"), "quota_exceeded");
+assert.equal(classifyVerifierError(200, "insufficient credits remaining"), "quota_exceeded");
+assert.equal(classifyVerifierError(429, "Too Many Requests"), "rate_limited");
+assert.equal(classifyVerifierError(401, "Invalid API key"), "auth_error");
+
+// 恢复 fakeFetch 继续跑原有测试
+setEmailVerifierDepsForTest({ fetch: fakeFetch });
 setEmailVerificationPolicyRuntime(raw);
 
 // 自动预筛：只做免费预筛，不调 API；手动验证再补调 API

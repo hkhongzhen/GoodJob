@@ -26,6 +26,7 @@ import { emailTrackingSecret, emailTrackingStatus, extractInlineDataImages, mess
 import { EMAIL_TRACKING_BASE_URL_KEY, setAppSetting } from "../app-settings.js";
 import { InboundMailWatcher } from "../inbound-mail-watcher.js";
 import { recordCrmEmailTouchpoint } from "../email-touchpoints.js";
+import { recordProspectTouchpoint } from "../prospect-outreach.js";
 import {
   accountUser,
   activeInboundMailWatcher,
@@ -43,9 +44,14 @@ import {
   getAiConfig,
   latestBackgroundResearch,
   OUTBOUND_BOUNCE_GUARD_KEY,
+  filterLogsForSenderMailbox,
+  markLeadContactedByEmail,
+  outboundBounceGuardSettings,
   outboundBounceStats,
+  syncLinkedLeadAfterProspectEmail,
   outboundEmailError,
   persistBackgroundResearchRecord,
+  persistCandidateChanges,
   recordOutboundEmailLog,
   requestCorrelationId,
   runEngineCliJob,
@@ -460,19 +466,78 @@ export function registerMailRoutes(app: Express) {
     res.json({ config: emailTrackingConfigView() });
   }));
 
-  // 退信保护：近 N 天退信率超过阈值即暂停外发；阈值/窗口/最小样本可调，可整体关闭。
-  // GET 同时给出当前账号在该口径下的实际统计，设置页据此显示「是否已触发」。
-  const bounceGuardView = (userId: string) => {
-    const logs = getStore().outboundEmailLogs.filter((item) => item.ownerId === userId && (item.dispatchStatus || "sent") === "sent");
-    const stats = outboundBounceStats(logs);
+  // 退信保护：按单个发件邮箱独立统计近 N 天退信率与独立熔断暂停，不把多个邮箱累计成一个样本池。
+  const bounceGuardView = async (userId: string, teamId: string) => {
+    const store = getStore();
+    const user = store.users.find((item) => item.id === userId);
+    const defaultEmail = (user?.outboundEmail || "").trim().toLowerCase();
+    const logs = store.outboundEmailLogs.filter((item) => item.ownerId === userId && (item.dispatchStatus || "sent") === "sent");
+    const now = Date.now();
+    const settings = outboundBounceGuardSettings();
+
+    const repository = getSenderMailboxRepository();
+    const poolMailboxes = repository ? await repository.list(userId, teamId).catch(() => []) : [];
+    const targets: Array<{ email: string; label: string }> = poolMailboxes.length
+      ? poolMailboxes.map((row) => ({ email: row.email.trim(), label: row.label || row.email.trim() }))
+      : defaultEmail
+        ? [{ email: defaultEmail, label: defaultEmail }]
+        : [];
+
+    const mailboxes = targets.map((target) => {
+      const boxLogs = filterLogsForSenderMailbox(logs, target.email, defaultEmail);
+      const stats = outboundBounceStats(boxLogs, now);
+      return {
+        email: target.email,
+        label: target.label,
+        sent: stats.sent,
+        bounced: stats.bounced,
+        percent: Number(stats.percent.toFixed(1)),
+        triggered: stats.triggered,
+        unlockAt: stats.unlockAt,
+        unlockInMs: stats.unlockInMs
+      };
+    });
+
+    // 兼容旧字段：单邮箱场景或未配置邮箱池时回落当前默认邮箱/账号口径
+    const triggeredBoxes = mailboxes.filter((item) => item.triggered);
+    const primaryBox = triggeredBoxes[0]
+      || mailboxes.find((item) => item.email.toLowerCase() === defaultEmail)
+      || mailboxes[0];
+    const fallbackStats = outboundBounceStats(
+      filterLogsForSenderMailbox(logs, defaultEmail, defaultEmail),
+      now
+    );
+
     return {
-      config: stats.settings,
-      stats: { sent: stats.sent, bounced: stats.bounced, percent: Number(stats.percent.toFixed(1)), triggered: stats.triggered }
+      scope: "per_mailbox" as const,
+      config: settings,
+      mailboxes,
+      stats: primaryBox
+        ? {
+            sent: primaryBox.sent,
+            bounced: primaryBox.bounced,
+            percent: primaryBox.percent,
+            triggered: triggeredBoxes.length > 0,
+            triggeredCount: triggeredBoxes.length,
+            totalMailboxes: mailboxes.length,
+            unlockAt: primaryBox.unlockAt,
+            unlockInMs: primaryBox.unlockInMs
+          }
+        : {
+            sent: fallbackStats.sent,
+            bounced: fallbackStats.bounced,
+            percent: Number(fallbackStats.percent.toFixed(1)),
+            triggered: fallbackStats.triggered,
+            triggeredCount: fallbackStats.triggered ? 1 : 0,
+            totalMailboxes: defaultEmail ? 1 : 0,
+            unlockAt: fallbackStats.unlockAt,
+            unlockInMs: fallbackStats.unlockInMs
+          }
     };
   };
 
   app.get("/api/email-delivery/bounce-guard", requireAuth, asyncRoute(async (req, res) => {
-    res.json(bounceGuardView(req.user!.id));
+    res.json(await bounceGuardView(req.user!.id, req.user!.teamId));
   }));
 
   app.put("/api/email-delivery/bounce-guard", requireAuth, asyncRoute(async (req, res) => {
@@ -490,7 +555,7 @@ export function registerMailRoutes(app: Express) {
     const raw = JSON.stringify(body);
     await setAppSetting(OUTBOUND_BOUNCE_GUARD_KEY, raw);
     setOutboundBounceGuardRuntime(raw);
-    res.json(bounceGuardView(user.id));
+    res.json(await bounceGuardView(user.id, user.teamId));
   }));
 
   app.get("/api/outbound-emails/:messageId", requireAuth, asyncRoute(async (req, res) => {
@@ -631,15 +696,74 @@ export function registerMailRoutes(app: Express) {
   app.get("/api/sender-mailboxes", requireAuth, asyncRoute(async (req, res) => {
     const repository = getSenderMailboxRepository();
     if (!repository) { res.status(503).json({ message: "发件邮箱池不可用" }); return; }
-    const user = getStore().users.find((item) => item.id === req.user!.id);
+    const store = getStore();
+    const user = store.users.find((item) => item.id === req.user!.id);
     if (!user) { res.status(404).json({ message: "账号不存在" }); return; }
     const mailboxes = await repository.list(user.id, user.teamId);
     const defaultEmail = (user.outboundEmail || "").trim().toLowerCase();
+    const now = Date.now();
+    const dayStart = new Date(now);
+    dayStart.setHours(0, 0, 0, 0);
+    const dayStartMs = dayStart.getTime();
+    const nextDay = new Date(dayStartMs + 86_400_000);
+    const dailyResetAt = nextDay.toISOString();
+
+    const accountLogs = store.outboundEmailLogs.filter((item) =>
+      item.ownerId === user.id && (item.dispatchStatus || "sent") === "sent"
+    );
+
     res.json({
-      mailboxes: mailboxes.map((mailbox) => ({
-        ...toSenderMailboxView(mailbox),
-        isDefault: Boolean(defaultEmail) && mailbox.email.toLowerCase() === defaultEmail
-      }))
+      mailboxes: mailboxes.map((mailbox) => {
+        const emailLower = mailbox.email.trim().toLowerCase();
+        const isDefault = Boolean(defaultEmail) && emailLower === defaultEmail;
+        const boxLogs = filterLogsForSenderMailbox(accountLogs, emailLower, defaultEmail);
+        const sentToday = boxLogs.filter((log) => Date.parse(log.sentAt) >= dayStartMs).length;
+        const dailyLimit = mailbox.dailyLimit || 50;
+        const dailyLimitReached = sentToday >= dailyLimit;
+
+        // 按单个邮箱账号独立统计退信率、独立熔断暂停与可持续发信解封倒计时
+        const boxBounce = outboundBounceStats(boxLogs, now);
+        const windowSent = boxBounce.sent;
+        const windowBounced = boxBounce.bounced;
+        const bouncePercent = Number(boxBounce.percent.toFixed(1));
+
+        const riskTriggered = boxBounce.triggered || dailyLimitReached;
+        const riskReason = boxBounce.triggered
+          ? `该邮箱已触发退信保护（近 ${boxBounce.settings.windowDays} 天退信 ${windowBounced}/${windowSent} 封，${bouncePercent}%）`
+          : dailyLimitReached
+            ? `今日发信已达单箱上限（${sentToday}/${dailyLimit} 封）`
+            : "";
+        const unlockAt = boxBounce.triggered
+          ? boxBounce.unlockAt
+          : dailyLimitReached
+            ? dailyResetAt
+            : "";
+
+        return {
+          ...toSenderMailboxView(mailbox),
+          isDefault,
+          runtimeStats: {
+            sentToday,
+            dailyLimit,
+            dailyLimitReached,
+            dailyResetAt,
+            windowDays: boxBounce.settings.windowDays,
+            minSample: boxBounce.settings.minSample,
+            windowSent,
+            windowBounced,
+            bouncePercent,
+            accountWindowSent: windowSent,
+            accountWindowBounced: windowBounced,
+            accountBouncePercent: bouncePercent,
+            bounceGuardEnabled: boxBounce.settings.enabled,
+            bounceGuardTriggered: boxBounce.triggered,
+            bounceGuardUnlockAt: boxBounce.unlockAt,
+            riskTriggered,
+            riskReason,
+            unlockAt
+          }
+        };
+      })
     });
   }));
 
@@ -945,14 +1069,68 @@ export function registerMailRoutes(app: Express) {
     const participants = new Set((message.direction === "inbound"
       ? [message.fromAddress] : [...message.toAddresses, ...message.ccAddresses])
       .map(mailCenterAddressOf).filter(Boolean));
-    if (!participants.has(address)) { res.json({ entityId: "" }); return; }
-    const visible = getStore().leads.filter((lead) =>
+    if (!participants.has(address)) { res.json({ entityType: "", entityId: "" }); return; }
+    const store = getStore();
+    const visibleLeads = store.leads.filter((lead) =>
       !lead.deletedAt && mailCenterVisibleOwner(req, lead.ownerId, lead.teamId));
-    const linked = message.entityType === "lead" && participants.size === 1
-      ? visible.find((lead) => lead.id === message.entityId)
+    const leadMatchesAddress = (lead: (typeof visibleLeads)[number]) =>
+      mailCenterAddressOf(lead.email) === address
+      || (lead.extraEmails || []).some((entry) => mailCenterAddressOf(entry.email || "") === address);
+    const linkedLead = message.entityType === "lead" && participants.size === 1
+      ? visibleLeads.find((lead) => lead.id === message.entityId)
       : undefined;
-    const exact = visible.filter((lead) => mailCenterAddressOf(lead.email) === address);
-    res.json({ entityId: exact.length === 1 ? exact[0].id : linked?.id || "" });
+    const exactLeads = visibleLeads.filter(leadMatchesAddress);
+    const matchedLeadId = exactLeads.length >= 1 ? exactLeads[0].id : linkedLead?.id || "";
+    if (matchedLeadId) {
+      if (!message.entityType) {
+        await repository.setMessageEntity(user.id, user.teamId, message.id, "lead", matchedLeadId).catch(() => undefined);
+      }
+      res.json({ entityType: "lead", entityId: matchedLeadId });
+      return;
+    }
+
+    const visibleCustomers = store.customers.filter((customer) =>
+      mailCenterVisibleOwner(req, customer.ownerId, customer.teamId));
+    const customerMatchesAddress = (customer: (typeof visibleCustomers)[number]) =>
+      mailCenterAddressOf(customer.email || "") === address
+      || (customer.extraEmails || []).some((entry) => mailCenterAddressOf(entry.email || "") === address);
+    const linkedCustomer = message.entityType === "customer" && participants.size === 1
+      ? visibleCustomers.find((customer) => customer.id === message.entityId)
+      : undefined;
+    const exactCustomers = visibleCustomers.filter(customerMatchesAddress);
+    const matchedCustomerId = exactCustomers.length >= 1 ? exactCustomers[0].id : linkedCustomer?.id || "";
+    if (matchedCustomerId) {
+      if (!message.entityType) {
+        await repository.setMessageEntity(user.id, user.teamId, message.id, "customer", matchedCustomerId).catch(() => undefined);
+      }
+      res.json({ entityType: "customer", entityId: matchedCustomerId });
+      return;
+    }
+
+    // 兜底：若该邮箱目前还在「搜客清单」中（尚未转线索），先查其已关联的线索，否则返回 prospect 直达搜客清单详情
+    const visibleProspects = store.websiteOpportunities.filter((opp) =>
+      mailCenterVisibleOwner(req, opp.ownerId, opp.teamId));
+    const matchedProspect = visibleProspects.find((opp) => {
+      if (mailCenterAddressOf(opp.lastDevelopmentEmailTo || "") === address) return true;
+      if ((opp.contactInfo || "").toLowerCase().includes(address)) return true;
+      return (opp.extractedContacts || []).some((c) => (c.emails || []).some((e) => mailCenterAddressOf(e) === address));
+    });
+    if (matchedProspect) {
+      if (matchedProspect.leadId) {
+        const oppLead = visibleLeads.find((lead) => lead.id === matchedProspect.leadId);
+        if (oppLead) {
+          if (!message.entityType) {
+            await repository.setMessageEntity(user.id, user.teamId, message.id, "lead", oppLead.id).catch(() => undefined);
+          }
+          res.json({ entityType: "lead", entityId: oppLead.id });
+          return;
+        }
+      }
+      res.json({ entityType: "prospect", entityId: matchedProspect.id });
+      return;
+    }
+
+    res.json({ entityType: "", entityId: "" });
   }));
 
   app.post("/api/mail-center/messages/actions", requireAuth, asyncRoute(async (req, res) => {
@@ -1071,6 +1249,7 @@ export function registerMailRoutes(app: Express) {
       const toAddress = mailCenterAddressOf(input.to);
       let logEntityType: "customer" | "lead" | "unknown" = "unknown";
       let logEntityId = "";
+      let matchedLead: ReturnType<typeof getStore>["leads"][number] | null = null;
       if (toAddress) {
         const store = getStore();
         const customer = store.customers.find((item) =>
@@ -1080,24 +1259,32 @@ export function registerMailRoutes(app: Express) {
           logEntityId = customer.id;
         } else {
           const lead = store.leads.find((item) =>
-            mailCenterAddressOf(item.email || "") === toAddress && mailCenterVisibleOwner(req, item.ownerId, item.teamId));
+            !item.deletedAt
+            && mailCenterAddressOf(item.email || "") === toAddress
+            && mailCenterVisibleOwner(req, item.ownerId, item.teamId));
           if (lead) {
             logEntityType = "lead";
             logEntityId = lead.id;
+            matchedLead = lead;
           }
         }
       }
+      const sentAt = new Date().toISOString();
       recordOutboundEmailLog(getStore(), {
         messageId: info.messageId,
         teamId: user.teamId,
         ownerId: user.id,
+        senderEmail: mailbox.email,
         entityType: logEntityType,
         entityId: logEntityId,
         to: input.to,
         subject: input.subject,
         source: "mail-center",
-        sentAt: new Date().toISOString()
+        sentAt
       });
+      if (matchedLead && markLeadContactedByEmail(matchedLead, { sentAt })) {
+        await getStore().persist();
+      }
       res.json({ ok: true, messageId: info.messageId, entityType: logEntityType, entityId: logEntityId });
     } catch (error) {
       res.status(400).json({ message: outboundEmailError(error, sender) });
@@ -2075,7 +2262,9 @@ export function registerMailRoutes(app: Express) {
       subject: z.string().trim().min(1).max(160),
       body: z.string().trim().min(10).max(6000),
       nextFollowAt: z.string().trim().max(100).default(""),
-      requestId: z.string().trim().min(1).max(120).optional()
+      requestId: z.string().trim().min(1).max(120).optional(),
+      /** 指定发件邮箱：必须是本人发件邮箱池里已启用的地址；不传/空 = 账号主发件邮箱 */
+      senderEmail: z.string().trim().max(200).optional()
     }).parse(req.body);
     const store = getStore();
     const user = store.users.find((item) => item.id === req.user!.id);
@@ -2083,6 +2272,43 @@ export function registerMailRoutes(app: Express) {
     if (!user || !entity) {
       res.status(404).json({ message: "收件对象不存在或无权访问" });
       return;
+    }
+    /**
+     * 发件身份：自动流可以指定用池里的哪个邮箱发信。
+     * 只换 SMTP 凭据与 From，ownerId/teamId 仍是原账号 —— 台账、触点、幂等键都不受影响。
+     */
+    let sender = user;
+    const requestedSender = (body.senderEmail || "").trim().toLowerCase();
+    const primarySender = (user.outboundEmail || "").trim().toLowerCase();
+    if (requestedSender) {
+      const repository = getSenderMailboxRepository();
+      const mailboxes = repository ? await repository.list(user.id, user.teamId).catch(() => []) : [];
+      const mailbox = mailboxes.find((row) => row.email.trim().toLowerCase() === requestedSender);
+      if (!mailbox) {
+        if (requestedSender !== primarySender) {
+          res.status(400).json({ message: "该发件邮箱不在你的发件邮箱池里，请先到个人设置登记" });
+          return;
+        }
+      } else {
+        if (!mailbox.enabled) {
+          res.status(400).json({ message: "该发件邮箱已停用，请到个人设置启用或换一个邮箱" });
+          return;
+        }
+        const dayStart = new Date();
+        dayStart.setHours(0, 0, 0, 0);
+        const sentToday = store.outboundEmailLogs.filter((log) =>
+          log.ownerId === user.id
+          && (log.senderEmail || "").trim().toLowerCase() === requestedSender
+          && log.dispatchStatus !== "uncertain"
+          && Date.parse(log.sentAt) >= dayStart.getTime()
+        ).length;
+        const dailyLimit = mailbox.dailyLimit || 50;
+        if (sentToday >= dailyLimit) {
+          res.status(400).json({ message: `该发件邮箱今日已发 ${sentToday} 封，达到单邮箱上限 ${dailyLimit}，请换一个邮箱或明天再发` });
+          return;
+        }
+        sender = { ...user, ...senderMailboxOverrides(mailbox) };
+      }
     }
     const readiness = developmentEmailReadiness(user, companyProfileForTeam(req.user!.teamId));
     if (!readiness.companyReady) {
@@ -2109,7 +2335,7 @@ export function registerMailRoutes(app: Express) {
     const requestId = body.requestId || requestCorrelationId(req);
     let dispatch: Awaited<ReturnType<typeof dispatchOutboundEmail>>;
     try {
-      dispatch = await dispatchOutboundEmail(store, user, {
+      dispatch = await dispatchOutboundEmail(store, sender, {
         requestId,
         entityType: body.entityType === "prospect" ? "prospect_candidate" : body.entityType,
         entityId: body.entityId,
@@ -2119,7 +2345,7 @@ export function registerMailRoutes(app: Express) {
         source: "development_email_send"
       });
     } catch (error) {
-      sendOutboundEmailFailure(res, error, user);
+      sendOutboundEmailFailure(res, error, sender);
       return;
     }
     const sentAt = dispatch.log.sentAt;
@@ -2139,17 +2365,35 @@ export function registerMailRoutes(app: Express) {
       requestId: touchpointRequestId
     });
     if (entity.lead && !replayedTouchpoint) {
+      markLeadContactedByEmail(entity.lead, { sentAt, nextFollowAt: body.nextFollowAt });
       store.leadActivities.unshift({
         id: `la_${Date.now()}`,
         leadId: entity.lead.id,
         type: "email",
         content: `开发信发送：${body.subject}`,
         operatorId: req.user!.id,
-        nextFollowAt: body.nextFollowAt,
+        nextFollowAt: entity.lead.nextFollowAt || "",
         createdAt: sentAt
       });
-      entity.lead.lastActivityAt = "刚刚";
-      if (body.nextFollowAt) entity.lead.nextFollowAt = body.nextFollowAt;
+    } else if (entity.prospect && !replayedTouchpoint) {
+      // 同步回写搜客清单发信状态与外发触点，确保自动获客流 / 开发信页发完后搜客清单立即可见
+      entity.prospect.lastDevelopmentEmailAt = sentAt;
+      entity.prospect.lastDevelopmentEmailTo = outreachEligibility.recipient;
+      entity.prospect.lastDevelopmentEmailSubject = body.subject;
+      await recordProspectTouchpoint(store, {
+        candidate: entity.prospect,
+        actorId: req.user!.id,
+        channel: "email",
+        direction: "outbound",
+        contactValue: outreachEligibility.recipient,
+        subject: body.subject,
+        content: body.body,
+        requestId,
+        occurredAt: sentAt,
+        messageId: dispatch.log.messageId
+      });
+      syncLinkedLeadAfterProspectEmail(store, entity.prospect, outreachEligibility.recipient, sentAt, body.nextFollowAt);
+      await persistCandidateChanges(store, [entity.prospect]);
     } else if (entity.customer && !replayedTouchpoint) {
       store.customerActivities.unshift({
         id: `ca_${Date.now()}`,

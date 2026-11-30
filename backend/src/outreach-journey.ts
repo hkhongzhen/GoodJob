@@ -747,6 +747,39 @@ export class MysqlBackgroundResearchRepository {
     return rows.map(rowToRecord);
   }
 
+  /** 候选转正式线索（或关联已有线索）时，把原 prospect 的最新背调无损继承到新实体下（幂等） */
+  async copyEntityResearch(
+    teamId: string,
+    fromEntityType: string,
+    fromEntityId: string,
+    toEntityType: string,
+    toEntityId: string
+  ): Promise<boolean> {
+    if (!fromEntityId || !toEntityId) return false;
+    const existing = await this.list(teamId, toEntityType, toEntityId, 1);
+    if (existing.length) return false;
+    const source = await this.list(teamId, fromEntityType, fromEntityId, 1);
+    const latest = source[0];
+    if (!latest) return false;
+    await this.save({
+      id: `bgr_cp_${fromEntityId.slice(-16)}_${toEntityId.slice(-16)}`.slice(0, 64),
+      teamId: latest.teamId,
+      ownerId: latest.ownerId,
+      entityType: toEntityType,
+      entityId: toEntityId,
+      company: latest.company,
+      country: latest.country,
+      score: latest.score,
+      verdict: latest.verdict,
+      summary: latest.summary,
+      engine: latest.engine,
+      crmOnly: latest.crmOnly,
+      payloadJson: latest.payloadJson,
+      createdBy: latest.createdBy
+    });
+    return true;
+  }
+
   /**
    * 按团队批量读取某类实体（如 prospect）最近一次背调的轻量评分摘要，
    * 供候选池 / 搜客清单一次性同步统一评分，不拉大段 payload_json。

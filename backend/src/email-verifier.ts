@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { resolve4, resolve6, resolveMx } from "node:dns/promises";
 import type { Pool } from "mysql2/promise";
+import { setAppSetting } from "./app-settings.js";
 import { decryptMailCredential, encryptMailCredential } from "./credential-security.js";
 
 // ---------------------------------------------------------------------------
 // 发信前邮箱验证（移植自 Arlo 的 Verify emails）
-// 两级：免费预筛（语法 / MX / 一次性域名 / 角色前缀）+ 可选第三方 API（ZeroBounce / NeverBounce）。
+// 两级：免费预筛（语法 / MX / 一次性域名 / 角色前缀）+ 可选第三方 API（Truelist / ZeroBounce / NeverBounce / Reoon / Clearout / Hunter）。
+// 支持每个第三方服务配置多个 API Key，按添加顺序使用，配额耗尽或触发限流时自动切换下一个 Key。
 // 结果按「团队 + 邮箱」存放，候选 / 线索 / 客户共用；独立小表 + 模块级仓库，不进 persistAll。
 // ---------------------------------------------------------------------------
 
@@ -22,7 +24,52 @@ export const EMAIL_VERIFICATION_STATUSES: EmailVerificationStatus[] = [
   "DELIVERABLE", "DOMAIN_VALID", "INVALID", "CATCH_ALL", "DISPOSABLE", "ROLE", "UNKNOWN"
 ];
 
-export type EmailVerificationProvider = "none" | "zerobounce" | "neverbounce" | "reoon" | "clearout" | "hunter";
+export type EmailVerificationProvider =
+  | "none"
+  | "truelist"
+  | "zerobounce"
+  | "neverbounce"
+  | "reoon"
+  | "clearout"
+  | "hunter";
+
+export type ActiveEmailVerificationProvider = Exclude<EmailVerificationProvider, "none">;
+
+export const ACTIVE_EMAIL_VERIFICATION_PROVIDERS: ActiveEmailVerificationProvider[] = [
+  "truelist", "clearout", "hunter", "zerobounce", "neverbounce", "reoon"
+];
+
+export const EMAIL_VERIFICATION_PROVIDERS: EmailVerificationProvider[] = [
+  "none", ...ACTIVE_EMAIL_VERIFICATION_PROVIDERS
+];
+
+export type EmailVerifierKeyStatus = "idle" | "ok" | "quota_exceeded" | "rate_limited" | "error";
+
+export interface EmailVerifierKeyEntry {
+  id: string;
+  provider: ActiveEmailVerificationProvider;
+  apiKey: string;
+  suffix: string;
+  addedAt: string;
+  usedCount: number;
+  lastUsedAt?: string;
+  lastStatus: EmailVerifierKeyStatus;
+  lastError?: string;
+  cooldownUntil?: string;
+}
+
+export interface EmailVerifierKeyView {
+  id: string;
+  provider: ActiveEmailVerificationProvider;
+  suffix: string;
+  addedAt: string;
+  usedCount: number;
+  lastUsedAt?: string;
+  lastStatus: EmailVerifierKeyStatus;
+  lastError?: string;
+  cooldownUntil?: string;
+  inCooldown: boolean;
+}
 
 export interface EmailVerificationRecord {
   id: string;
@@ -39,11 +86,16 @@ export interface EmailVerificationRecord {
 }
 
 export const EMAIL_VERIFICATION_POLICY_KEY = "email_verification_policy";
+const MAX_KEYS_PER_PROVIDER = 10;
+const QUOTA_COOLDOWN_MS = 6 * 3_600_000;
+const RATE_LIMIT_COOLDOWN_MS = 10 * 60_000;
+const AUTH_ERROR_COOLDOWN_MS = 3_600_000;
 
 export interface EmailVerificationPolicy {
   enabled: boolean;
   provider: EmailVerificationProvider;
   apiKey: string;
+  keyPool: EmailVerifierKeyEntry[];
   staleDays: number;
   blockStatuses: EmailVerificationStatus[];
   requireVerified: boolean;
@@ -53,6 +105,7 @@ export const DEFAULT_EMAIL_VERIFICATION_POLICY: EmailVerificationPolicy = {
   enabled: true,
   provider: "none",
   apiKey: "",
+  keyPool: [],
   staleDays: 30,
   blockStatuses: ["INVALID", "DISPOSABLE"],
   requireVerified: false
@@ -69,24 +122,89 @@ const DISPOSABLE_DOMAINS = new Set([
 ]);
 const API_TIMEOUT_MS = 25_000;
 const REOON_TIMEOUT_MS = 90_000;
+const TRUELIST_TIMEOUT_MS = 90_000;
 
-// ── 策略（app_settings 存 JSON，apiKey 加密落库） ──────────────────────────
+// ── 策略（app_settings 存 JSON，apiKey 与 keyPool 内密钥全部加密落库） ──────
 let policyRuntime: Partial<EmailVerificationPolicy> | null = null;
+
+function isActiveProvider(value: unknown): value is ActiveEmailVerificationProvider {
+  return ACTIVE_EMAIL_VERIFICATION_PROVIDERS.includes(String(value) as ActiveEmailVerificationProvider);
+}
+
+function keySuffix(apiKey: string): string {
+  const trimmed = apiKey.trim();
+  return trimmed.length >= 8 ? trimmed.slice(-4) : "";
+}
+
+function normalizeKeyStatus(value: unknown): EmailVerifierKeyStatus {
+  return value === "ok" || value === "quota_exceeded" || value === "rate_limited" || value === "error"
+    ? value
+    : "idle";
+}
+
+function normalizeKeyEntry(raw: Partial<EmailVerifierKeyEntry> | null | undefined): EmailVerifierKeyEntry | null {
+  if (!raw || !isActiveProvider(raw.provider)) return null;
+  const apiKey = typeof raw.apiKey === "string" ? raw.apiKey.trim() : "";
+  if (!apiKey) return null;
+  const usedCount = Math.max(0, Math.floor(Number(raw.usedCount) || 0));
+  return {
+    id: typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : randomUUID(),
+    provider: raw.provider,
+    apiKey,
+    suffix: typeof raw.suffix === "string" && raw.suffix.trim() ? raw.suffix.trim().slice(-6) : keySuffix(apiKey),
+    addedAt: typeof raw.addedAt === "string" && raw.addedAt.trim() ? raw.addedAt : new Date().toISOString(),
+    usedCount,
+    lastUsedAt: typeof raw.lastUsedAt === "string" && raw.lastUsedAt.trim() ? raw.lastUsedAt : undefined,
+    lastStatus: normalizeKeyStatus(raw.lastStatus),
+    lastError: typeof raw.lastError === "string" && raw.lastError.trim() ? raw.lastError.slice(0, 300) : undefined,
+    cooldownUntil: typeof raw.cooldownUntil === "string" && raw.cooldownUntil.trim() ? raw.cooldownUntil : undefined
+  };
+}
 
 function normalizePolicy(raw: Partial<EmailVerificationPolicy> | null): EmailVerificationPolicy {
   const base = DEFAULT_EMAIL_VERIFICATION_POLICY;
-  if (!raw) return { ...base, blockStatuses: [...base.blockStatuses] };
+  if (!raw) return { ...base, keyPool: [], blockStatuses: [...base.blockStatuses] };
   const staleDays = Math.floor(Number(raw.staleDays));
-  const provider = ["none", "zerobounce", "neverbounce", "reoon", "clearout", "hunter"].includes(String(raw.provider))
+  const provider = EMAIL_VERIFICATION_PROVIDERS.includes(String(raw.provider) as EmailVerificationProvider)
     ? raw.provider as EmailVerificationProvider
     : base.provider;
   const blockStatuses = Array.isArray(raw.blockStatuses)
     ? raw.blockStatuses.filter((item): item is EmailVerificationStatus => EMAIL_VERIFICATION_STATUSES.includes(item))
     : base.blockStatuses;
+  const keyPool: EmailVerifierKeyEntry[] = [];
+  const seen = new Set<string>();
+  if (Array.isArray(raw.keyPool)) {
+    for (const item of raw.keyPool) {
+      const normalized = normalizeKeyEntry(item);
+      if (!normalized) continue;
+      const dedupeKey = `${normalized.provider}|${normalized.apiKey}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      keyPool.push(normalized);
+    }
+  }
+  // 兼容旧版单 Key 配置：若历史上保存了 apiKey 且尚未进入 keyPool，自动迁移保留
+  const legacyKey = typeof raw.apiKey === "string" ? raw.apiKey.trim() : "";
+  if (legacyKey && provider !== "none" && !seen.has(`${provider}|${legacyKey}`)) {
+    seen.add(`${provider}|${legacyKey}`);
+    keyPool.unshift({
+      id: `legacy-${provider}`,
+      provider,
+      apiKey: legacyKey,
+      suffix: keySuffix(legacyKey),
+      addedAt: new Date().toISOString(),
+      usedCount: 0,
+      lastStatus: "idle"
+    });
+  }
+  const activeKey = provider === "none"
+    ? ""
+    : keyPool.find((entry) => entry.provider === provider)?.apiKey || "";
   return {
     enabled: typeof raw.enabled === "boolean" ? raw.enabled : base.enabled,
     provider,
-    apiKey: typeof raw.apiKey === "string" ? raw.apiKey : "",
+    apiKey: activeKey,
+    keyPool,
     staleDays: Number.isFinite(staleDays) && staleDays > 0 ? Math.min(staleDays, 365) : base.staleDays,
     blockStatuses,
     requireVerified: typeof raw.requireVerified === "boolean" ? raw.requireVerified : base.requireVerified
@@ -101,7 +219,17 @@ export function setEmailVerificationPolicyRuntime(raw: string) {
     if (!parsed || typeof parsed !== "object") { policyRuntime = null; return; }
     let apiKey = "";
     try { apiKey = decryptMailCredential(SECRET_CONTEXT, String(parsed.apiKey || "")); } catch { apiKey = ""; }
-    policyRuntime = { ...parsed, apiKey };
+    const keyPool: EmailVerifierKeyEntry[] = [];
+    if (Array.isArray(parsed.keyPool)) {
+      for (const item of parsed.keyPool) {
+        if (!item || typeof item !== "object") continue;
+        let decrypted = "";
+        try { decrypted = decryptMailCredential(SECRET_CONTEXT, String(item.apiKey || "")); } catch { decrypted = ""; }
+        const normalized = normalizeKeyEntry({ ...item, apiKey: decrypted });
+        if (normalized) keyPool.push(normalized);
+      }
+    }
+    policyRuntime = { ...parsed, apiKey, keyPool };
   } catch {
     policyRuntime = null;
   }
@@ -111,18 +239,173 @@ export function emailVerificationPolicy(): EmailVerificationPolicy {
   return normalizePolicy(policyRuntime);
 }
 
-/** 序列化为可落库的 JSON（apiKey 加密）；apiKey 传 undefined 表示沿用当前已存的 Key */
+function serializeNormalizedPolicy(policy: EmailVerificationPolicy): string {
+  const firstActive = policy.provider === "none"
+    ? ""
+    : policy.keyPool.find((entry) => entry.provider === policy.provider)?.apiKey || "";
+  return JSON.stringify({
+    enabled: policy.enabled,
+    provider: policy.provider,
+    apiKey: encryptMailCredential(SECRET_CONTEXT, firstActive),
+    keyPool: policy.keyPool.map((entry) => ({
+      ...entry,
+      apiKey: encryptMailCredential(SECRET_CONTEXT, entry.apiKey)
+    })),
+    staleDays: policy.staleDays,
+    blockStatuses: policy.blockStatuses,
+    requireVerified: policy.requireVerified
+  });
+}
+
+function persistRuntimePolicySilently(policy: EmailVerificationPolicy) {
+  policyRuntime = policy;
+  const serialized = serializeNormalizedPolicy(policy);
+  void setAppSetting(EMAIL_VERIFICATION_POLICY_KEY, serialized).catch(() => undefined);
+}
+
+/** 序列化为可落库的 JSON（所有 Key 加密）；apiKey 传入非空串时自动追加到对应服务的 Key 池 */
 export function serializeEmailVerificationPolicy(
-  input: Omit<EmailVerificationPolicy, "apiKey"> & { apiKey?: string }
+  input: Omit<EmailVerificationPolicy, "apiKey" | "keyPool"> & { apiKey?: string; keyPool?: EmailVerifierKeyEntry[] }
 ) {
-  const apiKey = input.apiKey === undefined ? emailVerificationPolicy().apiKey : input.apiKey.trim();
-  return JSON.stringify({ ...input, apiKey: encryptMailCredential(SECRET_CONTEXT, apiKey) });
+  const current = emailVerificationPolicy();
+  const nextPool = input.keyPool
+    ? input.keyPool.map((item) => ({ ...item }))
+    : current.keyPool.map((item) => ({ ...item }));
+  const incomingKey = typeof input.apiKey === "string" ? input.apiKey.trim() : "";
+  if (incomingKey && input.provider !== "none") {
+    const exists = nextPool.some((entry) => entry.provider === input.provider && entry.apiKey === incomingKey);
+    if (!exists) {
+      const providerCount = nextPool.filter((entry) => entry.provider === input.provider).length;
+      if (providerCount >= MAX_KEYS_PER_PROVIDER) {
+        throw new Error(`每个验证服务最多配置 ${MAX_KEYS_PER_PROVIDER} 个 API Key`);
+      }
+      nextPool.push({
+        id: randomUUID(),
+        provider: input.provider,
+        apiKey: incomingKey,
+        suffix: keySuffix(incomingKey),
+        addedAt: new Date().toISOString(),
+        usedCount: 0,
+        lastStatus: "idle"
+      });
+    }
+  }
+  const normalized = normalizePolicy({
+    ...input,
+    apiKey: "",
+    keyPool: nextPool
+  });
+  return serializeNormalizedPolicy(normalized);
+}
+
+/** 向指定第三方验证服务追加一个 API Key，返回可落库的加密 JSON */
+export function addEmailVerifierKey(provider: ActiveEmailVerificationProvider, rawApiKey: string): string {
+  const trimmed = rawApiKey.trim();
+  if (!trimmed) throw new Error("请填写 API Key");
+  if (trimmed.length > 300) throw new Error("API Key 长度不能超过 300 个字符");
+  const current = emailVerificationPolicy();
+  const providerKeys = current.keyPool.filter((entry) => entry.provider === provider);
+  if (providerKeys.some((entry) => entry.apiKey === trimmed)) {
+    throw new Error("该 API Key 已添加，无需重复添加");
+  }
+  if (providerKeys.length >= MAX_KEYS_PER_PROVIDER) {
+    throw new Error(`每个验证服务最多配置 ${MAX_KEYS_PER_PROVIDER} 个 API Key`);
+  }
+  const nextPool: EmailVerifierKeyEntry[] = [
+    ...current.keyPool.map((entry) => ({ ...entry })),
+    {
+      id: randomUUID(),
+      provider,
+      apiKey: trimmed,
+      suffix: keySuffix(trimmed),
+      addedAt: new Date().toISOString(),
+      usedCount: 0,
+      lastStatus: "idle"
+    }
+  ];
+  const nextProvider = current.provider === "none" ? provider : current.provider;
+  return serializeNormalizedPolicy(normalizePolicy({
+    ...current,
+    provider: nextProvider,
+    apiKey: "",
+    keyPool: nextPool
+  }));
+}
+
+/** 按 ID 移除一个 API Key，返回可落库的加密 JSON */
+export function removeEmailVerifierKey(keyId: string): string {
+  const current = emailVerificationPolicy();
+  const nextPool = current.keyPool.filter((entry) => entry.id !== keyId);
+  if (nextPool.length === current.keyPool.length) {
+    throw new Error("未找到要移除的 API Key");
+  }
+  return serializeNormalizedPolicy(normalizePolicy({
+    ...current,
+    apiKey: "",
+    keyPool: nextPool
+  }));
+}
+
+/** 清除某个 API Key 的冷却/异常状态，使其恢复参与轮询，返回可落库的加密 JSON */
+export function resetEmailVerifierKey(keyId: string): string {
+  const current = emailVerificationPolicy();
+  let found = false;
+  const nextPool = current.keyPool.map((entry) => {
+    if (entry.id !== keyId) return { ...entry };
+    found = true;
+    return {
+      ...entry,
+      lastStatus: "idle" as EmailVerifierKeyStatus,
+      lastError: undefined,
+      cooldownUntil: undefined
+    };
+  });
+  if (!found) throw new Error("未找到要重置的 API Key");
+  return serializeNormalizedPolicy(normalizePolicy({
+    ...current,
+    apiKey: "",
+    keyPool: nextPool
+  }));
 }
 
 /** 返回给前端的视图：永不包含明文 Key */
 export function emailVerificationPolicyView() {
-  const { apiKey, ...rest } = emailVerificationPolicy();
-  return { ...rest, apiKeyConfigured: Boolean(apiKey) };
+  const policy = emailVerificationPolicy();
+  const now = Date.now();
+  const toView = (entry: EmailVerifierKeyEntry): EmailVerifierKeyView => ({
+    id: entry.id,
+    provider: entry.provider,
+    suffix: entry.suffix,
+    addedAt: entry.addedAt,
+    usedCount: entry.usedCount,
+    lastUsedAt: entry.lastUsedAt,
+    lastStatus: entry.lastStatus,
+    lastError: entry.lastError,
+    cooldownUntil: entry.cooldownUntil,
+    inCooldown: Boolean(entry.cooldownUntil && Date.parse(entry.cooldownUntil) > now)
+  });
+  const keysByProvider: Record<ActiveEmailVerificationProvider, EmailVerifierKeyView[]> = {
+    truelist: [],
+    clearout: [],
+    hunter: [],
+    zerobounce: [],
+    neverbounce: [],
+    reoon: []
+  };
+  for (const entry of policy.keyPool) {
+    keysByProvider[entry.provider]?.push(toView(entry));
+  }
+  const activeKeys = policy.provider === "none" ? [] : keysByProvider[policy.provider] || [];
+  return {
+    enabled: policy.enabled,
+    provider: policy.provider,
+    staleDays: policy.staleDays,
+    blockStatuses: policy.blockStatuses,
+    requireVerified: policy.requireVerified,
+    apiKeyConfigured: activeKeys.length > 0,
+    keys: activeKeys,
+    keysByProvider
+  };
 }
 
 // ── 结果仓库：内存缓存（同步读）+ 可选 MySQL 写穿 ─────────────────────────
@@ -272,15 +555,58 @@ interface ApiOutcome {
   reason: string;
 }
 
-async function getJson(url: string, timeoutMs = API_TIMEOUT_MS) {
+type VerifierFailureKind = "quota_exceeded" | "rate_limited" | "auth_error" | "timeout" | "other";
+
+class VerifierApiError extends Error {
+  statusCode: number;
+  failureKind: VerifierFailureKind;
+
+  constructor(message: string, statusCode = 0, failureKind?: VerifierFailureKind) {
+    super(message);
+    this.name = "VerifierApiError";
+    this.statusCode = statusCode;
+    this.failureKind = failureKind || classifyVerifierError(statusCode, message);
+  }
+}
+
+export function classifyVerifierError(statusCode: number, message: string): VerifierFailureKind {
+  const text = String(message || "");
+  if (
+    statusCode === 402
+    || /quota|credit|balance|insufficient|exhaust|depleted|out of credit|limit reached|monthly limit|daily limit|plan limit|no credits/i.test(text)
+  ) {
+    return "quota_exceeded";
+  }
+  if (
+    statusCode === 429
+    || /rate.?limit|too many request|throttl|frequency|per second|per minute|slow down/i.test(text)
+  ) {
+    return "rate_limited";
+  }
+  if (
+    statusCode === 401
+    || statusCode === 403
+    || /unauthorized|invalid.*api.?key|invalid.*key|bad key|forbidden|authentication|access denied/i.test(text)
+  ) {
+    return "auth_error";
+  }
+  return "other";
+}
+
+async function getJson(url: string, timeoutMs = API_TIMEOUT_MS, headers?: Record<string, string>) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetchImpl(url, { signal: controller.signal });
+    const res = await fetchImpl(url, { signal: controller.signal, ...(headers ? { headers } : {}) });
     const text = await res.text();
     let json: any = null;
     try { json = JSON.parse(text); } catch { /* 非 JSON 响应按错误处理 */ }
-    return { res, json };
+    return { res, json, text };
+  } catch (error) {
+    if (controller.signal.aborted || (error instanceof Error && error.name === "AbortError")) {
+      throw new VerifierApiError(`验证请求超时（超过 ${Math.round(timeoutMs / 1000)} 秒），目标邮局响应过慢，请稍后重试`, 408, "timeout");
+    }
+    throw error;
   } finally {
     clearTimeout(timer);
   }
@@ -301,7 +627,9 @@ async function callZeroBounce(apiKey: string, email: string, isRoleLocal: boolea
   const { res, json } = await getJson(
     `https://api.zerobounce.net/v2/validate?api_key=${encodeURIComponent(apiKey)}&email=${encodeURIComponent(email)}`
   );
-  if (!res.ok || !json || json.error) throw new Error(`ZeroBounce 调用失败：${json?.error || res.status}`);
+  if (!res.ok || !json || json.error) {
+    throw new VerifierApiError(`ZeroBounce 调用失败：${json?.error || res.status}`, res.status);
+  }
   const catchAll = json.status === "catch-all" || json.sub_status === "catch_all";
   const disposable = json.sub_status === "disposable";
   return {
@@ -317,7 +645,9 @@ async function callNeverBounce(apiKey: string, email: string, isRoleLocal: boole
   const { res, json } = await getJson(
     `https://api.neverbounce.com/v4/single/check?key=${encodeURIComponent(apiKey)}&email=${encodeURIComponent(email)}`
   );
-  if (!res.ok || json?.status !== "success") throw new Error(`NeverBounce 调用失败：${json?.message || res.status}`);
+  if (!res.ok || json?.status !== "success") {
+    throw new VerifierApiError(`NeverBounce 调用失败：${json?.message || res.status}`, res.status);
+  }
   const result = String(json.result || "");
   return {
     status: mapProviderStatus(result, result === "catchall"),
@@ -346,7 +676,7 @@ async function callReoon(apiKey: string, email: string, isRoleLocal: boolean): P
     REOON_TIMEOUT_MS
   );
   if (!res.ok || !json || json.status === "error" || (!json.status && json.reason)) {
-    throw new Error(`Reoon 调用失败：${json?.reason || json?.message || res.status}`);
+    throw new VerifierApiError(`Reoon 调用失败：${json?.reason || json?.message || res.status}`, res.status);
   }
   const status = mapReoonStatus(String(json.status || ""));
   return {
@@ -358,23 +688,79 @@ async function callReoon(apiKey: string, email: string, isRoleLocal: boolean): P
   };
 }
 
-async function postJson(url: string, headers: Record<string, string>, body: unknown, timeoutMs = API_TIMEOUT_MS) {
+async function postJson(url: string, headers: Record<string, string>, body?: unknown, timeoutMs = API_TIMEOUT_MS) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetchImpl(url, {
-      method: "POST",
-      headers: { "content-type": "application/json", accept: "application/json", ...headers },
-      body: JSON.stringify(body),
-      signal: controller.signal
-    });
+    const reqHeaders: Record<string, string> = { accept: "application/json", ...headers };
+    const init: RequestInit = { method: "POST", headers: reqHeaders, signal: controller.signal };
+    if (body !== undefined) {
+      reqHeaders["content-type"] = "application/json";
+      init.body = JSON.stringify(body);
+    }
+    const res = await fetchImpl(url, init);
     const text = await res.text();
     let json: any = null;
     try { json = JSON.parse(text); } catch { /* 非 JSON 响应按错误处理 */ }
-    return { res, json };
+    return { res, json, text };
+  } catch (error) {
+    if (controller.signal.aborted || (error instanceof Error && error.name === "AbortError")) {
+      throw new VerifierApiError(`验证请求超时（超过 ${Math.round(timeoutMs / 1000)} 秒），目标邮局响应过慢，请稍后重试`, 408, "timeout");
+    }
+    throw error;
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function callTruelist(apiKey: string, email: string, isRoleLocal: boolean): Promise<ApiOutcome> {
+  const { res, json, text } = await postJson(
+    `https://api.truelist.io/api/v1/verify_inline?email=${encodeURIComponent(email)}`,
+    { Authorization: `Bearer ${apiKey}` },
+    undefined,
+    TRUELIST_TIMEOUT_MS
+  );
+  const item = Array.isArray(json?.emails) ? json.emails[0] : (json?.email_state || json?.status ? json : null);
+  if (!res.ok || !item || json?.error) {
+    const errMsg = json?.error?.message || json?.error || json?.message || (text && text.length < 160 ? text.trim() : "") || res.status;
+    throw new VerifierApiError(`Truelist 调用失败：${errMsg}`, res.status);
+  }
+  const emailState = String(item.email_state || item.status || "").toLowerCase();
+  const subState = String(item.email_sub_state || item.sub_status || "").toLowerCase();
+  const disposable = subState.includes("disposable") || Boolean(item.is_disposable);
+  const catchAll = emailState === "accept_all"
+    || subState.includes("accept_all")
+    || subState.includes("catch_all")
+    || Boolean(item.is_catch_all);
+  const role = subState.includes("role") || Boolean(item.is_role) || isRoleLocal;
+  let status: EmailVerificationStatus;
+  if (disposable) {
+    status = "DISPOSABLE";
+  } else if (catchAll) {
+    status = "CATCH_ALL";
+  } else if (emailState === "unknown" || subState === "failed_greylisted" || subState === "unknown_error") {
+    status = "UNKNOWN";
+  } else if (
+    emailState === "email_invalid"
+    || emailState === "invalid"
+    || subState === "email_invalid"
+    || subState.startsWith("failed_")
+  ) {
+    status = "INVALID";
+  } else if (emailState === "ok" || emailState === "valid" || subState === "email_ok") {
+    status = "DELIVERABLE";
+  } else if (emailState === "risky") {
+    status = role ? "ROLE" : "UNKNOWN";
+  } else {
+    status = mapProviderStatus(emailState || subState, false);
+  }
+  return {
+    status,
+    isRole: role,
+    isCatchAll: catchAll,
+    isDisposable: disposable,
+    reason: `Truelist: ${emailState || status}${subState ? `/${subState}` : ""}`
+  };
 }
 
 async function callClearout(apiKey: string, email: string, isRoleLocal: boolean): Promise<ApiOutcome> {
@@ -384,7 +770,7 @@ async function callClearout(apiKey: string, email: string, isRoleLocal: boolean)
     { email }
   );
   if (!res.ok || !json || json.status === "failed" || json.error) {
-    throw new Error(`Clearout 调用失败：${json?.error?.message || json?.message || res.status}`);
+    throw new VerifierApiError(`Clearout 调用失败：${json?.error?.message || json?.message || res.status}`, res.status);
   }
   const data = json.data || json;
   const rawStatus = String(data.status || "");
@@ -411,7 +797,7 @@ async function callHunterVerifier(apiKey: string, email: string, isRoleLocal: bo
   );
   if (!res.ok || !json || json.errors?.length) {
     const errMsg = json?.errors?.[0]?.details || json?.errors?.[0]?.id || res.status;
-    throw new Error(`Hunter Verifier 调用失败：${errMsg}`);
+    throw new VerifierApiError(`Hunter Verifier 调用失败：${errMsg}`, res.status);
   }
   const data = json.data || {};
   const rawStatus = String(data.status || data.result || "");
@@ -432,6 +818,102 @@ async function callHunterVerifier(apiKey: string, email: string, isRoleLocal: bo
   };
 }
 
+async function invokeSingleProvider(
+  provider: ActiveEmailVerificationProvider,
+  apiKey: string,
+  email: string,
+  isRoleLocal: boolean
+): Promise<ApiOutcome> {
+  switch (provider) {
+    case "truelist": return callTruelist(apiKey, email, isRoleLocal);
+    case "zerobounce": return callZeroBounce(apiKey, email, isRoleLocal);
+    case "neverbounce": return callNeverBounce(apiKey, email, isRoleLocal);
+    case "reoon": return callReoon(apiKey, email, isRoleLocal);
+    case "clearout": return callClearout(apiKey, email, isRoleLocal);
+    case "hunter": return callHunterVerifier(apiKey, email, isRoleLocal);
+  }
+}
+
+function recordKeySuccess(keyId: string) {
+  const latest = emailVerificationPolicy();
+  const target = latest.keyPool.find((item) => item.id === keyId);
+  if (!target) return;
+  target.usedCount += 1;
+  target.lastUsedAt = new Date().toISOString();
+  target.lastStatus = "ok";
+  target.lastError = undefined;
+  target.cooldownUntil = undefined;
+  persistRuntimePolicySilently(latest);
+}
+
+function recordKeyFailure(keyId: string, failureKind: VerifierFailureKind, message: string) {
+  const latest = emailVerificationPolicy();
+  const target = latest.keyPool.find((item) => item.id === keyId);
+  if (!target) return;
+  const failNow = Date.now();
+  target.lastError = message.slice(0, 300);
+  if (failureKind === "quota_exceeded") {
+    target.lastStatus = "quota_exceeded";
+    target.cooldownUntil = new Date(failNow + QUOTA_COOLDOWN_MS).toISOString();
+  } else if (failureKind === "rate_limited") {
+    target.lastStatus = "rate_limited";
+    target.cooldownUntil = new Date(failNow + RATE_LIMIT_COOLDOWN_MS).toISOString();
+  } else if (failureKind === "auth_error") {
+    target.lastStatus = "error";
+    target.cooldownUntil = new Date(failNow + AUTH_ERROR_COOLDOWN_MS).toISOString();
+  } else {
+    target.lastStatus = "error";
+  }
+  persistRuntimePolicySilently(latest);
+}
+
+/**
+ * 按添加顺序轮询当前服务的 Key 池：
+ * - 优先使用未在冷却期内的 Key；若全部冷却，再按添加顺序兜底尝试一次
+ * - 命中配额耗尽 / 限流 / Key 无效时自动标记冷却并立即切换下一个 Key
+ * - 成功后累计该 Key 的使用次数并异步落库
+ */
+async function callProviderWithKeyPool(
+  policy: EmailVerificationPolicy,
+  email: string,
+  isRoleLocal: boolean
+): Promise<ApiOutcome> {
+  if (policy.provider === "none") throw new Error("未配置第三方验证服务");
+  const provider = policy.provider;
+  const providerKeys = policy.keyPool.filter((entry) => entry.provider === provider);
+  if (!providerKeys.length) throw new Error("未配置第三方验证 API Key");
+  const now = Date.now();
+  const ready = providerKeys.filter((entry) => !entry.cooldownUntil || Date.parse(entry.cooldownUntil) <= now);
+  const cooled = providerKeys.filter((entry) => entry.cooldownUntil && Date.parse(entry.cooldownUntil) > now);
+  const candidates = [...ready, ...cooled];
+  let lastError: Error | null = null;
+
+  for (const keyEntry of candidates) {
+    try {
+      const outcome = await invokeSingleProvider(provider, keyEntry.apiKey, email, isRoleLocal);
+      recordKeySuccess(keyEntry.id);
+      return outcome;
+    } catch (error) {
+      const err = error instanceof Error ? error : new Error(String(error));
+      lastError = err;
+      const failureKind: VerifierFailureKind = error instanceof VerifierApiError
+        ? error.failureKind
+        : classifyVerifierError(0, err.message);
+      if (failureKind === "timeout") {
+        // 单封邮箱目标邮局响应超时不是 Key 故障：不污染 Key 状态，也不重复消耗备用 Key
+        throw err;
+      }
+      recordKeyFailure(keyEntry.id, failureKind, err.message);
+      continue;
+    }
+  }
+
+  if (candidates.length > 1 && lastError) {
+    throw new Error(`已尝试全部 ${candidates.length} 个 Key 均失败：${lastError.message}`);
+  }
+  throw lastError || new Error("第三方邮箱验证调用失败");
+}
+
 // ── 主流程 ────────────────────────────────────────────────────────────────
 /**
  * 验证单个邮箱：命中未过期缓存则直接返回（避免重复计费）；
@@ -444,7 +926,8 @@ export async function verifyEmail(
 ): Promise<EmailVerificationRecord> {
   const email = rawEmail.trim().toLowerCase();
   const policy = emailVerificationPolicy();
-  const apiConfigured = policy.provider !== "none" && Boolean(policy.apiKey);
+  const apiConfigured = policy.provider !== "none"
+    && policy.keyPool.some((entry) => entry.provider === policy.provider);
   if (!options.force) {
     const cached = getEmailVerification(teamId, email);
     // 自动预筛留下的 precheck 记录不算「已用第三方验证」：手动验证且已配 Key 时要补调 API
@@ -460,15 +943,7 @@ export async function verifyEmail(
   };
   let provider = "precheck";
   if (!options.precheckOnly && pre.status === "DOMAIN_VALID" && apiConfigured) {
-    outcome = policy.provider === "zerobounce"
-      ? await callZeroBounce(policy.apiKey, email, pre.isRole)
-      : policy.provider === "reoon"
-        ? await callReoon(policy.apiKey, email, pre.isRole)
-        : policy.provider === "clearout"
-          ? await callClearout(policy.apiKey, email, pre.isRole)
-          : policy.provider === "hunter"
-            ? await callHunterVerifier(policy.apiKey, email, pre.isRole)
-            : await callNeverBounce(policy.apiKey, email, pre.isRole);
+    outcome = await callProviderWithKeyPool(policy, email, pre.isRole);
     provider = policy.provider;
   }
   const now = Date.now();

@@ -18,8 +18,10 @@ import {
   draftUsesResearch,
   englishOnly,
   ensureDevelopmentEmailSignature,
-  finalizePersonalization
+  finalizePersonalization,
+  sanitizeRecipientSalutationName
 } from "./development-email-skill.js";
+import { normalizeEmailPatch } from "./ai-engine-prompts.js";
 import { prospectBatchStepTemplates } from "./prospect-outreach-batch.js";
 import type { OutreachJourneyStageKey } from "./outreach-journey.js";
 import type { ProspectOutreachBatchPolicy } from "./types.js";
@@ -700,6 +702,76 @@ function main() {
       buildDevelopmentEmailFallback(convertedBare).personalization.difference.includes("按设计不引用背调"),
       "流程确认信没有背调时，差异说明要说「按设计」，不能说成「只差公司名」"
     );
+  }
+
+  // ── 13. 称呼清洗（剥离 · 职位、过滤工业区/地名/纯职位）与首触防模板化 ──
+  {
+    const ceoBrief = assembleDevelopmentEmailBrief({
+      ...baseInput("not_contacted"),
+      recipient: {
+        ...baseInput("not_contacted").recipient,
+        company: "Mohm Furniture",
+        contactName: "Shereef Abdel Hady · CEO",
+        email: "shereef@mohm.com"
+      }
+    });
+    check(ceoBrief.role.key === "decision_maker", "保留原始头衔用于角色判断：CEO 必须仍识别为 decision_maker");
+    check(ceoBrief.recipient.salutation === "Shereef", `称呼应剥离职位并取名，实际：${ceoBrief.recipient.salutation}`);
+    check(!ceoBrief.recipient.salutation.includes("·"), "称呼绝不能包含中点职位");
+
+    const boardBrief = assembleDevelopmentEmailBrief({
+      ...baseInput("not_contacted"),
+      recipient: {
+        ...baseInput("not_contacted").recipient,
+        company: "Arias Egypt",
+        contactName: "Fayza Khairy · Board Member and Purchasing Manager, Local & International Acquisitions",
+        email: "fayza@arias.eg"
+      }
+    });
+    check(boardBrief.role.key === "procurement", "采购经理头衔应识别为 procurement");
+    check(boardBrief.recipient.salutation === "Fayza", `复杂职位头衔应剥离，实际：${boardBrief.recipient.salutation}`);
+
+    const zoneBrief = assembleDevelopmentEmailBrief({
+      ...baseInput("not_contacted"),
+      recipient: {
+        ...baseInput("not_contacted").recipient,
+        company: "EGAT",
+        contactName: "Second Industrial Zone",
+        email: "sales@egat.eg"
+      }
+    });
+    check(zoneBrief.recipient.salutation === "EGAT team", `工业区地名必须回落公司团队，实际：${zoneBrief.recipient.salutation}`);
+
+    const cityBrief = assembleDevelopmentEmailBrief({
+      ...baseInput("not_contacted"),
+      recipient: {
+        ...baseInput("not_contacted").recipient,
+        company: "Hunter Metal Industries",
+        contactName: "East Patchogue",
+        email: "info@huntermetal.com"
+      },
+      research: {
+        facts: [{ label: "总部地址", value: "East Patchogue, New York, USA" }]
+      }
+    });
+    check(cityBrief.recipient.salutation === "Hunter Metal Industries team", `出现在地址里的城镇名必须回落公司团队，实际：${cityBrief.recipient.salutation}`);
+
+    const roleOnly = sanitizeRecipientSalutationName("Purchasing Manager", "Al Saqr Steel");
+    check(roleOnly.salutation === "Al Saqr Steel team" && roleOnly.isPlaceholder, "纯职位词应回落公司团队");
+
+    const promptA = buildDevelopmentEmailPrompt(ceoBrief);
+    const promptB = buildDevelopmentEmailPrompt(zoneBrief);
+    check(promptA.includes("Anti-template & value-hook rules"), "首触提示词必须含防模板化与价值钩子规则");
+    check(promptA.includes("caught my attention"), "首触提示词必须显式禁用套话开场");
+    check(promptA.includes("Assigned writing structure for this prospect"), "首触提示词必须为每个客户分配差异化写作骨架");
+    check(promptA.includes("Dear Shereef,"), "提示词称呼行必须是清洗后的纯姓名");
+    check(promptB.includes("Dear EGAT team,"), "地名清洗后提示词称呼行必须是 EGAT team");
+
+    const patched = normalizeEmailPatch({
+      subject: "Powder coating for architectural aluminum",
+      body: "Dear Sherif Zakaria · Export Manager,\n\nWe supply polyurethane powder coatings.\n\nBob Chen"
+    });
+    check(patched.body.startsWith("Dear Sherif Zakaria,"), `normalizeEmailPatch 应兜底去掉称呼里的 · 职位，实际：${patched.body.slice(0, 40)}`);
   }
 
   console.log(JSON.stringify({ ok: true, checked }, null, 2));

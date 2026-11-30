@@ -2,6 +2,11 @@ import { readdirSync, readFileSync } from "node:fs";
 import { strict as assert } from "node:assert";
 import { resolveLeadAiSearchDraft } from "./lead-ai-search.js";
 import {
+  evaluateEmailVerificationGate,
+  isAutoFlowRoleEmail,
+  rankAutoFlowCandidateEmails
+} from "./auto-flow-email-gate.js";
+import {
   isLeadSourceAutoSelected,
   isLeadSourceExecutable,
   resolveLeadSearchSources
@@ -2018,19 +2023,31 @@ assert.ok(
 
 // ---- 自动流：必须是真实链路，不许退回计时器动画（2026-11-03） ----
 assert.equal(apiLayer.includes("autoFlowStartTicking"), false, "自动流不得残留旧的计时器模拟引擎");
+assert.match(apiLayer, /export function startAutoFlowScheduler\(\)/u, "自动流必须提供定时运行");
+assert.match(apiLayer, /startAutoFlowScheduler\(\);/u, "定时运行必须在应用启动时开始检查，不依赖停留在自动流页");
 assert.match(apiLayer, /gj\.autoflow\.v2/u, "自动流状态键升到 v2，避免读到旧版预演状态");
 assert.match(apiLayer, /autoFlowRunProspect\(token: number\)[\s\S]{0,3000}\/api\/lead-finder\/parse-goal"/u, "获客节点必须先用 AI 解析自然语言目标");
 assert.match(apiLayer, /autoFlowRunProspect\(token: number\)[\s\S]{0,5000}\/api\/lead-finder\/lfind-tasks"/u, "获客节点必须提交 Lfind 任务（本地 Runner → 本机 CLI）");
 assert.match(apiLayer, /autoFlowRunResearch\(token: number\)[\s\S]{0,2500}\/api\/ai-background-research"/u, "背调节点必须调真实背调接口");
-assert.match(apiLayer, /autoFlowRunCompose\(token: number\)[\s\S]{0,2500}\/api\/development-email\/draft"/u, "写信节点必须调真实草稿接口");
+const autoFlowComposeBody = apiLayer.slice(
+  apiLayer.indexOf("async function autoFlowRunCompose"),
+  apiLayer.indexOf("function autoFlowDraftLocked")
+);
+assert.match(autoFlowComposeBody, /\/api\/development-email\/draft"/u, "写信节点必须调真实草稿接口");
 assert.match(apiLayer, /autoFlowRunSend\(token: number\)[\s\S]{0,2500}\/api\/development-email\/send"/u, "发送节点必须走真实发送接口");
 assert.match(apiLayer, /if \(!artifacts\.sendConfirmed\) \{[\s\S]{0,600}autoFlowSendPending = true;/u, "发送节点必须在拿到人工确认前暂停，不得自动外发");
 assert.match(apiLayer, /data-af-action="send-confirm"[\s\S]{0,400}data-af-action="send-skip"/u, "发送确认区必须同时提供确认与跳过两个动作");
 assert.match(apiLayer, /autoFlowConfirmSend\(action\.dataset\.afAction === "send-confirm"\)/u, "确认/跳过必须经事件委托接到 autoFlowConfirmSend");
 assert.match(apiLayer, /autoFlowPausePoint\(key: string\)[\s\S]{0,800}autoFlowPauseRequested/u, "暂停必须是协作式检查点，不打断真实任务");
+assert.match(prototype, /id="afSenderEmail" data-af-sender-select/u, "自动流命令栏必须提供发信邮箱选择控件");
+assert.match(apiLayer, /\.\.\.\(senderEmail \? \{ senderEmail \} : \{\}\)/u, "自动流发信必须把选定的发件邮箱传给后端");
+assert.match(apiLayer, /\/api\/auto-flow\/state/u, "自动流必须接入云端状态同步接口");
+assert.match(apiLayer, /\/api\/auto-flow\/runs/u, "自动流必须接入任务归档接口");
+assert.match(apiLayer, /\/api\/auto-flow\/complete-send/u, "自动流发信完成必须归档为标准发信批次");
+assert.match(apiLayer, /\/api\/lead-finder\/excel-imports/u, "自动流必须支持 Excel/CSV 名单导入接口");
 assert.match(apiLayer, /function autoFlowStart\(\) \{[\s\S]{0,400}autoFlowSyncCommandFromDom\(state\);/u, "启动/继续前必须以输入框为准回写目标，否则重置后会出现「输入框有字却报先用一句话描述」");
 assert.match(apiLayer, /function autoFlowRenderCommand\(\)[\s\S]{0,500}if \(state\.command\) input\.value = state\.command;/u, "状态为空时不得清空输入框：界面有字、状态为空是最难查的错位");
-assert.match(apiLayer, /artifacts\.lfindTaskId = undefined;[\s\S]{0,200}throw new Error\(`没有候选入池/u, "终态失败的 Lfind 任务必须清掉任务号，否则重试永远卡在同一个坏任务上");
+assert.match(apiLayer, /artifacts\.lfindTaskId = undefined;[\s\S]{0,600}throw new Error\((?:duplicateHint \|\| )?`没有候选入池/u, "终态失败的 Lfind 任务必须清掉任务号，否则重试永远卡在同一个坏任务上");
 
 // —— 客户成交状态：弹窗可编辑、默认未成交、保存必须真的提交 lifecycleStatus（2026-11-05） ——
 assert.match(
@@ -2134,6 +2151,36 @@ assert.match(
     serverCoreSource.includes('senderEmail: user.outboundEmail || ""'),
     "台账必须记录实际发件邮箱（senderEmail），否则日限额算不出来"
   );
+}
+
+// 自动流第 2 步：决策者邮箱优先排序 + 邮箱验证不通过自动放弃门禁
+{
+  assert.equal(isAutoFlowRoleEmail("info@acme.com"), true);
+  assert.equal(isAutoFlowRoleEmail("purchasing@acme.com"), true);
+  assert.equal(isAutoFlowRoleEmail("somchai.k@acme.co.th"), false);
+
+  const ranked = rankAutoFlowCandidateEmails({
+    existingEmail: "info@acme.co.th",
+    extraEmails: ["purchasing@acme.co.th", "alex@acme.co.th"],
+    people: [
+      { name: "Narin", title: "Sales Representative", email: "narin@acme.co.th" },
+      { name: "Somchai", title: "Purchasing Manager", email: "somchai@acme.co.th" }
+    ]
+  });
+  assert.deepEqual(
+    ranked.map((item) => item.email),
+    ["somchai@acme.co.th", "narin@acme.co.th", "alex@acme.co.th", "purchasing@acme.co.th", "info@acme.co.th"],
+    "必须按「决策者个人邮箱 > 其他具名个人邮箱 > 普通个人邮箱 > 采购职能邮箱 > 通用角色邮箱」排序"
+  );
+  assert.equal(ranked[0]?.isDecisionMaker, true);
+
+  assert.equal(evaluateEmailVerificationGate({ status: "DELIVERABLE" }).passed, true);
+  assert.equal(evaluateEmailVerificationGate({ status: "INVALID", reason: "smtp failed" }).passed, false);
+  assert.equal(evaluateEmailVerificationGate({ status: "DISPOSABLE", reason: "temp mail" }).passed, false);
+  assert.equal(evaluateEmailVerificationGate({ status: "CATCH_ALL" }, ["INVALID", "DISPOSABLE"]).passed, true);
+  assert.equal(evaluateEmailVerificationGate({ status: "CATCH_ALL" }, ["INVALID", "DISPOSABLE", "CATCH_ALL"]).passed, false);
+  assert.equal(evaluateEmailVerificationGate({ status: "DELIVERABLE", isRole: true }, ["INVALID", "ROLE"]).passed, false);
+  assert.equal(evaluateEmailVerificationGate(null).passed, false);
 }
 
 console.log(JSON.stringify({ ok: true, checked: required.length }, null, 2));

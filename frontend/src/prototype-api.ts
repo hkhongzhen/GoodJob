@@ -176,7 +176,7 @@ import { renderEmailReturnFlow } from "./modules/email-return-flow";
 import { MAIL_SECTION_ITEMS, loadMailCenter, mcComposeDraftSaveNow, renderMailSectionNav } from "./modules/mail-center";
 import { loadOrders, openOrderDetail, ordWireList } from "./modules/orders";
 import { bindFileCenterEvents, loadFileCenter } from "./modules/file-center";
-import { renderAutoFlow, stopAutoFlowFeed } from "./modules/auto-flow";
+import { renderAutoFlow, renderAutoFlowHistory, startAutoFlowScheduler, stopAutoFlowFeed, stopAutoFlowMonitor } from "./modules/auto-flow";
 
 
 isoCountries.registerLocale(enCountries);
@@ -612,7 +612,7 @@ export function openModal(title: string, body: string, foot: string, options: Mo
   document.body.style.overflow = "hidden";
   modalRoot.setAttribute("role", "dialog");
   modalRoot.removeAttribute("aria-describedby");
-  qs<HTMLElement>("#appModal .modal")?.classList.remove("customs-workspace-modal", "agent-memory-modal", "agent-knowledge-modal", "confirm-modal", "advanced-excel-modal", "excel-preview-modal", "trade-document-import-modal", "document-asset-editor-modal", "document-asset-manager-modal", "deal-editor-modal", "ac-guide-modal", "outreach-policy-modal", "outreach-plan-detail-modal", "outreach-plan-create-modal", "sender-mailbox-modal", "lead-assignment-modal", "customer-editor-modal", "supplier-editor-modal", "ord-edit-modal", "od-pick-modal");
+  qs<HTMLElement>("#appModal .modal")?.classList.remove("customs-workspace-modal", "agent-memory-modal", "agent-knowledge-modal", "confirm-modal", "advanced-excel-modal", "excel-preview-modal", "trade-document-import-modal", "document-asset-editor-modal", "document-asset-manager-modal", "deal-editor-modal", "ac-guide-modal", "outreach-policy-modal", "outreach-plan-detail-modal", "outreach-plan-create-modal", "sender-mailbox-modal", "lead-assignment-modal", "customer-editor-modal", "supplier-editor-modal", "ord-edit-modal", "od-pick-modal", "af-report-modal");
   if (options.modalClass) qs<HTMLElement>("#appModal .modal")?.classList.add(options.modalClass);
   qs("#modalTitle")!.textContent = title;
   qs<HTMLElement>("#modalDescription")!.textContent = options.description
@@ -2983,6 +2983,8 @@ function installEvents() {
   ensureUiLayer();
   renderDashboardCurrentDate();
   window.setInterval(renderDashboardCurrentDate, 60_000);
+  // 自动流定时运行：在任意页面都按时检查（未登录时不会触发）
+  startAutoFlowScheduler();
   installIntegrationCenterInteractions();
   setupApprovalEvents();
   qs<HTMLButtonElement>("#prospectRadarCloseButton")?.addEventListener("click", closeProspectRadar);
@@ -4564,6 +4566,10 @@ export function activateNavView(view: string, after?: () => void, aiSettings?: {
   if (activeView === "kb-training" && view !== "kb-training") stopKbTrainingPoll();
   if (activeView === "container-load") disposeContainerLoad();
   if (activeView === "auto-flow" && view !== "auto-flow") stopAutoFlowFeed();
+  // 打开/回复的统一刷新线程只服务自动流与它的归档页；离开这一节就停掉，不留后台轮询
+  if (["auto-flow", "auto-flow-history"].includes(activeView || "") && !["auto-flow", "auto-flow-history"].includes(view)) {
+    stopAutoFlowMonitor();
+  }
   if (["lead-finder", "lead-task-detail"].includes(activeView || "") && !["lead-finder", "lead-task-detail"].includes(view)) {
     stopLeadTaskEventStream(false);
   }
@@ -4601,6 +4607,9 @@ export function activateNavView(view: string, after?: () => void, aiSettings?: {
   }
   if (view === "business-card" || view === "website-verify") {
     qsa<HTMLElement>('.sidebar button[data-view="tools"]').forEach((button) => button.classList.add("active"));
+  }
+  if (view === "auto-flow-history") {
+    qsa<HTMLElement>('.sidebar button[data-view="auto-flow"]').forEach((button) => button.classList.add("active"));
   }
   openSecondaryDropdownForView(view);
   qsa<HTMLElement>(".view").forEach((node) => node.classList.toggle("active", node.id === view));
@@ -4774,6 +4783,9 @@ export function activateNavView(view: string, after?: () => void, aiSettings?: {
   }
   if (view === "auto-flow") {
     renderAutoFlow();
+  }
+  if (view === "auto-flow-history") {
+    renderAutoFlowHistory();
   }
   window.scrollTo({ top: 0, behavior: "smooth" });
   after?.();

@@ -109,6 +109,14 @@ if [[ "$GOODJOB_ALLOW_BAILEYS" == "true" ]]; then
   grep -q 'WHATSAPP_OFFICIAL_ONLY: "false"' "$D/compose.yml" || { echo "compose.yml Baileys 补丁未生效（OFFICIAL_ONLY）" >&2; exit 1; }
 fi
 
+# 5) Dockerfile.backend：改用 COPY --chown=node:node，避免每次构建对整个 /app/node_modules 递归 chown 耗时 2 分钟+。
+perl -0pi -e '
+  s/^COPY (backend\/dist|backend\/resources|integration-sdk\/dist|agent-knowledge|agent-skills|deploy\/fontconfig) /COPY --chown=node:node $1 /mg;
+  s/&& chown -R node:node \/app \/home\/node/&& chown node:node \/app && chown -R node:node \/home\/node/;
+' "$D/Dockerfile.backend"
+grep -q 'COPY --chown=node:node backend/dist backend/dist' "$D/Dockerfile.backend" || { echo "Dockerfile.backend 补丁未生效（COPY --chown）" >&2; exit 1; }
+grep -q 'chown node:node /app && chown -R node:node /home/node' "$D/Dockerfile.backend" || { echo "Dockerfile.backend 补丁未生效（chown）" >&2; exit 1; }
+
 bash -n "$D/install.sh" "$D/configure.sh" "$D/personal-fixups.sh"
 
 # 顶层命令入口（与官方 build-package.sh 相同）
