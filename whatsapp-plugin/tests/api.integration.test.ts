@@ -134,13 +134,13 @@ describe("WhatsApp CRM Plugin API", () => {
 
   it("validates and persists the local attachment retention policy", async () => {
     const initial = await request(runtime.app).get("/api/v1/media-retention").expect(200);
-    expect(initial.body).toMatchObject({ mode: "immediate", days: 0 });
+    expect(initial.body).toMatchObject({ mode: "days", days: 30 });
 
     const retained = await request(runtime.app)
       .put("/api/v1/media-retention")
-      .send({ mode: "days", days: 30 })
+      .send({ mode: "days", days: 14 })
       .expect(200);
-    expect(retained.body).toMatchObject({ mode: "days", days: 30 });
+    expect(retained.body).toMatchObject({ mode: "days", days: 14 });
 
     await request(runtime.app)
       .put("/api/v1/media-retention")
@@ -186,6 +186,20 @@ describe("WhatsApp CRM Plugin API", () => {
       })
       .set("content-type", "image/svg+xml")
       .send(Buffer.from("<svg></svg>"))
+      .expect(400);
+
+    await request(runtime.app)
+      .post(`/api/v1/conversations/${conversations[0].id}/media`)
+      .query({
+        accountId: accounts[0].id,
+        clientMessageId: randomUUID(),
+        kind: "file",
+        fileName: "payload.xhtml",
+        mimeType: "application/xhtml+xml",
+        caption: ""
+      })
+      .set("content-type", "application/xhtml+xml")
+      .send(Buffer.from("<html xmlns='http://www.w3.org/1999/xhtml'></html>"))
       .expect(400);
   });
 
@@ -249,7 +263,7 @@ describe("WhatsApp CRM Plugin API", () => {
     expect(translated?.translations[0].translatedText).toContain("最新的产品目录");
   });
 
-  it("also stores a display translation for newly sent non-target-language messages", async () => {
+  it("does not auto-translate outbound messages, while still allowing manual translation on demand", async () => {
     const conversations = (
       await request(runtime.app).get(`/api/v1/conversations?accountId=${accounts[0].id}`).expect(200)
     ).body as Conversation[];
@@ -263,16 +277,14 @@ describe("WhatsApp CRM Plugin API", () => {
       .expect(201);
     const created = sent.body as ChatMessage;
 
-    let translated: ChatMessage | undefined;
-    for (let attempt = 0; attempt < 10; attempt += 1) {
-      const messages = (
-        await request(runtime.app).get(`/api/v1/conversations/${created.conversationId}/messages`).expect(200)
-      ).body as ChatMessage[];
-      translated = messages.find((item) => item.id === created.id);
-      if (translated?.translations[0]?.status === "translated") break;
-      await new Promise((resolve) => setTimeout(resolve, 30));
-    }
-    expect(translated?.translations[0]).toMatchObject({ status: "translated", trigger: "automatic" });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const messagesBefore = (
+      await request(runtime.app).get(`/api/v1/conversations/${created.conversationId}/messages`).expect(200)
+    ).body as ChatMessage[];
+    expect(messagesBefore.find((item) => item.id === created.id)?.translations).toHaveLength(0);
+
+    const manual = await request(runtime.app).post(`/api/v1/messages/${created.id}/translations`).expect(201);
+    expect(manual.body).toMatchObject({ status: "translated", trigger: "manual" });
   });
 
   it("auto-creates and deduplicates CRM Sandbox contacts by E.164 phone", async () => {

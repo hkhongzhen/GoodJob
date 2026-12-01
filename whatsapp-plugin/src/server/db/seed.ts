@@ -59,9 +59,9 @@ export async function seed(database: Database, _repository: Repository, _config:
   await database.query(
     database.kind === "mysql"
       ? `INSERT IGNORE INTO media_retention_settings(id,mode,retention_days,updated_at)
-         VALUES('default','immediate',0,$1)`
+         VALUES('default','days',30,$1)`
       : `INSERT INTO media_retention_settings(id,mode,retention_days,updated_at)
-         VALUES('default','immediate',0,$1)
+         VALUES('default','days',30,$1)
          ON CONFLICT(id) DO NOTHING`,
     [timestamp]
   );

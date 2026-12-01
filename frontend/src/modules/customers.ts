@@ -21,6 +21,7 @@ import { customerGradeHtml, customerGradeLabel, customerGradeValue, filteredCust
 import { formatDateTime } from "./deals";
 import { bulkDeleteCustomers, openCustomerModal } from "./customer-intake";
 import { type OrdListResponse, openOrderDetail, ordBadge, ordDay, ordIdentity } from "./orders";
+import { normalizeInternationalPhone } from "./phone-normalization";
 
 export let customerMapController: CustomerMapController | null = null;
 let customerMapRegion: CustomerMapRegion | null = null;
@@ -683,11 +684,8 @@ export interface WhatsAppConversationInsight {
   followups: Array<{ id: string; title: string; reason: string; priority: "high" | "medium" | "normal"; dueAt: string; status: "pending" | "completed" | "dismissed" }>;
 }
 
-export function normalizeWhatsAppPhone(value: string) {
-  const digits = String(value || "").replace(/\D/gu, "");
-  if (!digits) return "";
-  const phone = `+${digits}`;
-  return /^\+[1-9]\d{7,14}$/u.test(phone) ? phone : "";
+export function normalizeWhatsAppPhone(value: string, country?: string) {
+  return normalizeInternationalPhone(value, country);
 }
 
 export async function whatsappPluginRequest<T>(path: string, init: RequestInit = {}): Promise<T> {

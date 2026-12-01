@@ -4,6 +4,7 @@ import {
   buildOutreachJourneyDraft,
   buildOutreachResearchLinks,
   listOutreachJourneyOverview,
+  MysqlBackgroundResearchRepository,
   resolveOutreachJourneyEntity,
   setBackgroundResearchRepository
 } from "./outreach-journey.js";
@@ -408,6 +409,166 @@ async function main() {
     check(view?.research.links[0]?.researchId === "bgr_a", "写信时刻（8 天前）在 B 之后之前 → 应配对当时的 A 而不是最新的 B");
     check(view?.research.coverage.total === 1 && view?.research.coverage.linked === 1, "覆盖率应正确计数");
     setBackgroundResearchRepository(null);
+  }
+
+  // ── 13. 退信恢复：新增或替换有效邮箱后，不再阻断发信 ──────────────
+  {
+    const store = isolatedStore();
+    store.leads = [{
+      id: "lead_bounce_1",
+      teamId: TEAM,
+      ownerId: OWNER,
+      company: "Aluminum Extruded Shapes",
+      contact: "Alex",
+      email: "dead@aluminum-shapes.example",
+      extraEmails: [],
+      country: "United States",
+      deletedAt: ""
+    }] as never;
+    store.outboundEmailLogs = [
+      makeEmailLog({
+        entityType: "lead",
+        entityId: "lead_bounce_1",
+        to: "dead@aluminum-shapes.example",
+        sentAt: daysAgo(2),
+        bouncedAt: daysAgo(2)
+      })
+    ];
+    store.prospectTouchpoints = [
+      makeReplyTouchpoint({
+        prospectCandidateId: "",
+        leadId: "lead_bounce_1",
+        occurredAt: daysAgo(2),
+        contactValue: "mailer-daemon@example.com",
+        eventType: "bounce",
+        replyClassification: "bounced"
+      })
+    ];
+
+    const blockedView = await buildOutreachJourney(store, "lead", "lead_bounce_1");
+    check(blockedView?.stage.key === "bounced" && blockedView?.stage.canSend === false, "未新增邮箱前应保持退信阻断");
+
+    // 场景 A：新增备用邮箱到 extraEmails
+    store.leads[0]!.extraEmails = [{ email: "sales@aluminum-shapes.example", source: "人工补充" }];
+    const recoveredViaExtra = await buildOutreachJourney(store, "lead", "lead_bounce_1");
+    check(recoveredViaExtra?.stage.key !== "bounced", "新增备用邮箱后阶段不应再停留在 bounced");
+    check(recoveredViaExtra?.stage.canSend === true, "新增备用邮箱后应恢复可发信状态");
+    check(recoveredViaExtra?.entity.email === "sales@aluminum-shapes.example", "退信恢复后默认邮箱应切换到未退信的新邮箱");
+
+    // 场景 B：新增的备用邮箱也退信了 → 再次阻断
+    store.outboundEmailLogs.push(
+      makeEmailLog({
+        entityType: "lead",
+        entityId: "lead_bounce_1",
+        to: "sales@aluminum-shapes.example",
+        sentAt: daysAgo(1),
+        bouncedAt: daysAgo(1)
+      })
+    );
+    store.prospectTouchpoints.push(
+      makeReplyTouchpoint({
+        prospectCandidateId: "",
+        leadId: "lead_bounce_1",
+        occurredAt: daysAgo(1),
+        contactValue: "mailer-daemon@example.com",
+        eventType: "bounce",
+        replyClassification: "bounced"
+      })
+    );
+    const rebouncedView = await buildOutreachJourney(store, "lead", "lead_bounce_1");
+    check(rebouncedView?.stage.key === "bounced" && rebouncedView?.stage.canSend === false, "所有邮箱均已退信时必须重新阻断");
+
+    // 场景 C：直接修改主邮箱为全新有效邮箱
+    store.leads[0]!.email = "buyer@aluminum-shapes.example";
+    const replacedPrimaryView = await buildOutreachJourney(store, "lead", "lead_bounce_1");
+    check(replacedPrimaryView?.stage.key !== "bounced" && replacedPrimaryView?.stage.canSend === true, "替换主邮箱为新地址后应恢复可发信");
+    check(replacedPrimaryView?.entity.email === "buyer@aluminum-shapes.example", "替换后的新主邮箱应作为当前可用邮箱");
+  }
+
+  // ── 14. 搜客候选退信后补充新邮箱，阶段回落为 not_contacted ────────────
+  {
+    const store = isolatedStore();
+    store.websiteOpportunities = [makeCandidate({
+      id: "cand_bounce",
+      contactInfo: "dead@tanaka-scale-vietnam.com"
+    })];
+    store.outboundEmailLogs = [
+      makeEmailLog({
+        entityType: "prospect_candidate",
+        entityId: "cand_bounce",
+        to: "dead@tanaka-scale-vietnam.com",
+        sentAt: daysAgo(2),
+        bouncedAt: daysAgo(2)
+      })
+    ];
+    store.prospectTouchpoints = [
+      makeReplyTouchpoint({
+        prospectCandidateId: "cand_bounce",
+        occurredAt: daysAgo(2),
+        contactValue: "dead@tanaka-scale-vietnam.com",
+        eventType: "bounce",
+        replyClassification: "bounced"
+      })
+    ];
+    store.websiteOpportunities[0]!.contactInfo = "dead@tanaka-scale-vietnam.com, kenji@tanaka-scale-vietnam.com";
+    const recoveredProspect = await buildOutreachJourney(store, "prospect_candidate", "cand_bounce");
+    check(recoveredProspect?.stage.key === "not_contacted", "唯一发出信退信且已有新邮箱时应回到 not_contacted");
+    check(recoveredProspect?.stage.canSend === true, "搜客候选补充新邮箱后应允许继续发送");
+    check(recoveredProspect?.entity.email === "kenji@tanaka-scale-vietnam.com", "搜客候选应切换为未退信邮箱");
+  }
+
+  // ── 15. copyEntityResearch 同步重写 payloadJson 内的实体类型与 ID ──
+  {
+    const savedRows: Array<Record<string, unknown>> = [];
+    const fakeRepo = Object.create(MysqlBackgroundResearchRepository.prototype) as MysqlBackgroundResearchRepository & {
+      list: (teamId: string, entityType: string, entityId: string, limit?: number) => Promise<unknown[]>;
+      save: (record: Record<string, unknown>) => Promise<string>;
+    };
+    fakeRepo.list = async (_teamId, entityType, entityId) => {
+      if (entityType === "prospect" && entityId === "cand_copy_1") {
+        return [{
+          id: "bgr_orig_1",
+          teamId: TEAM,
+          ownerId: OWNER,
+          entityType: "prospect",
+          entityId: "cand_copy_1",
+          company: "Eurotal for Aluminium",
+          country: "Egypt",
+          score: 75,
+          verdict: "建议推进",
+          summary: "Aluminum extrusion plant",
+          engine: "cli",
+          crmOnly: false,
+          payloadJson: JSON.stringify({
+            entityType: "prospect",
+            entityId: "cand_copy_1",
+            research: { entityType: "prospect", entityId: "cand_copy_1", company: "Eurotal for Aluminium" }
+          }),
+          createdAt: daysAgo(1),
+          createdBy: OWNER
+        }];
+      }
+      return [];
+    };
+    fakeRepo.save = async (record) => {
+      savedRows.push(record);
+      return String(record.id || "bgr_saved");
+    };
+    const copied = await fakeRepo.copyEntityResearch(TEAM, "prospect", "cand_copy_1", "lead", "lead_copy_1");
+    check(copied === true && savedRows.length === 1, "copyEntityResearch 应写入一条复制记录");
+    const copiedPayload = JSON.parse(String(savedRows[0]!.payloadJson || "{}")) as {
+      entityType: string;
+      entityId: string;
+      research: { entityType: string; entityId: string };
+    };
+    check(
+      copiedPayload.entityType === "lead" && copiedPayload.entityId === "lead_copy_1",
+      "copyEntityResearch 应重写 payloadJson 顶层的 entityType 与 entityId"
+    );
+    check(
+      copiedPayload.research.entityType === "lead" && copiedPayload.research.entityId === "lead_copy_1",
+      "copyEntityResearch 应同时重写嵌套 research 的 entityType 与 entityId"
+    );
   }
 
   console.log(JSON.stringify({ ok: true, checked }, null, 2));

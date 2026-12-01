@@ -1,7 +1,9 @@
 import {
   Browsers,
   DisconnectReason,
+  downloadMediaMessage,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   getContentType,
   jidNormalizedUser,
   makeWASocket,
@@ -20,9 +22,49 @@ import type { AppConfig } from "../config.js";
 import { Repository } from "../db/repository.js";
 import { RealtimeHub } from "../realtime.js";
 import { EncryptionService } from "../security/encryption.js";
+import type { MediaStorageService } from "../services/media-storage.js";
 import { TranslationService, detectLanguage } from "../services/translation.js";
 import { createEncryptedAuthState } from "./baileys-auth-store.js";
 import type { ChannelProvider, SendMediaCommand, SendMessageCommand } from "./types.js";
+
+const INBOUND_MEDIA_MAX_BYTES = 15 * 1024 * 1024;
+const RECENT_MEDIA_DOWNLOAD_WINDOW_MS = 7 * 86_400_000;
+const VERSION_CACHE_TTL_MS = 6 * 3_600_000;
+const VERSION_FETCH_TIMEOUT_MS = 10_000;
+const FALLBACK_WA_VERSION: [number, number, number] = [2, 3000, 1056670190];
+const MAX_RECONNECT_ATTEMPTS = 10;
+
+const DISCONNECT_STATUS = {
+  loggedOut: DisconnectReason.loggedOut ?? 401,
+  forbidden: DisconnectReason.forbidden ?? 403,
+  timedOut: DisconnectReason.timedOut ?? 408,
+  multideviceMismatch: DisconnectReason.multideviceMismatch ?? 411,
+  connectionReplaced: DisconnectReason.connectionReplaced ?? 440,
+  badSession: DisconnectReason.badSession ?? 500
+};
+
+function detachSocketListeners(socket: WASocket): void {
+  const ev = socket.ev as unknown as {
+    removeAllListeners?: (event?: string) => void;
+  };
+  if (typeof ev?.removeAllListeners !== "function") return;
+  for (const event of [
+    "creds.update",
+    "connection.update",
+    "contacts.upsert",
+    "contacts.update",
+    "lid-mapping.update",
+    "messaging-history.set",
+    "messages.upsert",
+    "messages.update"
+  ]) {
+    try {
+      ev.removeAllListeners(event);
+    } catch {
+      // Ignore cleanup errors on already-closed emitters.
+    }
+  }
+}
 
 function phoneFromJid(jid: string): string | null {
   if (!jid.endsWith("@s.whatsapp.net")) return null;
@@ -31,29 +73,137 @@ function phoneFromJid(jid: string): string | null {
   return isE164PhoneNumber(phone) ? phone : null;
 }
 
+function normalizePhoneCandidateToJid(candidate: string): string | null {
+  const trimmed = candidate.trim();
+  if (!trimmed) return null;
+  if (trimmed.endsWith("@c.us")) {
+    const digits = trimmed.slice(0, -5).split(":")[0].replace(/\D/gu, "");
+    const phone = digits ? `+${digits}` : "";
+    return isE164PhoneNumber(phone) ? `${digits}@s.whatsapp.net` : null;
+  }
+  if (!trimmed.includes("@")) {
+    const digits = trimmed.replace(/\D/gu, "").replace(/^00+/u, "");
+    const phone = digits ? `+${digits}` : "";
+    return isE164PhoneNumber(phone) ? `${digits}@s.whatsapp.net` : null;
+  }
+  const normalized = jidNormalizedUser(trimmed);
+  return phoneFromJid(normalized) ? normalized : null;
+}
+
 function phoneJidFromCandidates(...candidates: Array<string | null | undefined>): string | null {
   for (const candidate of candidates) {
     if (!candidate) continue;
-    const normalized = jidNormalizedUser(candidate);
-    if (phoneFromJid(normalized)) return normalized;
+    const jid = normalizePhoneCandidateToJid(candidate);
+    if (jid) return jid;
   }
   return null;
+}
+
+function normalizeLidJid(candidate: string | null | undefined): string | null {
+  if (!candidate) return null;
+  const trimmed = candidate.trim();
+  if (!trimmed.endsWith("@lid")) return null;
+  return jidNormalizedUser(trimmed);
 }
 
 function shouldIgnoreJid(jid: string): boolean {
   return jid.endsWith("@g.us") || jid === "status@broadcast" || jid.endsWith("@broadcast") || jid.endsWith("@newsletter");
 }
 
-function textFromMessage(message: WAMessage): { body: string; type: ChatMessage["messageType"] } | null {
+function extensionFromMimeType(mimeType: string | null | undefined, fallback: string): string {
+  const clean = (mimeType ?? "").toLowerCase().split(";")[0].trim();
+  const map: Record<string, string> = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "video/mp4": ".mp4",
+    "video/webm": ".webm",
+    "video/3gpp": ".3gp",
+    "audio/ogg": ".ogg",
+    "audio/mpeg": ".mp3",
+    "audio/mp4": ".m4a",
+    "audio/wav": ".wav",
+    "audio/webm": ".webm",
+    "application/pdf": ".pdf"
+  };
+  return map[clean] ?? fallback;
+}
+
+function toNumericLength(value: unknown): number {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
+  if (typeof value === "bigint") return Number(value);
+  if (value && typeof value === "object" && "toNumber" in value && typeof (value as { toNumber(): number }).toNumber === "function") {
+    const num = (value as { toNumber(): number }).toNumber();
+    return Number.isFinite(num) && num >= 0 ? num : 0;
+  }
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+interface ExtractedMessageContent {
+  body: string;
+  type: ChatMessage["messageType"];
+  media?: { fileName: string; mimeType: string; sizeBytes: number };
+  downloadableMedia?: boolean;
+}
+
+function textFromMessage(message: WAMessage): ExtractedMessageContent | null {
   const content = normalizeMessageContent(message.message);
   const contentType = getContentType(content);
   if (!content || !contentType) return null;
   if (content.conversation) return { body: content.conversation, type: "text" };
   if (content.extendedTextMessage?.text) return { body: content.extendedTextMessage.text, type: "text" };
-  if (content.imageMessage) return { body: content.imageMessage.caption ?? "[图片]", type: "image" };
-  if (content.videoMessage) return { body: content.videoMessage.caption ?? "[视频]", type: "file" };
-  if (content.documentMessage) return { body: content.documentMessage.fileName ?? content.documentMessage.caption ?? "[文件]", type: "file" };
-  if (content.audioMessage) return { body: "[语音消息]", type: "audio" };
+  if (content.imageMessage) {
+    const mimeType = content.imageMessage.mimetype || "image/jpeg";
+    const fileName = `image${extensionFromMimeType(mimeType, ".jpg")}`;
+    return {
+      body: content.imageMessage.caption?.trim() || "[图片]",
+      type: "image",
+      media: { fileName, mimeType, sizeBytes: toNumericLength(content.imageMessage.fileLength) },
+      downloadableMedia: true
+    };
+  }
+  if (content.videoMessage) {
+    const mimeType = content.videoMessage.mimetype || "video/mp4";
+    const fileName = `video${extensionFromMimeType(mimeType, ".mp4")}`;
+    return {
+      body: content.videoMessage.caption?.trim() || "[视频]",
+      type: "video",
+      media: { fileName, mimeType, sizeBytes: toNumericLength(content.videoMessage.fileLength) },
+      downloadableMedia: true
+    };
+  }
+  if (content.documentMessage) {
+    const mimeType = content.documentMessage.mimetype || "application/octet-stream";
+    const fileName = content.documentMessage.fileName?.trim() || `document${extensionFromMimeType(mimeType, ".bin")}`;
+    return {
+      body: content.documentMessage.caption?.trim() || fileName,
+      type: "file",
+      media: { fileName, mimeType, sizeBytes: toNumericLength(content.documentMessage.fileLength) },
+      downloadableMedia: true
+    };
+  }
+  if (content.audioMessage) {
+    const mimeType = content.audioMessage.mimetype || "audio/ogg";
+    const fileName = `voice${extensionFromMimeType(mimeType, ".ogg")}`;
+    return {
+      body: "[语音消息]",
+      type: "audio",
+      media: { fileName, mimeType, sizeBytes: toNumericLength(content.audioMessage.fileLength) },
+      downloadableMedia: true
+    };
+  }
+  if (content.stickerMessage) {
+    const mimeType = content.stickerMessage.mimetype || "image/webp";
+    return {
+      body: "[贴纸]",
+      type: "image",
+      media: { fileName: `sticker${extensionFromMimeType(mimeType, ".webp")}`, mimeType, sizeBytes: toNumericLength(content.stickerMessage.fileLength) },
+      downloadableMedia: true
+    };
+  }
   if (content.buttonsResponseMessage?.selectedDisplayText) {
     return { body: content.buttonsResponseMessage.selectedDisplayText, type: "text" };
   }
@@ -83,12 +233,16 @@ export class BaileysProvider implements ChannelProvider {
   private readonly inFlightConnections = new Map<string, Promise<void>>();
   private readonly cancelledConnections = new Set<string>();
   private readonly connectionUpdateQueues = new Map<string, Promise<void>>();
+  private readonly pendingCredsSaves = new Map<string, Promise<void>>();
   private readonly pendingSends = new Map<string, Promise<ChatMessage>>();
+  private readonly lidToPhoneJid = new Map<string, Map<string, string>>();
+  private readonly qrPendingAccounts = new Set<string>();
   private readonly retryAttempts = new Map<string, number>();
   private readonly retryTimers = new Map<string, NodeJS.Timeout>();
   private readonly logger = pino({ level: "silent" });
   private readonly proxyAgent?: HttpsProxyAgent<string>;
   private readonly fetchDispatcher?: ProxyAgent;
+  private cachedVersion?: { version: [number, number, number]; expiresAt: number };
   private shuttingDown = false;
   private shutdownPromise?: Promise<void>;
 
@@ -97,7 +251,9 @@ export class BaileysProvider implements ChannelProvider {
     private readonly encryption: EncryptionService,
     private readonly realtime: RealtimeHub,
     private readonly translation: TranslationService,
-    config: AppConfig
+    config: AppConfig,
+    private readonly mediaStorage?: MediaStorageService,
+    private readonly onInbound?: (message: ChatMessage) => void
   ) {
     if (config.baileysProxyUrl) {
       this.proxyAgent = new HttpsProxyAgent(config.baileysProxyUrl);
@@ -142,7 +298,7 @@ export class BaileysProvider implements ChannelProvider {
       const requestOptions = this.fetchDispatcher
         ? ({ dispatcher: this.fetchDispatcher } as RequestInit)
         : undefined;
-      const { version } = await fetchLatestBaileysVersion(requestOptions);
+      const version = await this.resolveBaileysVersion(requestOptions);
       this.throwIfConnectionCancelled(accountId);
       const currentAccount = await this.repository.getAccount(accountId);
       this.throwIfConnectionCancelled(accountId);
@@ -152,26 +308,53 @@ export class BaileysProvider implements ChannelProvider {
         auth: state,
         version,
         logger: this.logger,
-        browser: Browsers.macOS("CRM Plugin"),
+        browser: Browsers.macOS("Chrome"),
         syncFullHistory: true,
         markOnlineOnConnect: false,
         generateHighQualityLinkPreview: false,
+        shouldIgnoreJid,
         ...(this.proxyAgent ? { agent: this.proxyAgent, fetchAgent: this.proxyAgent } : {}),
         ...(requestOptions ? { options: requestOptions } : {})
       });
       this.throwIfConnectionCancelled(accountId);
       const activeSocket = socket;
       this.sockets.set(accountId, activeSocket);
-      activeSocket.ev.on("creds.update", saveCreds);
-      activeSocket.ev.on("connection.update", (update) => this.enqueueConnectionUpdate(accountId, activeSocket, update));
-      activeSocket.ev.on("contacts.upsert", (contacts) => this.runProviderEvent(accountId, "contacts.upsert", () => this.handleContacts(accountId, contacts)));
-      activeSocket.ev.on("contacts.update", (contacts) => this.runProviderEvent(accountId, "contacts.update", () => this.handleContacts(accountId, contacts)));
-      activeSocket.ev.on("messaging-history.set", (history) => {
-        this.runProviderEvent(accountId, "messaging-history.contacts", () => this.handleContacts(accountId, history.contacts));
-        this.runProviderEvent(accountId, "messaging-history.messages", () => this.handleMessages(accountId, history.messages));
+      const isCurrentSocket = () => !this.isConnectionCancelled(accountId) && this.sockets.get(accountId) === activeSocket;
+      activeSocket.ev.on("creds.update", () => {
+        if (!isCurrentSocket()) return;
+        const saveTask = saveCreds().catch((error) => this.publishProviderError(accountId, "creds.update", error));
+        this.pendingCredsSaves.set(accountId, saveTask);
+        void saveTask.finally(() => {
+          if (this.pendingCredsSaves.get(accountId) === saveTask) this.pendingCredsSaves.delete(accountId);
+        });
       });
-      activeSocket.ev.on("messages.upsert", ({ messages }) => this.runProviderEvent(accountId, "messages.upsert", () => this.handleMessages(accountId, messages)));
+      activeSocket.ev.on("connection.update", (update) => this.enqueueConnectionUpdate(accountId, activeSocket, update));
+      activeSocket.ev.on("contacts.upsert", (contacts) => {
+        if (!isCurrentSocket()) return;
+        this.runProviderEvent(accountId, "contacts.upsert", () => this.handleContacts(accountId, contacts));
+      });
+      activeSocket.ev.on("contacts.update", (contacts) => {
+        if (!isCurrentSocket()) return;
+        this.runProviderEvent(accountId, "contacts.update", () => this.handleContacts(accountId, contacts));
+      });
+      activeSocket.ev.on("lid-mapping.update" as never, ((mapping: { lid?: string; pn?: string } | Array<{ lid?: string; pn?: string }>) => {
+        if (!isCurrentSocket()) return;
+        const items = Array.isArray(mapping) ? mapping : [mapping];
+        for (const entry of items) {
+          this.rememberLidMapping(accountId, entry?.lid, entry?.pn);
+        }
+      }) as never);
+      activeSocket.ev.on("messaging-history.set", (history) => {
+        if (!isCurrentSocket()) return;
+        this.runProviderEvent(accountId, "messaging-history.contacts", () => this.handleContacts(accountId, history.contacts));
+        this.runProviderEvent(accountId, "messaging-history.messages", () => this.handleMessages(accountId, history.messages, { isHistorySync: true }));
+      });
+      activeSocket.ev.on("messages.upsert", ({ messages, type }) => {
+        if (!isCurrentSocket()) return;
+        this.runProviderEvent(accountId, "messages.upsert", () => this.handleMessages(accountId, messages, { isHistorySync: type !== "notify" }));
+      });
       activeSocket.ev.on("messages.update", (updates) => {
+        if (!isCurrentSocket()) return;
         this.runProviderEvent(accountId, "messages.update", () => Promise.all(
           updates.map(async (update) => {
             if (!update.key.id || update.update.status === undefined) return;
@@ -184,6 +367,7 @@ export class BaileysProvider implements ChannelProvider {
       });
     } catch (error) {
       if (socket) {
+        detachSocketListeners(socket);
         if (this.sockets.get(accountId) === socket) this.sockets.delete(accountId);
         socket.end(new Error("Connection cancelled before initialization completed"));
       }
@@ -198,17 +382,80 @@ export class BaileysProvider implements ChannelProvider {
     }
   }
 
+  private async withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(label)), ms);
+          timer.unref();
+        })
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  private async resolveBaileysVersion(requestOptions?: RequestInit): Promise<[number, number, number]> {
+    const isTest = process.env.NODE_ENV === "test";
+    if (!isTest && this.cachedVersion && this.cachedVersion.expiresAt > Date.now()) {
+      return this.cachedVersion.version;
+    }
+    let lastError: unknown;
+
+    if (typeof fetchLatestWaWebVersion === "function") {
+      try {
+        const result = await this.withTimeout(
+          fetchLatestWaWebVersion(requestOptions),
+          VERSION_FETCH_TIMEOUT_MS,
+          "fetchLatestWaWebVersion timed out"
+        );
+        if (result.isLatest && Array.isArray(result.version) && result.version.length === 3) {
+          if (!isTest) {
+            this.cachedVersion = { version: result.version, expiresAt: Date.now() + VERSION_CACHE_TTL_MS };
+          }
+          return result.version;
+        }
+      } catch (error) {
+        lastError = error;
+      }
+    }
+
+    try {
+      const result = await this.withTimeout(
+        fetchLatestBaileysVersion(requestOptions),
+        VERSION_FETCH_TIMEOUT_MS,
+        "fetchLatestBaileysVersion timed out"
+      );
+      if (Array.isArray(result.version) && result.version.length === 3) {
+        if (!isTest) {
+          this.cachedVersion = { version: result.version, expiresAt: Date.now() + VERSION_CACHE_TTL_MS };
+        }
+        return result.version;
+      }
+    } catch (error) {
+      lastError = error;
+    }
+
+    if (isTest && lastError !== undefined) throw lastError;
+    return this.cachedVersion?.version ?? FALLBACK_WA_VERSION;
+  }
+
   async disconnect(accountId: string, logout: boolean): Promise<void> {
     this.cancelledConnections.add(accountId);
     const timer = this.retryTimers.get(accountId);
     if (timer) clearTimeout(timer);
     this.retryTimers.delete(accountId);
     this.retryAttempts.delete(accountId);
+    this.qrPendingAccounts.delete(accountId);
+    const inFlight = this.inFlightConnections.get(accountId);
     const socket = this.sockets.get(accountId);
     this.sockets.delete(accountId);
     this.connected.delete(accountId);
     let logoutError: string | null = null;
     if (socket) {
+      detachSocketListeners(socket);
       try {
         if (logout) await socket.logout();
         else socket.end(new Error("Disconnected by operator"));
@@ -218,6 +465,11 @@ export class BaileysProvider implements ChannelProvider {
         this.publishProviderError(accountId, "logout", error);
       }
     }
+    await Promise.allSettled([
+      inFlight,
+      this.connectionUpdateQueues.get(accountId),
+      this.pendingCredsSaves.get(accountId)
+    ]);
     if (logout) await this.repository.deleteSessionValue(accountId);
     const updated = await this.repository.updateAccountStatus(accountId, "logged_out", { error: logoutError });
     this.realtime.publish("account.connection.changed", accountId, updated);
@@ -332,7 +584,6 @@ export class BaileysProvider implements ChannelProvider {
       const result = await socket.sendMessage(conversation.providerConversationId, { text: command.body });
       const accepted = await this.repository.updateMessageStatus(message.id, "accepted", result?.key.id ?? undefined);
       this.realtime.publish("message.status.changed", command.accountId, accepted);
-      this.processTranslation(command.accountId, accepted);
       return accepted;
     } catch (error) {
       const failed = await this.repository.updateMessageStatus(message.id, "failed");
@@ -342,7 +593,7 @@ export class BaileysProvider implements ChannelProvider {
   }
 
   async syncContacts(accountId: string): Promise<{ count: number }> {
-    if (!this.sockets.has(accountId)) throw new Error("Account is not connected");
+    if (!this.connected.has(accountId)) throw new Error("Account is not connected");
     const contacts = await this.repository.listContacts(accountId);
     this.realtime.publish("contact.sync.progress", accountId, {
       status: "completed",
@@ -382,11 +633,16 @@ export class BaileysProvider implements ChannelProvider {
     this.retryTimers.clear();
 
     await Promise.allSettled([...this.inFlightConnections.values()]);
-    for (const socket of this.sockets.values()) socket.end(new Error("Service shutdown"));
-    await Promise.allSettled([...this.connectionUpdateQueues.values()]);
+    for (const socket of this.sockets.values()) {
+      detachSocketListeners(socket);
+      socket.end(new Error("Service shutdown"));
+    }
+    await Promise.allSettled([...this.connectionUpdateQueues.values(), ...this.pendingCredsSaves.values()]);
     this.sockets.clear();
     this.connected.clear();
+    this.qrPendingAccounts.clear();
     this.connectionUpdateQueues.clear();
+    this.pendingCredsSaves.clear();
     this.pendingSends.clear();
     this.proxyAgent?.destroy();
     await this.fetchDispatcher?.close();
@@ -443,6 +699,7 @@ export class BaileysProvider implements ChannelProvider {
   ): Promise<void> {
     if (this.shuttingDown || this.cancelledConnections.has(accountId) || this.sockets.get(accountId) !== socket) return;
     if (update.qr) {
+      this.qrPendingAccounts.add(accountId);
       const qrDataUrl = await QRCode.toDataURL(update.qr, { width: 320, margin: 1 });
       if (this.isConnectionCancelled(accountId) || this.sockets.get(accountId) !== socket) return;
       const waiting = await this.repository.updateAccountStatus(accountId, "waiting_qr", { qrDataUrl });
@@ -451,17 +708,24 @@ export class BaileysProvider implements ChannelProvider {
     }
     if (update.connection === "open") {
       this.retryAttempts.delete(accountId);
+      this.qrPendingAccounts.delete(accountId);
       const phone = socket.user?.id ? phoneFromJid(jidNormalizedUser(socket.user.id)) : null;
       if (phone) {
-        const activeConflict = await this.repository.findActiveAccountByPhone(phone, accountId);
+        const [activeConflict, currentAccount] = await Promise.all([
+          this.repository.findActiveAccountByPhone(phone, accountId),
+          this.repository.getAccount(accountId)
+        ]);
         if (this.isConnectionCancelled(accountId) || this.sockets.get(accountId) !== socket) return;
         if (activeConflict) {
+          detachSocketListeners(socket);
           this.sockets.delete(accountId);
           this.connected.delete(accountId);
           socket.end(new Error("WhatsApp number is active on another channel account"));
+          const sameOwner = Boolean(currentAccount?.ownerUserId && currentAccount.ownerUserId === activeConflict.ownerUserId);
+          const conflictTarget = sameOwner ? `account “${activeConflict.name}”` : "another active account";
           const blocked = await this.repository.updateAccountStatus(accountId, "degraded", {
             phone,
-            error: `This WhatsApp number is already active on account “${activeConflict.name}”; pause that account before switching channels`
+            error: `This WhatsApp number is already active on ${conflictTarget}; pause that account before switching channels`
           });
           if (this.isConnectionCancelled(accountId)) return;
           this.realtime.publish("account.connection.changed", accountId, blocked);
@@ -476,14 +740,59 @@ export class BaileysProvider implements ChannelProvider {
     }
     if (update.connection !== "close") return;
 
+    const wasWaitingQr = this.qrPendingAccounts.has(accountId) && !this.connected.has(accountId);
+    detachSocketListeners(socket);
     this.sockets.delete(accountId);
     this.connected.delete(accountId);
+    this.qrPendingAccounts.delete(accountId);
     if (this.shuttingDown) return;
     const statusCode = (update.lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)?.output?.statusCode;
-    if (statusCode === DisconnectReason.loggedOut) {
+    if (statusCode === 405) {
+      this.cachedVersion = undefined;
+    }
+    if (statusCode === DISCONNECT_STATUS.loggedOut || statusCode === DISCONNECT_STATUS.badSession) {
       await this.repository.deleteSessionValue(accountId);
-      const loggedOut = await this.repository.updateAccountStatus(accountId, "logged_out", { error: "WhatsApp logged out this linked device" });
+      const loggedOut = await this.repository.updateAccountStatus(accountId, "logged_out", {
+        qrDataUrl: null,
+        error: statusCode === DISCONNECT_STATUS.badSession
+          ? "WhatsApp 会话状态已损坏（500），已清理本地会话，请重新扫码登录"
+          : "WhatsApp logged out this linked device"
+      });
       this.realtime.publish("account.connection.changed", accountId, loggedOut);
+      return;
+    }
+    if (statusCode === DISCONNECT_STATUS.connectionReplaced) {
+      const degraded = await this.repository.updateAccountStatus(accountId, "degraded", {
+        qrDataUrl: null,
+        error: "此 WhatsApp 账号已在其他实例/设备接管（440），已停止自动重连以避免冲突"
+      });
+      this.realtime.publish("account.connection.changed", accountId, degraded);
+      return;
+    }
+    if (statusCode === DISCONNECT_STATUS.forbidden || statusCode === DISCONNECT_STATUS.multideviceMismatch) {
+      const degraded = await this.repository.updateAccountStatus(accountId, "degraded", {
+        qrDataUrl: null,
+        error: `WhatsApp 拒绝了本次连接（${statusCode}），已停止自动重连，请检查账号状态后手动重连`
+      });
+      this.realtime.publish("account.connection.changed", accountId, degraded);
+      return;
+    }
+    if (wasWaitingQr && statusCode === DISCONNECT_STATUS.timedOut) {
+      const timedOut = await this.repository.updateAccountStatus(accountId, "logged_out", {
+        qrDataUrl: null,
+        error: "扫码登录已超时（408），请点击重新生成二维码"
+      });
+      this.realtime.publish("account.connection.changed", accountId, timedOut);
+      return;
+    }
+
+    const attempts = this.retryAttempts.get(accountId) ?? 0;
+    if (attempts >= MAX_RECONNECT_ATTEMPTS) {
+      this.retryAttempts.delete(accountId);
+      const degraded = await this.repository.updateAccountStatus(accountId, "degraded", {
+        error: `连续重连失败已达 ${MAX_RECONNECT_ATTEMPTS} 次，已暂停自动重连，请检查网络或重新扫码`
+      });
+      this.realtime.publish("account.connection.changed", accountId, degraded);
       return;
     }
 
@@ -497,79 +806,202 @@ export class BaileysProvider implements ChannelProvider {
   private scheduleReconnect(accountId: string): void {
     if (this.shuttingDown || this.cancelledConnections.has(accountId) || this.retryTimers.has(accountId)) return;
     const attempt = (this.retryAttempts.get(accountId) ?? 0) + 1;
+    if (attempt > MAX_RECONNECT_ATTEMPTS) {
+      this.retryAttempts.delete(accountId);
+      void this.repository.updateAccountStatus(accountId, "degraded", {
+        error: `连续重连失败已达 ${MAX_RECONNECT_ATTEMPTS} 次，已暂停自动重连，请检查网络或重新扫码`
+      }).then((degraded) => this.realtime.publish("account.connection.changed", accountId, degraded)).catch(() => undefined);
+      return;
+    }
     this.retryAttempts.set(accountId, attempt);
-    const delay = Math.min(30_000, 1_000 * 2 ** Math.min(attempt, 5));
+    const baseDelay = Math.min(30_000, 1_000 * 2 ** Math.min(attempt, 5));
+    const jitteredDelay = Math.round(baseDelay * (0.8 + Math.random() * 0.4));
     const timer = setTimeout(() => {
       this.retryTimers.delete(accountId);
       void this.connect(accountId).catch(() => this.scheduleReconnect(accountId));
-    }, delay);
+    }, jitteredDelay);
     timer.unref();
     this.retryTimers.set(accountId, timer);
   }
 
+  private rememberLidMapping(accountId: string, lidCandidate: string | null | undefined, phoneCandidate: string | null | undefined): void {
+    const lid = normalizeLidJid(lidCandidate);
+    const phoneJid = phoneJidFromCandidates(phoneCandidate);
+    if (!lid || !phoneJid) return;
+    let map = this.lidToPhoneJid.get(accountId);
+    if (!map) {
+      map = new Map<string, string>();
+      this.lidToPhoneJid.set(accountId, map);
+    }
+    map.set(lid, phoneJid);
+  }
+
+  private async resolvePhoneJid(accountId: string, ...candidates: Array<string | null | undefined>): Promise<string | null> {
+    const direct = phoneJidFromCandidates(...candidates);
+    if (direct) {
+      for (const candidate of candidates) {
+        this.rememberLidMapping(accountId, candidate, direct);
+      }
+      return direct;
+    }
+    const accountMap = this.lidToPhoneJid.get(accountId);
+    const socket = this.sockets.get(accountId);
+    const lidMappingStore = (socket as unknown as {
+      signalRepository?: { lidMapping?: { getPNForLID?(lid: string): Promise<string | null | undefined> } };
+    })?.signalRepository?.lidMapping;
+
+    for (const candidate of candidates) {
+      const lid = normalizeLidJid(candidate);
+      if (!lid) continue;
+      const cached = accountMap?.get(lid);
+      if (cached) return cached;
+      if (lidMappingStore?.getPNForLID) {
+        try {
+          const pn = await lidMappingStore.getPNForLID(lid);
+          const resolved = phoneJidFromCandidates(pn);
+          if (resolved) {
+            this.rememberLidMapping(accountId, lid, resolved);
+            return resolved;
+          }
+        } catch {
+          // Ignore transient LID lookup failures and continue checking other candidates.
+        }
+      }
+    }
+    return null;
+  }
+
+  private downloadAndStoreMedia(
+    accountId: string,
+    item: WAMessage,
+    message: ChatMessage,
+    mediaMeta: { fileName: string; mimeType: string; sizeBytes: number },
+    retentionDays: number
+  ): void {
+    if (!this.mediaStorage || typeof downloadMediaMessage !== "function") return;
+    const socket = this.sockets.get(accountId);
+    if (!socket) return;
+    const storage = this.mediaStorage;
+    void (async () => {
+      try {
+        const downloaded = await downloadMediaMessage(
+          item,
+          "buffer",
+          {},
+          { logger: this.logger, reuploadRequest: socket.updateMediaMessage }
+        );
+        if (!Buffer.isBuffer(downloaded) || downloaded.byteLength === 0 || downloaded.byteLength > INBOUND_MEDIA_MAX_BYTES) {
+          return;
+        }
+        const storageKey = await storage.save(downloaded, mediaMeta.fileName);
+        const expiresAt = new Date(Date.now() + Math.max(1, retentionDays) * 86_400_000).toISOString();
+        const updated = await this.repository.updateMessageMediaStorage(message.id, storageKey, expiresAt, {
+          fileName: mediaMeta.fileName,
+          mimeType: mediaMeta.mimeType,
+          sizeBytes: downloaded.byteLength
+        });
+        this.realtime.publish("message.status.changed", accountId, updated);
+      } catch {
+        // Media may already be expired on WhatsApp CDN; keep message metadata intact without failing ingestion.
+      }
+    })();
+  }
+
   private async handleContacts(accountId: string, contacts: Array<Partial<BaileysContact>>): Promise<void> {
     for (const item of contacts) {
-      const jid = phoneJidFromCandidates(item.phoneNumber, item.id);
+      this.rememberLidMapping(accountId, item.lid, item.phoneNumber ?? item.id);
+      const jid = await this.resolvePhoneJid(accountId, item.phoneNumber, item.id, item.lid);
       if (!jid || shouldIgnoreJid(jid)) continue;
       const phone = phoneFromJid(jid);
       if (!phone) continue;
+      const savedAddressBookName = item.name?.trim() || undefined;
+      const fallbackProfileName = item.notify?.trim() || item.verifiedName?.trim() || undefined;
       const contact = await this.repository.upsertContact({
         accountId,
         providerContactId: jid,
-        displayName: item.name ?? item.notify ?? item.verifiedName,
+        displayName: savedAddressBookName ?? fallbackProfileName,
         phone,
         avatarUrl: item.imgUrl === "changed" ? undefined : item.imgUrl,
         source: "baileys",
-        origin: "whatsapp_sync"
+        origin: "whatsapp_sync",
+        preserveExistingName: !savedAddressBookName
       });
       this.realtime.publish("contact.upserted", accountId, contact);
     }
   }
 
-  private async handleMessages(accountId: string, messages: WAMessage[]): Promise<void> {
+  private async handleMessages(accountId: string, messages: WAMessage[], options: { isHistorySync?: boolean } = {}): Promise<void> {
+    const isHistorySync = options.isHistorySync === true;
+    const accountOwner = await this.repository.getAccount(accountId);
+    const ownerUserId = accountOwner?.ownerUserId ?? undefined;
+    const [preference, mediaPolicy] = await Promise.all([
+      this.repository.getTranslationPreference(ownerUserId),
+      this.mediaStorage ? this.repository.getMediaRetentionPolicy(ownerUserId) : Promise.resolve(null)
+    ]);
+
     for (const item of messages) {
-      const remoteJid = phoneJidFromCandidates(item.key.remoteJidAlt, item.key.remoteJid);
-      if (!remoteJid || shouldIgnoreJid(remoteJid) || !item.key.id) continue;
+      if (!item.key.id) continue;
+      const rawRemote = item.key.remoteJid ?? "";
+      const rawAlt = (item.key as { remoteJidAlt?: string }).remoteJidAlt ?? "";
+      if ((rawRemote && shouldIgnoreJid(rawRemote)) || (rawAlt && shouldIgnoreJid(rawAlt))) continue;
+      const remoteJid = await this.resolvePhoneJid(accountId, rawAlt, rawRemote);
+      if (!remoteJid || shouldIgnoreJid(remoteJid)) continue;
       const content = textFromMessage(item);
       if (!content) continue;
       const phone = phoneFromJid(remoteJid);
       if (!phone) continue;
+      const isOutbound = Boolean(item.key.fromMe);
       const contact = await this.repository.upsertContact({
         accountId,
         providerContactId: remoteJid,
-        displayName: item.pushName,
+        // WAMessage.pushName on outbound (fromMe) messages is the operator's own WhatsApp name, never the remote contact's name.
+        displayName: isOutbound ? undefined : item.pushName,
         phone,
         source: "baileys",
-        origin: item.key.fromMe ? "whatsapp_sync" : "inbound_message"
+        origin: isOutbound ? "whatsapp_sync" : "inbound_message",
+        preserveExistingName: true
       });
       const conversation = await this.repository.upsertConversation({
         accountId,
         contactId: contact.id,
         providerConversationId: remoteJid
       });
-      const timestamp = item.messageTimestamp ? new Date(Number(item.messageTimestamp) * 1000).toISOString() : undefined;
+      const occurredAtMs = item.messageTimestamp ? Number(item.messageTimestamp) * 1000 : Date.now();
+      const timestamp = new Date(occurredAtMs).toISOString();
       const message = await this.repository.createMessage({
         accountId,
         conversationId: conversation.id,
         providerMessageId: item.key.id,
-        direction: item.key.fromMe ? "outbound" : "inbound",
+        direction: isOutbound ? "outbound" : "inbound",
         messageType: content.type,
         body: content.body,
-        status: item.key.fromMe ? statusFromBaileys(item.status) : "delivered",
+        status: isOutbound ? statusFromBaileys(item.status) : "delivered",
         sourceLanguage: detectLanguage(content.body),
-        occurredAt: timestamp
+        occurredAt: timestamp,
+        isHistorySync,
+        media: content.media ?? null
       });
-      this.realtime.publish(item.key.fromMe ? "message.accepted" : "message.received", accountId, message);
+      this.realtime.publish(isOutbound ? "message.accepted" : "message.received", accountId, message);
 
-      if (!item.key.fromMe) {
-        const accountOwner = await this.repository.getAccount(accountId);
-        const preference = await this.repository.getTranslationPreference(accountOwner?.ownerUserId ?? undefined);
-        if (preference.crmAutoCreate && !contact.crmContactId) {
-          const crmContact = await this.repository.createCrmContact(contact.id);
-          this.realtime.publish("crm.contact.created", accountId, crmContact);
-        }
+      if (
+        content.downloadableMedia
+        && content.media
+        && mediaPolicy?.mode === "days"
+        && !message.media?.available
+        && (content.media.sizeBytes === 0 || content.media.sizeBytes <= INBOUND_MEDIA_MAX_BYTES)
+        && (!isHistorySync || (Date.now() - occurredAtMs) <= RECENT_MEDIA_DOWNLOAD_WINDOW_MS)
+      ) {
+        this.downloadAndStoreMedia(accountId, item, message, content.media, mediaPolicy.days);
       }
-      this.processTranslation(accountId, message);
+
+      if (!isOutbound && preference.crmAutoCreate && !contact.crmContactId) {
+        const crmContact = await this.repository.createCrmContact(contact.id);
+        this.realtime.publish("crm.contact.created", accountId, crmContact);
+      }
+      if (!isHistorySync && !isOutbound) {
+        this.processTranslation(accountId, message);
+        this.onInbound?.(message);
+      }
     }
   }
 }

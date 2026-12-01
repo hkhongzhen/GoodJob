@@ -76,12 +76,14 @@ interface TokenClaims {
   jti?: string;
   purpose?: string;
   mfa?: boolean;
+  svc?: string;
 }
 
 declare global {
   namespace Express {
     interface Request {
       user?: SessionUser;
+      internalService?: string;
     }
   }
 }
@@ -198,7 +200,8 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
     return;
   }
   const user = getStore().users.find((item) => item.id === claims.sub);
-  if (!user || user.status !== "active" || Number(user.authVersion || 1) !== Number(claims.ver || 1)) {
+  const isInternalPluginService = source === "bearer" && claims.svc === "whatsapp-plugin";
+  if (!user || user.status !== "active" || (!isInternalPluginService && Number(user.authVersion || 1) !== Number(claims.ver || 1))) {
     res.status(401).json({ message: "登录状态已失效，请重新登录" });
     return;
   }
@@ -209,6 +212,7 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
   const resolvedDataScope = req.user?.id === user.id ? req.user.iamDataScope : undefined;
   req.user = publicUser(user);
   req.user.iamDataScope = resolvedDataScope;
+  req.internalService = isInternalPluginService ? claims.svc : undefined;
   try {
     const iamSession = await getStore().validateIamSession?.(req.user);
     if (iamSession && !iamSession.valid) {

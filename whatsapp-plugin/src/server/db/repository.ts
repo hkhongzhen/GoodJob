@@ -1136,6 +1136,21 @@ export class Repository {
     return result.rows[0]?.cipher_text ?? null;
   }
 
+  async getSessionValues(accountId: string, keyType: string, keyIds: string[]): Promise<Map<string, string>> {
+    const map = new Map<string, string>();
+    const uniqueIds = [...new Set(keyIds.filter(Boolean))];
+    if (uniqueIds.length === 0) return map;
+    const placeholders = uniqueIds.map((_, index) => `$${index + 3}`).join(",");
+    const result = await this.database.query<{ key_id: string; cipher_text: string }>(
+      `SELECT key_id,cipher_text FROM provider_session_keys WHERE account_id=$1 AND key_type=$2 AND key_id IN (${placeholders})`,
+      [accountId, keyType, ...uniqueIds]
+    );
+    for (const row of result.rows) {
+      map.set(row.key_id, row.cipher_text);
+    }
+    return map;
+  }
+
   async setSessionValue(accountId: string, keyType: string, keyId: string, cipherText: string): Promise<void> {
     await this.database.query(
       this.database.kind === "mysql"
@@ -1147,6 +1162,35 @@ export class Repository {
            ON CONFLICT(account_id,key_type,key_id) DO UPDATE SET cipher_text=EXCLUDED.cipher_text,updated_at=EXCLUDED.updated_at`,
       [accountId, keyType, keyId, cipherText, dbTime(now())]
     );
+  }
+
+  async setSessionValues(
+    accountId: string,
+    entries: Array<{ keyType: string; keyId: string; cipherText: string | null }>
+  ): Promise<void> {
+    if (entries.length === 0) return;
+    const timestamp = dbTime(now());
+    await this.database.transaction(async (tx) => {
+      for (const entry of entries) {
+        if (entry.cipherText === null) {
+          await tx.query(
+            "DELETE FROM provider_session_keys WHERE account_id=$1 AND key_type=$2 AND key_id=$3",
+            [accountId, entry.keyType, entry.keyId]
+          );
+        } else {
+          await tx.query(
+            this.database.kind === "mysql"
+              ? `INSERT INTO provider_session_keys(account_id,key_type,key_id,cipher_text,updated_at)
+                 VALUES($1,$2,$3,$4,$5)
+                 ON DUPLICATE KEY UPDATE cipher_text=$4,updated_at=$5`
+              : `INSERT INTO provider_session_keys(account_id,key_type,key_id,cipher_text,updated_at)
+                 VALUES($1,$2,$3,$4,$5)
+                 ON CONFLICT(account_id,key_type,key_id) DO UPDATE SET cipher_text=EXCLUDED.cipher_text,updated_at=EXCLUDED.updated_at`,
+            [accountId, entry.keyType, entry.keyId, entry.cipherText, timestamp]
+          );
+        }
+      }
+    });
   }
 
   async deleteSessionValue(accountId: string, keyType?: string, keyId?: string): Promise<void> {
@@ -1201,20 +1245,32 @@ export class Repository {
     avatarUrl?: string | null;
     source: ProviderKind;
     origin?: ContactOrigin;
+    preserveExistingName?: boolean;
   }): Promise<Contact> {
     if (!isE164PhoneNumber(input.phone)) throw new Error("Invalid E.164 phone number");
     const timestamp = now();
     const id = randomUUID();
     const existingByPhone = await this.getContactByAccountPhone(input.accountId, input.phone);
-    const providerContactId = existingByPhone?.providerContactId ?? input.providerContactId;
-    const displayName = input.displayName?.trim() || input.phone;
-    const hasDisplayName = Boolean(input.displayName?.trim());
+    const incomingIsRealJid = Boolean(input.providerContactId) && !input.providerContactId.startsWith("history:");
+    const shouldUpgradeProviderId = Boolean(
+      existingByPhone?.providerContactId?.startsWith("history:") && incomingIsRealJid
+    );
+    const providerContactId = shouldUpgradeProviderId
+      ? input.providerContactId
+      : (existingByPhone?.providerContactId ?? input.providerContactId);
+    const trimmedName = input.displayName?.trim() || "";
+    const existingHasMeaningfulName = Boolean(
+      existingByPhone?.displayName?.trim() && existingByPhone.displayName.trim() !== existingByPhone.phone
+    );
+    const displayName = trimmedName || input.phone;
+    const shouldUpdateDisplayName = Boolean(trimmedName) && !(input.preserveExistingName && existingHasMeaningfulName);
     const hasAvatar = input.avatarUrl !== undefined;
     await this.database.query(
       this.database.kind === "mysql"
         ? `INSERT INTO contacts(id,account_id,provider_contact_id,display_name,phone,avatar_url,source,origin,last_seen_at,created_at,updated_at)
            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$9,$9)
            ON DUPLICATE KEY UPDATE
+             provider_contact_id=CASE WHEN $12=1 THEN $3 ELSE provider_contact_id END,
              display_name=CASE WHEN $10=1 THEN $4 ELSE display_name END,
              phone=$5,
              avatar_url=CASE WHEN $11=1 THEN $6 ELSE avatar_url END,
@@ -1222,6 +1278,7 @@ export class Repository {
         : `INSERT INTO contacts(id,account_id,provider_contact_id,display_name,phone,avatar_url,source,origin,last_seen_at,created_at,updated_at)
            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$9,$9)
            ON CONFLICT(account_id,phone) DO UPDATE SET
+             provider_contact_id=CASE WHEN $12::integer=1 THEN EXCLUDED.provider_contact_id ELSE contacts.provider_contact_id END,
              display_name=CASE WHEN $10::integer=1 THEN EXCLUDED.display_name ELSE contacts.display_name END,
              phone=EXCLUDED.phone,
              avatar_url=CASE WHEN $11::integer=1 THEN EXCLUDED.avatar_url ELSE contacts.avatar_url END,
@@ -1236,8 +1293,9 @@ export class Repository {
         input.source,
         input.origin ?? "whatsapp_sync",
         dbTime(timestamp),
-        hasDisplayName ? 1 : 0,
-        hasAvatar ? 1 : 0
+        shouldUpdateDisplayName ? 1 : 0,
+        hasAvatar ? 1 : 0,
+        shouldUpgradeProviderId ? 1 : 0
       ]
     );
     return (await this.getContactByAccountPhone(input.accountId, input.phone))!;
@@ -1663,6 +1721,34 @@ export class Repository {
     providerConversationId: string;
   }): Promise<Conversation> {
     const timestamp = now();
+    const existingByContact = await this.database.query<{ id: string; provider_conversation_id: string }>(
+      `SELECT id,provider_conversation_id FROM conversations
+       WHERE account_id=$1 AND contact_id=$2
+       ORDER BY (last_message_at IS NULL), last_message_at DESC, created_at ASC
+       LIMIT 1`,
+      [input.accountId, input.contactId]
+    );
+    if (existingByContact.rows[0]) {
+      const existing = existingByContact.rows[0];
+      const shouldUpgradeId = existing.provider_conversation_id.startsWith("history:")
+        && !input.providerConversationId.startsWith("history:");
+      if (shouldUpgradeId) {
+        const conflict = await this.database.query<{ id: string }>(
+          "SELECT id FROM conversations WHERE account_id=$1 AND provider_conversation_id=$2 LIMIT 1",
+          [input.accountId, input.providerConversationId]
+        );
+        if (!conflict.rows[0]) {
+          await this.database.query(
+            "UPDATE conversations SET provider_conversation_id=$2,updated_at=$3 WHERE id=$1",
+            [existing.id, input.providerConversationId, dbTime(timestamp)]
+          );
+          return (await this.getConversation(existing.id))!;
+        }
+        return (await this.getConversation(conflict.rows[0].id))!;
+      }
+      await this.database.query("UPDATE conversations SET updated_at=$2 WHERE id=$1", [existing.id, dbTime(timestamp)]);
+      return (await this.getConversation(existing.id))!;
+    }
     const id = randomUUID();
     await this.database.query(
       this.database.kind === "mysql"
@@ -1724,6 +1810,7 @@ export class Repository {
     status: MessageStatus;
     sourceLanguage?: string | null;
     occurredAt?: string;
+    isHistorySync?: boolean;
     media?: { fileName: string; mimeType: string; sizeBytes: number } | null;
   }): Promise<ChatMessage> {
     const existing = await this.findMessageByIdempotency(
@@ -1770,10 +1857,14 @@ export class Repository {
       if (concurrent) return concurrent;
       throw new Error("Message could not be claimed idempotently");
     }
+    const incrementUnread = input.direction === "inbound" && !input.isHistorySync ? 1 : 0;
     await this.database.query(
-      `UPDATE conversations SET last_message_at=$2,updated_at=$2,
-       unread_count=unread_count + CASE WHEN $3='inbound' THEN 1 ELSE 0 END WHERE id=$1`,
-      [input.conversationId, dbTime(occurredAt), input.direction]
+      `UPDATE conversations SET
+        last_message_at=CASE WHEN last_message_at IS NULL OR last_message_at < $2 THEN $2 ELSE last_message_at END,
+        updated_at=CASE WHEN updated_at IS NULL OR updated_at < $2 THEN $2 ELSE updated_at END,
+        unread_count=unread_count + $3
+       WHERE id=$1`,
+      [input.conversationId, dbTime(occurredAt), incrementUnread]
     );
     return inserted;
   }
@@ -1818,10 +1909,21 @@ export class Repository {
     return message;
   }
 
-  async updateMessageMediaStorage(id: string, storageKey: string, expiresAt: string): Promise<ChatMessage> {
+  async updateMessageMediaStorage(
+    id: string,
+    storageKey: string,
+    expiresAt: string,
+    meta?: { fileName?: string; mimeType?: string; sizeBytes?: number }
+  ): Promise<ChatMessage> {
     await this.database.query(
-      "UPDATE messages SET media_storage_key=$2,media_expires_at=$3 WHERE id=$1 AND revoked_at IS NULL",
-      [id, storageKey, dbTime(expiresAt)]
+      `UPDATE messages
+       SET media_storage_key=$2,
+           media_expires_at=$3,
+           media_file_name=COALESCE($4, media_file_name),
+           media_mime_type=COALESCE($5, media_mime_type),
+           media_size_bytes=COALESCE($6, media_size_bytes)
+       WHERE id=$1 AND revoked_at IS NULL`,
+      [id, storageKey, dbTime(expiresAt), meta?.fileName ?? null, meta?.mimeType ?? null, meta?.sizeBytes ?? null]
     );
     const message = await this.getMessage(id);
     if (!message) throw new Error("Message not found");
@@ -1874,9 +1976,9 @@ export class Repository {
       await this.database.query(
         this.database.kind === "mysql"
           ? `INSERT IGNORE INTO media_retention_settings(id,mode,retention_days,updated_at)
-             VALUES($1,'immediate',0,$2)`
+             VALUES($1,'days',30,$2)`
           : `INSERT INTO media_retention_settings(id,mode,retention_days,updated_at)
-             VALUES($1,'immediate',0,$2)
+             VALUES($1,'days',30,$2)
              ON CONFLICT(id) DO NOTHING`,
         [ownerUserId, dbTime(now())]
       );
@@ -1884,7 +1986,7 @@ export class Repository {
     }
     return row
       ? { mode: row.mode, days: Number(row.retention_days), updatedAt: row.updated_at }
-      : { mode: "immediate", days: 0, updatedAt: now() };
+      : { mode: "days", days: 30, updatedAt: now() };
   }
 
   async updateMediaRetentionPolicy(mode: MediaRetentionPolicy["mode"], days: number, ownerUserId?: string): Promise<MediaRetentionPolicy> {

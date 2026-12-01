@@ -12,18 +12,18 @@ import jwt from "jsonwebtoken";
  * 三处必须与 CRM 的 `auth.ts` 逐字一致，两处各签一份时表现是「一条通道能用、另一条 401」。
  */
 export function crmIdentityToken(secret: string, userId: string): string {
-  return jwt.sign({ ver: 1 }, secret, {
+  return jwt.sign({ ver: 1, svc: "whatsapp-plugin" }, secret, {
     subject: userId,
     issuer: "goodjob-crm",
     audience: "goodjob-crm-web",
-    expiresIn: "10m",
+    expiresIn: "5m",
     algorithm: "HS256"
   });
 }
 
-/** CRM 库里存的是 `+491234567890`；WhatsApp 页面上可能是 `+49 1234 567890` 或 `491234567890`。 */
+/** CRM 库里存的是 `+491234567890`；WhatsApp 页面上可能是 `+49 1234 567890`、`00491234567890` 或 `491234567890`。 */
 export function normalizePhone(value: string | null | undefined): string {
-  const digits = String(value ?? "").replace(/\D/gu, "");
+  const digits = String(value ?? "").replace(/\D/gu, "").replace(/^00+/u, "");
   return digits ? `+${digits}` : "";
 }
 

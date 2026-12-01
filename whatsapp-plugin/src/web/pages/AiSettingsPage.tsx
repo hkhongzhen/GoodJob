@@ -1,6 +1,6 @@
 import { type FormEvent, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, Bot, CheckCircle2, FlaskConical, KeyRound, Languages, Plus, ShieldCheck, Trash2, XCircle } from "lucide-react";
+import { AlertTriangle, Bot, CheckCircle2, FlaskConical, KeyRound, Languages, Plus, RefreshCw, ShieldCheck, Trash2, XCircle } from "lucide-react";
 import { api } from "../api";
 import { queryKeys } from "../data";
 import { Modal, Spinner, Toggle } from "../components/ui";
@@ -14,9 +14,18 @@ export function AiSettingsPage() {
   const preferenceQuery = useQuery({ queryKey: queryKeys.preference, queryFn: api.translationPreference });
   const providersQuery = useQuery({ queryKey: queryKeys.aiProviders, queryFn: api.aiProviders });
   const [testResult, setTestResult] = useState<{ id: string; ok: boolean; text?: string; error?: string }>();
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [deleteCandidateId, setDeleteCandidateId] = useState<string | null>(null);
   const update = useMutation({ mutationFn: api.updateTranslationPreference, onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.preference }) });
   const create = useMutation({ mutationFn: api.createAiProvider, onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.aiProviders }) });
+  const syncFromCrm = useMutation({
+    mutationFn: api.syncAiProviderFromCrm,
+    onSuccess: (result) => {
+      setSyncNotice(result.reused ? `已切换到 CRM 同款模型「${result.profile.name}」` : `已从 CRM 同步模型「${result.profile.name}」并设为默认`);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.aiProviders });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.preference });
+    }
+  });
   const test = useMutation({ mutationFn: async (id: string) => ({ id, ...(await api.testAiProvider(id)) }), onSuccess: (result) => { setTestResult(result); void queryClient.invalidateQueries({ queryKey: queryKeys.aiProviders }); }, onError: (error, id) => setTestResult({ id, ok: false, error: error.message }) });
   const remove = useMutation({
     mutationFn: api.deleteAiProvider,
@@ -30,12 +39,13 @@ export function AiSettingsPage() {
   const preference = preferenceQuery.data;
   const providers = providersQuery.data ?? [];
   const deleteCandidate = deleteCandidateId ? providers.find((provider) => provider.id === deleteCandidateId) : undefined;
-  const visibleError = update.error ?? preferenceQuery.error ?? providersQuery.error;
+  const visibleError = update.error ?? syncFromCrm.error ?? preferenceQuery.error ?? providersQuery.error;
 
   const submitProvider = (event: FormEvent<HTMLFormElement>) => { event.preventDefault(); const formElement = event.currentTarget; const form = new FormData(formElement); create.mutate({ name: form.get("name"), baseUrl: form.get("baseUrl"), apiKey: form.get("apiKey"), model: form.get("model") }, { onSuccess: () => formElement.reset() }); };
 
-  return <div className="page page-ai"><div className="page-heading"><div><span className="eyebrow">AI TRANSLATION</span><h1>AI 翻译</h1><p>译文作为原消息的派生记录保存；自动翻译关闭后不产生后台模型请求。</p></div></div>
-    {visibleError && <div className="notice error-notice" role="alert"><span>{visibleError.message}</span><button onClick={() => { update.reset(); void preferenceQuery.refetch(); void providersQuery.refetch(); }}>重试</button></div>}
+  return <div className="page page-ai"><div className="page-heading"><div><span className="eyebrow">AI TRANSLATION</span><h1>AI 翻译</h1><p>译文作为原消息的派生记录保存；自动翻译关闭后不产生后台模型请求。</p></div><div className="heading-actions"><button className="button secondary" type="button" disabled={syncFromCrm.isPending} onClick={() => { setSyncNotice(null); syncFromCrm.mutate(); }}>{syncFromCrm.isPending ? <Spinner /> : <RefreshCw size={15} />} 从 CRM 同步 AI 模型</button></div></div>
+    {syncNotice && <div className="notice success-notice" role="status"><CheckCircle2 size={16} /><div><strong>同步成功</strong><span>{syncNotice}</span></div><button type="button" onClick={() => setSyncNotice(null)}>关闭</button></div>}
+    {visibleError && <div className="notice error-notice" role="alert"><span>{visibleError.message}</span><button onClick={() => { update.reset(); syncFromCrm.reset(); void preferenceQuery.refetch(); void providersQuery.refetch(); }}>重试</button></div>}
     <div className="ai-layout"><div className="settings-column">
       <section className="settings-section"><header><Languages size={18} /><div><h2>翻译偏好</h2><p>用户级设置优先于账号默认值。</p></div></header>{preferenceQuery.isLoading ? <div className="center-loading"><Spinner /> 加载设置</div> : preference ? <div className="settings-fields"><Toggle checked={preference.autoTranslate} onChange={(autoTranslate) => update.mutate({ autoTranslate })} label="自动翻译所有非目标语言消息" /><label><span>目标语言</span><select value={preference.targetLanguage} disabled={update.isPending} onChange={(event) => update.mutate({ targetLanguage: event.target.value })}>{languages.map(([value, label]) => <option key={value} value={value}>{label} · {value}</option>)}</select></label><label><span>默认 AI Provider</span><select value={preference.providerId && providers.some((provider) => provider.id === preference.providerId) ? preference.providerId : ""} disabled={update.isPending || providers.length === 0} onChange={(event) => event.target.value && update.mutate({ providerId: event.target.value })}><option value="" disabled>尚未配置 AI Provider</option>{providers.map((provider) => <option key={provider.id} value={provider.id}>{provider.name} · {provider.model}</option>)}</select><small>{providers.length === 0 ? "请先在右侧添加 OpenAI 兼容模型。" : "自动和手动翻译均使用此 Provider。"}</small></label><div className="behavior-note"><strong>{preference.autoTranslate ? "开启后的行为" : "关闭后的行为"}</strong><span>{preference.autoTranslate ? "新收到和新同步的非目标语言消息异步翻译，原文先显示，译文随后出现在下方。" : "不创建后台翻译任务；每条可翻译消息下方显示单次“翻译”操作。"}</span></div></div> : <div className="empty-inline"><XCircle size={20} /><span>翻译偏好暂不可用</span></div>}</section>
       <section className="settings-section"><header><Bot size={18} /><div><h2>Provider 列表</h2><p>浏览器只读取密钥掩码。</p></div></header><div className="provider-list">{providers.length === 0 ? <div className="empty-inline"><Bot size={20} /><span>尚未配置 AI Provider</span></div> : providers.map((provider) => <div className="provider-row" key={provider.id}><span className={`provider-icon ${provider.kind}`}><Bot size={17} /></span><div className="provider-copy"><strong>{provider.name}</strong><span>{provider.kind === "mock" ? "本机内置 Mock" : provider.baseUrl} · {provider.model}</span></div><span className="secret-mask">{provider.apiKeyMask ?? "无密钥"}</span><span className={`test-status test-${provider.lastTestStatus}`}>{provider.lastTestStatus === "success" ? <CheckCircle2 size={14} /> : provider.lastTestStatus === "failed" ? <XCircle size={14} /> : <FlaskConical size={14} />}{provider.lastTestStatus === "success" ? "正常" : provider.lastTestStatus === "failed" ? "失败" : "未测试"}</span><div className="provider-actions"><button className="button compact" disabled={test.isPending || remove.isPending} onClick={() => test.mutate(provider.id)}>{test.isPending && test.variables === provider.id ? <Spinner /> : <FlaskConical size={15} />} 测试</button><button className="icon-button danger" type="button" title="删除 Provider" aria-label={`删除 ${provider.name}`} disabled={remove.isPending} onClick={() => { remove.reset(); setDeleteCandidateId(provider.id); }}><Trash2 size={16} /></button></div>{testResult?.id === provider.id && <div className={`provider-test-result ${testResult.ok ? "success" : "error"}`}>{testResult.ok ? testResult.text : testResult.error}</div>}</div>)}</div></section>

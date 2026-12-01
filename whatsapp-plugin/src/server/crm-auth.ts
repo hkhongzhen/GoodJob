@@ -26,7 +26,12 @@ function readCookie(header: string | undefined, name: string): string {
   for (const part of (header || "").split(";")) {
     const index = part.indexOf("=");
     if (index < 0 || part.slice(0, index).trim() !== name) continue;
-    return decodeURIComponent(part.slice(index + 1).trim());
+    const raw = part.slice(index + 1).trim();
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return "";
+    }
   }
   return "";
 }
@@ -41,11 +46,21 @@ export function verifyCrmToken(secret: string | undefined, token: string): CrmId
   if (!header || !payload) return null;
   try {
     const parsedHeader = JSON.parse(header) as { alg?: string };
-    const claims = JSON.parse(payload) as { sub?: string; ver?: number; iss?: string; aud?: string; exp?: number; nbf?: number };
+    const claims = JSON.parse(payload) as { sub?: unknown; ver?: unknown; iss?: unknown; aud?: unknown; exp?: unknown; nbf?: unknown };
     const now = Math.floor(Date.now() / 1000);
-    if (parsedHeader.alg !== "HS256" || claims.iss !== "goodjob-crm" || claims.aud !== "goodjob-crm-web"
-      || !claims.sub || !Number.isFinite(claims.exp) || (claims.exp as number) <= now
-      || (claims.nbf !== undefined && claims.nbf > now)) return null;
+    if (
+      parsedHeader.alg !== "HS256"
+      || claims.iss !== "goodjob-crm"
+      || claims.aud !== "goodjob-crm-web"
+      || typeof claims.sub !== "string"
+      || !claims.sub.trim()
+      || typeof claims.exp !== "number"
+      || !Number.isFinite(claims.exp)
+      || claims.exp <= now
+      || (claims.nbf !== undefined && (typeof claims.nbf !== "number" || !Number.isFinite(claims.nbf) || claims.nbf > now))
+    ) {
+      return null;
+    }
     const expected = createHmac("sha256", secret).update(`${encodedHeader}.${encodedPayload}`).digest();
     const actual = Buffer.from(encodedSignature, "base64url");
     if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return null;

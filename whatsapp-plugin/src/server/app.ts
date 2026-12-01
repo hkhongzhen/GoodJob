@@ -13,7 +13,7 @@ import { migrate } from "./db/migrate.js";
 import { Repository } from "./db/repository.js";
 import { seed, seedDemo as seedDemoData } from "./db/seed.js";
 import { DomainError } from "./errors.js";
-import { configureOutboundProxy } from "./outbound-proxy.js";
+import { closeOutboundProxy, configureOutboundProxy } from "./outbound-proxy.js";
 import { BaileysProvider } from "./providers/baileys-provider.js";
 import { DemoProvider } from "./providers/demo-provider.js";
 import { MetaProvider } from "./providers/meta-provider.js";
@@ -101,12 +101,28 @@ function validateMediaUpload(input: z.infer<typeof mediaUploadSchema>, sizeBytes
     throw new DomainError("MEDIA_TYPE_INVALID", 400, "视频附件的 MIME 类型无效");
   }
   if (
-    /(?:x-msdownload|x-executable|x-sh|x-dosexec|text\/html|image\/svg\+xml|javascript)/iu.test(input.mimeType)
-    || /\.(?:exe|dll|dmg|pkg|sh|bat|cmd|app|html?|svg|js|mjs|cjs)$/iu.test(input.fileName)
+    /(?:x-msdownload|x-executable|x-sh|x-dosexec|text\/html|application\/xhtml\+xml|text\/xml|application\/xml|multipart\/related|image\/svg\+xml|javascript)/iu.test(input.mimeType)
+    || /\.(?:exe|dll|dmg|pkg|sh|bat|cmd|app|html?|xhtml|xml|mhtml?|svg|swf|js|mjs|cjs)$/iu.test(input.fileName)
   ) {
     throw new DomainError("MEDIA_TYPE_BLOCKED", 400, "该文件类型不允许发送");
   }
 }
+
+const SAFE_INLINE_MEDIA_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/jpg",
+  "image/webp",
+  "image/gif",
+  "video/mp4",
+  "video/webm",
+  "audio/ogg",
+  "audio/mpeg",
+  "audio/mp4",
+  "audio/wav",
+  "audio/webm",
+  "application/pdf"
+]);
 
 const templateMessageSchema = z.object({
   accountId: z.string().uuid(),
@@ -422,7 +438,7 @@ export async function createAppRuntime(config: AppConfig): Promise<AppRuntime> {
     });
   };
   const demo = new DemoProvider(repository, realtime, translation, onInbound);
-  const baileys = new BaileysProvider(repository, encryption, realtime, translation, config);
+  const baileys = new BaileysProvider(repository, encryption, realtime, translation, config, mediaStorage, onInbound);
   const meta = new MetaProvider(repository, encryption, realtime, translation, config, intelligence, onInbound);
   const providers = new ProviderManager(repository, demo, baileys, meta, demoProviderEnabled, officialOnly);
   // 本机 WorkBuddy CLI 引擎：自动回复的默认生成通道（与 CRM 的「默认走 CLI」一致）。
@@ -979,6 +995,7 @@ export async function createAppRuntime(config: AppConfig): Promise<AppRuntime> {
         await providers.disconnect(account.id, true);
       }
       await repository.deleteAccount(account.id);
+      realtime.unregisterAccountOwner(account.id);
       response.status(204).end();
     })
   );
@@ -1059,13 +1076,16 @@ export async function createAppRuntime(config: AppConfig): Promise<AppRuntime> {
     const parsed = parseWhatsAppHistory(input.content, input.dateOrder);
     if (!parsed.messages.length) throw new DomainError("WHATSAPP_HISTORY_EMPTY", 422, "没有识别到可导入的聊天消息");
     if (!parsed.messages.some((message) => message.sender === input.customerSender)) throw new DomainError("WHATSAPP_HISTORY_SENDER_NOT_FOUND", 422, "所选客户名称不存在于导出记录中");
+    const phoneDigits = input.phone.replace(/\D/gu, "");
+    const canonicalProviderId = account.provider === "meta" ? phoneDigits : `${phoneDigits}@s.whatsapp.net`;
     const contact = await repository.upsertContact({
       accountId: account.id,
-      providerContactId: `history:${input.phone.replace(/\D/gu, "")}`,
+      providerContactId: canonicalProviderId,
       displayName: input.displayName,
       phone: input.phone,
       source: account.provider,
-      origin: "history_import"
+      origin: "history_import",
+      preserveExistingName: true
     });
     const conversation = await repository.ensureConversationForContact(contact.id);
     let imported = 0;
@@ -1083,7 +1103,8 @@ export async function createAppRuntime(config: AppConfig): Promise<AppRuntime> {
         direction: message.sender === input.customerSender ? "inbound" : "outbound",
         body: message.body,
         status: "read",
-        occurredAt: message.occurredAt
+        occurredAt: message.occurredAt,
+        isHistorySync: true
       });
       imported += 1;
     }
@@ -1587,10 +1608,6 @@ export async function createAppRuntime(config: AppConfig): Promise<AppRuntime> {
       const input = messageSchema.parse(request.body);
       const conversation = await repository.getConversation(routeParam(request.params.id), request.crmIdentity!.userId);
       if (!conversation) {
-        const visibleConversation = await repository.getConversation(routeParam(request.params.id));
-        if (visibleConversation && visibleConversation.accountId !== input.accountId) {
-          throw new DomainError("ACCOUNT_MISMATCH", 409, "Selected account does not own this conversation");
-        }
         throw new DomainError("CONVERSATION_NOT_FOUND", 404, "Conversation not found");
       }
       if (conversation.accountId !== input.accountId) throw new DomainError("ACCOUNT_MISMATCH", 409, "Selected account does not own this conversation");
@@ -1613,10 +1630,11 @@ export async function createAppRuntime(config: AppConfig): Promise<AppRuntime> {
         buffer: request.body
       });
       const policy = await repository.getMediaRetentionPolicy(request.crmIdentity!.userId);
-      if (policy.mode === "days") {
+      if (policy.mode === "days" && !message.media?.available) {
         const storageKey = await mediaStorage.save(request.body, input.fileName);
         const expiresAt = new Date(Date.now() + policy.days * 86_400_000).toISOString();
         message = await repository.updateMessageMediaStorage(message.id, storageKey, expiresAt);
+        realtime.publish("message.status.changed", input.accountId, message);
       }
       await repository.audit("message.media.sent", "message", message.id, "success", {
         kind: input.kind,
@@ -1650,8 +1668,18 @@ export async function createAppRuntime(config: AppConfig): Promise<AppRuntime> {
       }
       const storage = await repository.getMessageMediaStorage(messageId);
       if (!storage) throw new DomainError("MEDIA_NOT_AVAILABLE", 410, "附件本地副本已清理");
-      response.type(storage.mimeType);
-      response.setHeader("content-disposition", `inline; filename*=UTF-8''${encodeURIComponent(storage.fileName)}`);
+      const cleanMime = storage.mimeType.toLowerCase().split(";")[0].trim();
+      const allowInline = SAFE_INLINE_MEDIA_TYPES.has(cleanMime);
+      response.type(allowInline ? cleanMime : "application/octet-stream");
+      response.setHeader("x-content-type-options", "nosniff");
+      response.setHeader("cache-control", "private, max-age=3600");
+      if (!allowInline) {
+        response.setHeader("content-security-policy", "default-src 'none'; sandbox");
+      }
+      response.setHeader(
+        "content-disposition",
+        `${allowInline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(storage.fileName)}`
+      );
       await new Promise<void>((resolve, reject) => {
         response.sendFile(mediaStorage.resolve(storage.storageKey), (error) => error ? reject(error) : resolve());
       }).catch(async (error: NodeJS.ErrnoException) => {
@@ -1713,7 +1741,7 @@ export async function createAppRuntime(config: AppConfig): Promise<AppRuntime> {
         throw new DomainError("AI_PROVIDER_REQUIRED", 409, "An AI Provider is required before automatic translation can be enabled");
       }
       const preference = await repository.updateTranslationPreference(input, request.crmIdentity!.userId);
-      realtime.publish("translation.preference.changed", null, preference);
+      realtime.publishToOwner("translation.preference.changed", request.crmIdentity!.userId, preference);
       response.json(preference);
     })
   );
@@ -1747,6 +1775,11 @@ export async function createAppRuntime(config: AppConfig): Promise<AppRuntime> {
           model: z.string().trim().min(1).max(120)
         })
         .parse(request.body);
+      try {
+        translation.validateBaseUrlSyntax(input.baseUrl);
+      } catch (error) {
+        throw new DomainError("AI_ENDPOINT_INVALID", 400, error instanceof Error ? error.message : "Invalid AI Base URL");
+      }
       const profile = await repository.createAiProfile({
         name: input.name,
         kind: "openai",
@@ -1759,15 +1792,66 @@ export async function createAppRuntime(config: AppConfig): Promise<AppRuntime> {
       const preference = await repository.getTranslationPreference(request.crmIdentity!.userId);
       if (!preference.providerId) {
         const updatedPreference = await repository.updateTranslationPreference({ providerId: profile.id }, request.crmIdentity!.userId);
-        realtime.publish("translation.preference.changed", null, updatedPreference);
+        realtime.publishToOwner("translation.preference.changed", request.crmIdentity!.userId, updatedPreference);
       }
       response.status(201).json(profile);
     })
   );
   app.post(
+    "/api/v1/ai/providers/sync-from-crm",
+    asyncRoute(async (request, response) => {
+      const ownerUserId = request.crmIdentity!.userId;
+      if (!crmClient.configured) {
+        throw new DomainError("CRM_NOT_CONFIGURED", 503, crmClient.unavailableReason() || "CRM 服务未配置");
+      }
+      let crmAi: { name?: string; baseUrl?: string; model?: string; apiKey?: string };
+      try {
+        crmAi = await crmClient.getJson<{ name?: string; baseUrl?: string; model?: string; apiKey?: string }>(
+          ownerUserId,
+          "/api/whatsapp/internal/ai-config"
+        );
+      } catch (error) {
+        throw new DomainError("CRM_AI_SYNC_FAILED", 502, error instanceof Error ? error.message : "无法从 CRM 读取 AI 配置");
+      }
+      const baseUrl = String(crmAi.baseUrl || "").trim();
+      const model = String(crmAi.model || "").trim();
+      const apiKey = String(crmAi.apiKey || "").trim();
+      const displayName = String(crmAi.name || `CRM · ${model}`).trim().slice(0, 80);
+      if (!baseUrl || !model || !apiKey) {
+        throw new DomainError("CRM_AI_NOT_CONFIGURED", 404, "CRM 中尚未配置完整的 AI 模型（缺少 Base URL、Model 或 API Key）");
+      }
+      try {
+        translation.validateBaseUrlSyntax(baseUrl);
+      } catch (error) {
+        throw new DomainError("AI_ENDPOINT_INVALID", 400, error instanceof Error ? error.message : "CRM AI Base URL 不符合安全策略");
+      }
+      const existingProfiles = await repository.listAiProfiles(ownerUserId);
+      const existing = existingProfiles.find((item) => item.kind === "openai" && item.baseUrl === baseUrl && item.model === model);
+      let profile = existing;
+      if (!profile) {
+        profile = await repository.createAiProfile({
+          name: displayName.startsWith("[CRM]") ? displayName : `[CRM] ${displayName}`.slice(0, 80),
+          kind: "openai",
+          baseUrl,
+          apiKeyCipher: encryption.encrypt(apiKey),
+          apiKeyMask: `****${apiKey.slice(-4)}`,
+          model,
+          ownerUserId
+        });
+      }
+      const updatedPreference = await repository.updateTranslationPreference({ providerId: profile.id }, ownerUserId);
+      realtime.publishToOwner("translation.preference.changed", ownerUserId, updatedPreference);
+      await repository.audit("ai.provider.synced_from_crm", "ai_provider", profile.id, "success", { model, reused: Boolean(existing) });
+      response.status(existing ? 200 : 201).json({ profile, preference: updatedPreference, reused: Boolean(existing) });
+    })
+  );
+  app.post(
     "/api/v1/ai/providers/:id/test",
     asyncRoute(async (request, response) => {
-      const result = await translation.testProvider(routeParam(request.params.id));
+      const profileId = routeParam(request.params.id);
+      const owned = await repository.getAiProfile(profileId, request.crmIdentity!.userId);
+      if (!owned) throw new DomainError("AI_PROVIDER_NOT_FOUND", 404, "AI Provider not found");
+      const result = await translation.testProvider(profileId, request.crmIdentity!.userId);
       response.status(result.ok ? 200 : 422).json(result);
     })
   );
@@ -1783,7 +1867,7 @@ export async function createAppRuntime(config: AppConfig): Promise<AppRuntime> {
           autoTranslate: false,
           providerId: null
         }, request.crmIdentity!.userId);
-        realtime.publish("translation.preference.changed", null, updatedPreference);
+        realtime.publishToOwner("translation.preference.changed", request.crmIdentity!.userId, updatedPreference);
       }
       if (!(await repository.deleteAiProfile(id, request.crmIdentity!.userId))) {
         throw new DomainError("AI_PROVIDER_NOT_FOUND", 404, "AI Provider not found");
@@ -2029,6 +2113,7 @@ export async function createAppRuntime(config: AppConfig): Promise<AppRuntime> {
           // 预热池的 CLI 进程同样是子进程：tsx watch 每次重启都会 fork 一批，
           // 不显式收掉就会越攒越多（每个几百 MB）。
           cliEngine.dispose();
+          await closeOutboundProxy();
           await database.close();
         }
       }

@@ -9,6 +9,7 @@ import { type Request } from "express";
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { canSeeOwner, hasIamPermission, publicUser, requireAuth } from "../auth.js";
+import { formatPhoneForStorage, normalizeInternationalPhone } from "../phone-normalization.js";
 import {
   applyLeadAssignment,
   assignableMembersFor,
@@ -427,6 +428,12 @@ export function registerLeadsRoutes(app: Express) {
     const previousStage = lead.stage;
     const { website, extraEmails, ...rest } = body;
     Object.assign(lead, rest);
+    if (body.phone !== undefined || (body.country !== undefined && lead.phone)) {
+      lead.phone = formatPhoneForStorage(lead.phone, lead.country);
+    }
+    if (body.whatsapp !== undefined || (body.country !== undefined && lead.whatsapp)) {
+      lead.whatsapp = formatPhoneForStorage(lead.whatsapp, lead.country);
+    }
     if (extraEmails !== undefined) {
       lead.extraEmails = normalizeContactEmailEntries(lead.email, extraEmails);
     } else if (body.email !== undefined && lead.extraEmails?.length) {
@@ -752,10 +759,13 @@ export function registerLeadsRoutes(app: Express) {
       return;
     }
     const now = new Date().toISOString();
+    const leadWhatsapp = normalizeInternationalPhone(lead.whatsapp || lead.phone, lead.country) || lead.whatsapp || "";
     let customer: Customer | undefined;
     if (body.customerMode === "existing") {
       customer = findWritableCustomer(req.user!, body.customerId, res) || undefined;
       if (!customer) return;
+      if (!customer.whatsapp && leadWhatsapp) customer.whatsapp = leadWhatsapp;
+      if (!customer.phone && lead.phone) customer.phone = lead.phone;
       const incomingFromLead = [
         ...(lead.email ? [{ email: lead.email, name: lead.contact || "", source: "线索转化" }] : []),
         ...(lead.extraEmails || [])
@@ -767,6 +777,9 @@ export function registerLeadsRoutes(app: Express) {
         company: lead.company,
         country: lead.country || "未知",
         contact: lead.contact || "待维护",
+        whatsapp: leadWhatsapp,
+        phone: lead.phone || "",
+        wechat: lead.wechat || "",
         ownerId: lead.ownerId,
         teamId: lead.teamId,
         stage: "询盘",
@@ -788,6 +801,36 @@ export function registerLeadsRoutes(app: Express) {
         defaultPaymentTerm: ""
       };
       store.customers.unshift(customer);
+    }
+
+    // 无缝迁移该线索在「即刻沟通」中的 WhatsApp 绑定与历史消息到客户名下
+    for (const message of store.whatsappMessages) {
+      if ((message.entityType || "customer") === "lead" && message.customerId === lead.id) {
+        message.entityType = "customer";
+        message.customerId = customer.id;
+      }
+    }
+    const leadBindingIndex = store.whatsappBindings.findIndex(
+      (item) => (item.entityType || "customer") === "lead" && item.customerId === lead.id
+    );
+    if (leadBindingIndex >= 0) {
+      const leadBinding = store.whatsappBindings[leadBindingIndex]!;
+      const existingCustomerBinding = store.whatsappBindings.find(
+        (item) => (item.entityType || "customer") === "customer" && item.customerId === customer!.id
+      );
+      if (existingCustomerBinding) {
+        existingCustomerBinding.unreadCount = (existingCustomerBinding.unreadCount || 0) + (leadBinding.unreadCount || 0);
+        if (leadBinding.lastMessageAt && (!existingCustomerBinding.lastMessageAt || leadBinding.lastMessageAt > existingCustomerBinding.lastMessageAt)) {
+          existingCustomerBinding.lastMessageAt = leadBinding.lastMessageAt;
+        }
+        if (!existingCustomerBinding.phoneNumber && leadBinding.phoneNumber) {
+          existingCustomerBinding.phoneNumber = leadBinding.phoneNumber;
+        }
+        store.whatsappBindings.splice(leadBindingIndex, 1);
+      } else {
+        leadBinding.entityType = "customer";
+        leadBinding.customerId = customer.id;
+      }
     }
 
     let deal: Deal | undefined;

@@ -54,6 +54,7 @@ export interface AppState {
   whatsappBinding: WhatsAppBinding | null;
   whatsappModes: WhatsAppModes | null;
   selectedWaCustomerId: string | null;
+  selectedWaEntityType: "customer" | "lead";
   waThreadSearch: string;
   todos: Todo[];
   deals: Deal[];

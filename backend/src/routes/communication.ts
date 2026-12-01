@@ -14,7 +14,7 @@ import { canSeeOwner, hasIamPermission, publicUser, requireAuth, signToken } fro
 import { callAiModel } from "../ai-model-runtime.js";
 import { followupPreviewPayloadSchema, followupSyncPayloadSchema, previewWhatsappFollowupSync, runWhatsappFollowupSync } from "../whatsapp-followup-sync.js";
 import { createAgentPlan } from "../ai-agent.js";
-import { type Customer, type SessionUser, type WecomCommandEndpoint, type WecomMemberBinding } from "../types.js";
+import { type Customer, type Lead, type SessionUser, type WecomCommandEndpoint, type WecomMemberBinding } from "../types.js";
 import { getExchangeRepository } from "../exchange/exchange-repository.js";
 import { getIntegrationRepository } from "../integrations/integration-runtime.js";
 import { decryptIntegrationValue, encryptIntegrationValue } from "../integrations/integration-credential-vault.js";
@@ -23,7 +23,9 @@ import { type CrmStore, getStore } from "../store.js";
 import { isPublicCustomer } from "../customer-public-pool.js";
 import { assertCrmOutreachEligible } from "../prospect-outreach-eligibility.js";
 import { twilioManager, whatsappWebManager } from "../whatsapp-service.js";
-import { asyncRoute, createLeadFromSource, getAiConfig, ownedCustomersFor, sendProspectQualificationError, twilioWebhookUrl } from "../server-core.js";
+import { normalizeInternationalPhone } from "../phone-normalization.js";
+import { PROSPECT_LEAD_CONVERSION_CONTRACT, PROSPECT_LEAD_SOURCE_CHANNEL } from "../prospect-lead-conversion.js";
+import { asyncRoute, companyProfileForTeam, createLeadFromSource, customerWithPipeline, developmentEmailResearchInput, getAiConfig, latestBackgroundResearch, ownedCustomersFor, sendProspectQualificationError, twilioWebhookUrl } from "../server-core.js";
 
 const weComCallbackLimiter = rateLimit({
   windowMs: 60_000,
@@ -219,11 +221,68 @@ function canManageWhatsAppBinding(user: SessionUser, customer: Customer) {
   return customer.ownerId === user.id;
 }
 
+type WhatsAppEntityType = "customer" | "lead";
+
+function findWhatsAppLead(user: SessionUser, leadId: string): Lead | null {
+  const store = getStore();
+  const lead = store.leads.find((item) => item.id === leadId && !item.deletedAt);
+  if (!lead || !canSeeOwner(user, lead.ownerId, lead.teamId)) return null;
+  return lead;
+}
+
+function findWhatsAppEntity(user: SessionUser, entityType: WhatsAppEntityType, entityId: string): {
+  entityType: WhatsAppEntityType;
+  entityId: string;
+  customer?: Customer;
+  lead?: Lead;
+  company: string;
+  country: string;
+  contact: string;
+  phoneNumber: string;
+  canManage: boolean;
+} | null {
+  if (entityType === "lead") {
+    const lead = findWhatsAppLead(user, entityId);
+    if (!lead) return null;
+    return {
+      entityType: "lead",
+      entityId: lead.id,
+      lead,
+      company: lead.company,
+      country: lead.country || "",
+      contact: lead.contact || "",
+      phoneNumber: normalizeInternationalPhone(lead.whatsapp || lead.phone, lead.country),
+      canManage: lead.ownerId === user.id
+    };
+  }
+  const customer = findWhatsAppCustomer(user, entityId);
+  if (!customer) return null;
+  return {
+    entityType: "customer",
+    entityId: customer.id,
+    customer,
+    company: customer.company,
+    country: customer.country || "",
+    contact: customer.contact || "",
+    phoneNumber: normalizeInternationalPhone(customer.whatsapp || customer.phone, customer.country),
+    canManage: canManageWhatsAppBinding(user, customer)
+  };
+}
+
+function bindingMatchesEntity(
+  binding: { customerId: string; entityType?: WhatsAppEntityType },
+  entityType: WhatsAppEntityType,
+  entityId: string
+) {
+  return (binding.entityType || "customer") === entityType && binding.customerId === entityId;
+}
+
 function publicWhatsAppBinding(binding: ReturnType<typeof getStore>["whatsappBindings"][number] | null) {
   if (!binding) return null;
   return {
     id: binding.id,
     customerId: binding.customerId,
+    entityType: (binding.entityType || "customer") as WhatsAppEntityType,
     phoneNumber: binding.phoneNumber,
     waProfileName: binding.waProfileName,
     lastMessageAt: binding.lastMessageAt,
@@ -278,6 +337,10 @@ const webScanEnabled = process.env.NODE_ENV !== "production" && process.env.WHAT
  */
 const WHATSAPP_EXCHANGE_ENDPOINT_NAME = "WhatsApp 插件（自动登记）";
 
+function whatsappPluginBaseUrl() {
+  return (process.env.WHATSAPP_PLUGIN_INTERNAL_URL || process.env.WHATSAPP_PLUGIN_BASE_URL || "http://127.0.0.1:3100").replace(/\/+$/u, "");
+}
+
 async function ensureWhatsappExchangeEndpoint(teamId: string, ownerId: string) {
   const repository = getExchangeRepository();
   if (!repository) return null;
@@ -288,7 +351,7 @@ async function ensureWhatsappExchangeEndpoint(teamId: string, ownerId: string) {
     ownerId,
     name: WHATSAPP_EXCHANGE_ENDPOINT_NAME,
     direction: "both",
-    baseUrl: process.env.WHATSAPP_PLUGIN_BASE_URL || "http://127.0.0.1:3100",
+    baseUrl: whatsappPluginBaseUrl(),
     authType: "bearer",
     authName: "",
     authSecret: "",
@@ -583,90 +646,88 @@ export function registerCommunicationRoutes(app: Express) {
     }
   });
 
-  // 聊天中心:所有有绑定/消息的客户会话概览
-  app.get("/api/whatsapp/threads", requireAuth, (req, res) => {
-    const store = getStore();
-    const scopedCustomerIds = new Set(
-      getStore().customers.filter((c) => !isPublicCustomer(c) && c.ownerId === req.user!.id).map((c) => c.id)
-    );
-    const threads = store.customers
-      .filter((c) => scopedCustomerIds.has(c.id))
-      .map((customer) => {
-        const binding = store.whatsappBindings.find((b) => b.customerId === customer.id);
-        const messages = store.whatsappMessages.filter((m) => m.customerId === customer.id);
-        const last = messages[messages.length - 1];
-        if (!binding && messages.length === 0) return null;
-        return {
-          customerId: customer.id,
-          company: customer.company,
-          country: customer.country,
-          contact: customer.contact,
-          phoneNumber: binding?.phoneNumber || "",
-          waProfileName: binding?.waProfileName || "",
-          unreadCount: binding?.unreadCount || 0,
-          lastMessage: last ? (last.content || "") : "",
-          lastMessageAt: last ? last.createdAt : (binding?.lastMessageAt || ""),
-          messageCount: messages.length,
-          bindingMode: binding?.bindingMode || "manual",
-          connectionStatus: binding?.connectionStatus || "disconnected",
-          canManage: canManageWhatsAppBinding(req.user!, customer)
-        };
-      })
-      .filter(Boolean)
-      .sort((a, b) => (String((b as any).lastMessageAt) < String((a as any).lastMessageAt) ? -1 : 1));
-    res.json({ threads });
-  });
-
-  // 某客户的对话记录 + 绑定信息
-  app.get("/api/whatsapp/customers/:customerId/messages", requireAuth, (req, res) => {
-    const customer = findWhatsAppCustomer(req.user!, req.params.customerId);
-    if (!customer) {
-      res.status(404).json({ message: "客户不存在或无权访问" });
+  /**
+   * 仅供内部 whatsapp-plugin 服务同步 CRM 当前已启用的 AI 模型配置（浏览器无法直接调用，绝不向前端暴露明文 API Key）。
+   */
+  app.get("/api/whatsapp/internal/ai-config", requireAuth, (req, res) => {
+    if (req.internalService !== "whatsapp-plugin") {
+      res.status(403).json({ message: "仅允许内部通信服务调用该接口" });
       return;
     }
-    const store = getStore();
-    const binding = store.whatsappBindings.find((b) => b.customerId === customer.id) || null;
-    const messages = store.whatsappMessages
-      .filter((m) => m.customerId === customer.id)
-      .sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1));
+    const config = getAiConfig(req.user!);
+    if (!config || !config.enabled || !config.apiKey || !config.baseUrl || !config.model) {
+      res.status(404).json({ message: "CRM 中尚未配置并启用可用的 AI 模型，请先在系统设置中配置" });
+      return;
+    }
     res.json({
+      name: config.name || `${config.provider || "CRM"} · ${config.model}`,
+      baseUrl: config.baseUrl,
+      model: config.model,
+      apiKey: config.apiKey
+    });
+  });
+
+  const buildEntityMessagesResponse = (entity: NonNullable<ReturnType<typeof findWhatsAppEntity>>) => {
+    const store = getStore();
+    const binding = store.whatsappBindings.find((b) => bindingMatchesEntity(b, entity.entityType, entity.entityId)) || null;
+    const messages = store.whatsappMessages
+      .filter((m) => bindingMatchesEntity(m, entity.entityType, entity.entityId))
+      .sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1));
+    return {
       binding: publicWhatsAppBinding(binding),
       messages,
-      canManage: canManageWhatsAppBinding(req.user!, customer),
-      customer: { id: customer.id, company: customer.company, country: customer.country, contact: customer.contact }
-    });
-  });
+      canManage: entity.canManage,
+      entityType: entity.entityType,
+      customer: {
+        id: entity.entityId,
+        entityType: entity.entityType,
+        company: entity.company,
+        country: entity.country,
+        contact: entity.contact,
+        phoneNumber: entity.phoneNumber
+      }
+    };
+  };
 
-  // 绑定/更新 WhatsApp 手机号
-  app.post("/api/whatsapp/customers/:customerId/binding", requireAuth, asyncRoute(async (req, res) => {
-    const customer = findWhatsAppCustomer(req.user!, req.params.customerId);
-    if (!customer) {
-      res.status(404).json({ message: "客户不存在或无权访问" });
+  const handleBindWhatsAppEntity = async (
+    req: express.Request,
+    res: express.Response,
+    entityType: WhatsAppEntityType,
+    entityId: string
+  ) => {
+    const entity = findWhatsAppEntity(req.user!, entityType, entityId);
+    if (!entity) {
+      res.status(404).json({ message: entityType === "lead" ? "线索不存在或无权访问" : "客户不存在或无权访问" });
       return;
     }
-    if (!canManageWhatsAppBinding(req.user!, customer)) {
-      res.status(403).json({ message: "只有客户负责人可以修改 WhatsApp 绑定" });
+    if (!entity.canManage) {
+      res.status(403).json({ message: entityType === "lead" ? "只有线索负责人可以修改 WhatsApp 绑定" : "只有客户负责人可以修改 WhatsApp 绑定" });
       return;
     }
-    const schema = z.object({
-      phoneNumber: z.string().trim().regex(/^\+[1-9]\d{6,14}$/, "请输入包含国家码的 E.164 号码"),
+    const rawBody = z.object({
+      phoneNumber: z.string().trim().min(1, "请输入 WhatsApp 号码"),
       waProfileName: z.string().optional().default("")
-    });
-    const body = schema.parse(req.body);
+    }).parse(req.body);
+    const normalizedPhone = normalizeInternationalPhone(rawBody.phoneNumber, entity.country);
+    if (!/^\+[1-9]\d{6,14}$/u.test(normalizedPhone)) {
+      res.status(400).json({ message: "请输入包含国家码的 E.164 号码" });
+      return;
+    }
     const store = getStore();
     const now = new Date().toISOString();
-    let binding = store.whatsappBindings.find((b) => b.customerId === customer.id);
+    let binding = store.whatsappBindings.find((b) => bindingMatchesEntity(b, entityType, entityId));
     if (binding) {
-      binding.phoneNumber = body.phoneNumber;
-      binding.waProfileName = body.waProfileName || binding.waProfileName;
+      binding.phoneNumber = normalizedPhone;
+      binding.waProfileName = rawBody.waProfileName || binding.waProfileName;
       binding.bindingMode = "manual";
       binding.connectionStatus = "disconnected";
     } else {
       binding = {
-        id: `wab_${Date.now()}`,
-        customerId: customer.id,
-        phoneNumber: body.phoneNumber,
-        waProfileName: body.waProfileName || "",
+        id: `wab_${Date.now()}_${randomUUID().slice(0, 6)}`,
+        customerId: entityId,
+        entityType,
+        phoneNumber: normalizedPhone,
+        waProfileName: rawBody.waProfileName || "",
         lastMessageAt: "",
         unreadCount: 0,
         createdAt: now,
@@ -675,43 +736,50 @@ export function registerCommunicationRoutes(app: Express) {
       };
       store.whatsappBindings.push(binding);
     }
-    customer.whatsapp = body.phoneNumber;
+    if (entity.customer) entity.customer.whatsapp = normalizedPhone;
+    if (entity.lead) {
+      entity.lead.whatsapp = normalizedPhone;
+      entity.lead.lastActivityAt = "刚刚";
+    }
     await store.persist();
     res.json({ binding: publicWhatsAppBinding(binding) });
-  }));
+  };
 
-  // 手动录入一条对话(收/发),非中文自动翻译
-  app.post("/api/whatsapp/customers/:customerId/messages", requireAuth, asyncRoute(async (req, res) => {
-    const customer = findWhatsAppCustomer(req.user!, req.params.customerId);
-    if (!customer) {
-      res.status(404).json({ message: "客户不存在或无权访问" });
+  const handlePostWhatsAppEntityMessage = async (
+    req: express.Request,
+    res: express.Response,
+    entityType: WhatsAppEntityType,
+    entityId: string
+  ) => {
+    const entity = findWhatsAppEntity(req.user!, entityType, entityId);
+    if (!entity) {
+      res.status(404).json({ message: entityType === "lead" ? "线索不存在或无权访问" : "客户不存在或无权访问" });
       return;
     }
-    if (!canManageWhatsAppBinding(req.user!, customer)) {
-      res.status(403).json({ message: "只有客户负责人可以发起 WhatsApp 绑定" });
+    if (!entity.canManage) {
+      res.status(403).json({ message: entityType === "lead" ? "只有线索负责人可以记录 WhatsApp 消息" : "只有客户负责人可以发起 WhatsApp 绑定" });
       return;
     }
-    const schema = z.object({
+    const body = z.object({
       direction: z.enum(["inbound", "outbound"]),
       content: z.string().min(1).max(4000),
       mediaUrl: z.string().optional().default("")
-    });
-    const body = schema.parse(req.body);
+    }).parse(req.body);
     const store = getStore();
     const now = new Date().toISOString();
-    const binding = store.whatsappBindings.find((b) => b.customerId === customer.id);
+    const binding = store.whatsappBindings.find((b) => bindingMatchesEntity(b, entityType, entityId));
     let status = body.direction === "outbound" ? "recorded" : "read";
-    let deliveryMode: "manual" | "web-scan" | "twilio-api" = binding?.bindingMode || "manual";
+    const deliveryMode: "manual" | "web-scan" | "twilio-api" = binding?.bindingMode || "manual";
     let delivered = deliveryMode === "manual";
 
-    if (body.direction === "outbound" && deliveryMode !== "manual") {
+    if (body.direction === "outbound" && deliveryMode !== "manual" && entity.customer) {
       try {
         await store.reloadProspectQualificationTeam?.(req.user!.teamId);
         assertCrmOutreachEligible(store, {
-          target: { entityType: "customer", entity: customer },
+          target: { entityType: "customer", entity: entity.customer },
           actorId: req.user!.id,
           channel: "whatsapp",
-          recipient: binding?.phoneNumber || customer.whatsapp || ""
+          recipient: binding?.phoneNumber || entity.customer.whatsapp || ""
         });
       } catch (error) {
         if (sendProspectQualificationError(res, error)) return;
@@ -739,8 +807,9 @@ export function registerCommunicationRoutes(app: Express) {
 
     const contentTranslated = await translateToChinese(req.user!, body.content);
     const message = {
-      id: `wam_${Date.now()}`,
-      customerId: customer.id,
+      id: `wam_${Date.now()}_${randomUUID().slice(0, 6)}`,
+      customerId: entityId,
+      entityType,
       direction: body.direction,
       content: body.content,
       contentTranslated,
@@ -750,24 +819,458 @@ export function registerCommunicationRoutes(app: Express) {
       createdAt: now
     };
     store.whatsappMessages.push(message);
-    // 同步绑定的最近时间
     if (binding) binding.lastMessageAt = now;
+    if (entity.lead) entity.lead.lastActivityAt = "刚刚";
     await store.persist();
     res.json({ message, delivery: { mode: deliveryMode, delivered } });
-  }));
+  };
 
-  app.post("/api/whatsapp/customers/:customerId/read", requireAuth, asyncRoute(async (req, res) => {
-    const customer = findWhatsAppCustomer(req.user!, req.params.customerId);
-    if (!customer) {
-      res.status(404).json({ message: "客户不存在或无权访问" });
+  const handleMarkWhatsAppEntityRead = async (
+    req: express.Request,
+    res: express.Response,
+    entityType: WhatsAppEntityType,
+    entityId: string
+  ) => {
+    const entity = findWhatsAppEntity(req.user!, entityType, entityId);
+    if (!entity) {
+      res.status(404).json({ message: entityType === "lead" ? "线索不存在或无权访问" : "客户不存在或无权访问" });
       return;
     }
-    const binding = getStore().whatsappBindings.find((item) => item.customerId === customer.id);
+    const binding = getStore().whatsappBindings.find((item) => bindingMatchesEntity(item, entityType, entityId));
     if (binding?.unreadCount) {
       binding.unreadCount = 0;
       await getStore().persist();
     }
     res.json({ ok: true });
+  };
+
+  // 聊天中心:所有有绑定/消息的客户与线索会话概览
+  app.get("/api/whatsapp/threads", requireAuth, (req, res) => {
+    const store = getStore();
+    const threads: Array<Record<string, unknown>> = [];
+
+    for (const customer of store.customers) {
+      if (isPublicCustomer(customer) || customer.ownerId !== req.user!.id) continue;
+      const binding = store.whatsappBindings.find((b) => bindingMatchesEntity(b, "customer", customer.id));
+      const messages = store.whatsappMessages.filter((m) => bindingMatchesEntity(m, "customer", customer.id));
+      const last = messages[messages.length - 1];
+      if (!binding && messages.length === 0) continue;
+      threads.push({
+        customerId: customer.id,
+        entityType: "customer",
+        entityId: customer.id,
+        company: customer.company,
+        country: customer.country,
+        contact: customer.contact,
+        phoneNumber: binding?.phoneNumber || normalizeInternationalPhone(customer.whatsapp || customer.phone, customer.country),
+        waProfileName: binding?.waProfileName || "",
+        unreadCount: binding?.unreadCount || 0,
+        lastMessage: last ? (last.content || "") : "",
+        lastMessageAt: last ? last.createdAt : (binding?.lastMessageAt || ""),
+        messageCount: messages.length,
+        bindingMode: binding?.bindingMode || "manual",
+        connectionStatus: binding?.connectionStatus || "disconnected",
+        canManage: canManageWhatsAppBinding(req.user!, customer)
+      });
+    }
+
+    for (const lead of store.leads) {
+      if (lead.deletedAt || lead.convertedCustomerId || lead.ownerId !== req.user!.id) continue;
+      const binding = store.whatsappBindings.find((b) => bindingMatchesEntity(b, "lead", lead.id));
+      const messages = store.whatsappMessages.filter((m) => bindingMatchesEntity(m, "lead", lead.id));
+      const last = messages[messages.length - 1];
+      if (!binding && messages.length === 0) continue;
+      threads.push({
+        customerId: lead.id,
+        entityType: "lead",
+        entityId: lead.id,
+        company: lead.company,
+        country: lead.country,
+        contact: lead.contact,
+        phoneNumber: binding?.phoneNumber || normalizeInternationalPhone(lead.whatsapp || lead.phone, lead.country),
+        waProfileName: binding?.waProfileName || "",
+        unreadCount: binding?.unreadCount || 0,
+        lastMessage: last ? (last.content || "") : "",
+        lastMessageAt: last ? last.createdAt : (binding?.lastMessageAt || ""),
+        messageCount: messages.length,
+        bindingMode: binding?.bindingMode || "manual",
+        connectionStatus: binding?.connectionStatus || "disconnected",
+        canManage: true
+      });
+    }
+
+    threads.sort((a, b) => (String(b.lastMessageAt) < String(a.lastMessageAt) ? -1 : 1));
+    res.json({ threads });
+  });
+
+  // 统一读取即刻沟通右侧栏所需的当前会话关联 CRM 上下文（客户或线索，绝不混入无关数据）
+  app.get("/api/whatsapp/crm-context", requireAuth, asyncRoute(async (req, res) => {
+    const store = getStore();
+    const rawPhone = String(req.query.phone || "").trim();
+    const crmContactId = String(req.query.crmContactId || "").trim();
+    const digitsOnly = (value?: string) => String(value || "").replace(/\D/gu, "").replace(/^0+/u, "");
+    const targetNormalized = normalizeInternationalPhone(rawPhone);
+    const targetDigits = digitsOnly(targetNormalized || rawPhone);
+    const phoneMatches = (candidatePhone?: string, candidateCountry?: string) => {
+      if (!targetDigits || targetDigits.length < 7) return false;
+      const normalizedCandidate = normalizeInternationalPhone(candidatePhone, candidateCountry);
+      const candidateDigits = digitsOnly(normalizedCandidate || candidatePhone);
+      if (!candidateDigits || candidateDigits.length < 7) return false;
+      return candidateDigits === targetDigits;
+    };
+    const ownerNameOf = (userId?: string) => store.users.find((u) => u.id === userId)?.name || "";
+    const summarizeResearch = (record: Awaited<ReturnType<typeof latestBackgroundResearch>>) => record
+      ? {
+          score: record.score,
+          verdict: record.verdict,
+          summary: record.summary,
+          completedAt: record.createdAt
+        }
+      : null;
+    const resolveLeadConversion = (lead: Lead) => {
+      const sources = store.leadSourceEvents.filter((source) =>
+        source.leadId === lead.id && source.teamId === lead.teamId
+        && source.channel === PROSPECT_LEAD_SOURCE_CHANNEL
+      );
+      const prospect = store.tenantProspects.find((item) =>
+        item.teamId === lead.teamId && item.leadId === lead.id
+        && sources.some((source) => source.externalId === item.id)
+      );
+      if (prospect) return { mode: "prospect" as const, prospectId: prospect.id };
+      if (lead.sourceChannel !== PROSPECT_LEAD_SOURCE_CHANNEL && !sources.length) {
+        return { mode: "lead" as const };
+      }
+      const isDirectCandidate = sources.length > 0 && sources.every((source) => {
+        try {
+          const payload = JSON.parse(source.rawPayload) as { candidateId?: string; contract?: string } | null;
+          return Boolean(source.externalId && payload?.candidateId === source.externalId
+            && payload.contract !== PROSPECT_LEAD_CONVERSION_CONTRACT
+            && store.websiteOpportunities.some((candidate) =>
+              candidate.id === source.externalId && candidate.leadId === lead.id
+              && candidate.teamId === lead.teamId && candidate.ownerId === source.ownerId
+            ));
+        } catch {
+          return false;
+        }
+      });
+      return isDirectCandidate ? { mode: "lead" as const } : { mode: "unresolved" as const };
+    };
+
+    const visibleCustomers = store.customers.filter((item) =>
+      canSeeOwner(req.user!, item.ownerId, item.teamId) && !isPublicCustomer(item)
+    );
+    const visibleLeads = store.leads.filter((item) =>
+      !item.deletedAt && canSeeOwner(req.user!, item.ownerId, item.teamId)
+    );
+
+    let matchedCustomer: Customer | undefined = crmContactId
+      ? visibleCustomers.find((item) => item.id === crmContactId)
+      : undefined;
+    if (!matchedCustomer && targetDigits) {
+      const customerBinding = store.whatsappBindings.find((b) =>
+        b.entityType !== "lead" && phoneMatches(b.phoneNumber)
+        && visibleCustomers.some((item) => item.id === b.customerId)
+      );
+      if (customerBinding) {
+        matchedCustomer = visibleCustomers.find((item) => item.id === customerBinding.customerId);
+      }
+    }
+    if (!matchedCustomer && targetDigits) {
+      matchedCustomer = visibleCustomers.find((item) =>
+        phoneMatches(item.whatsapp, item.country) || phoneMatches(item.phone, item.country)
+      );
+    }
+
+    let matchedLead: Lead | undefined;
+    if (!matchedCustomer) {
+      matchedLead = crmContactId ? visibleLeads.find((item) => item.id === crmContactId) : undefined;
+      if (!matchedLead && targetDigits) {
+        const leadBinding = store.whatsappBindings.find((b) =>
+          b.entityType === "lead" && phoneMatches(b.phoneNumber)
+          && visibleLeads.some((item) => item.id === b.customerId)
+        );
+        if (leadBinding) {
+          matchedLead = visibleLeads.find((item) => item.id === leadBinding.customerId);
+        }
+      }
+      if (!matchedLead && targetDigits) {
+        matchedLead = visibleLeads.find((item) =>
+          phoneMatches(item.whatsapp, item.country) || phoneMatches(item.phone, item.country)
+        );
+      }
+      if (matchedLead?.convertedCustomerId) {
+        const converted = visibleCustomers.find((item) => item.id === matchedLead!.convertedCustomerId);
+        if (converted) {
+          matchedCustomer = converted;
+          matchedLead = undefined;
+        }
+      }
+    }
+
+    if (matchedCustomer) {
+      const customerView = customerWithPipeline(matchedCustomer, req.user!);
+      const activities = store.customerActivities
+        .filter((item) => item.customerId === matchedCustomer!.id)
+        .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
+        .slice(0, 8)
+        .map((item) => ({
+          id: item.id,
+          type: item.type,
+          content: item.content,
+          nextReminder: item.nextReminder || "",
+          operatorName: ownerNameOf(item.operatorId),
+          createdAt: item.createdAt
+        }));
+      const todos = store.todos
+        .filter((item) => !item.done && item.customerId === matchedCustomer!.id && canSeeOwner(req.user!, item.ownerId, item.teamId))
+        .sort((left, right) => left.dueAt.localeCompare(right.dueAt))
+        .slice(0, 5);
+      const research = summarizeResearch(await latestBackgroundResearch(req.user!, "customer", matchedCustomer.id));
+      res.json({
+        entityType: "customer",
+        customer: customerView,
+        lead: null,
+        research,
+        activities,
+        todos
+      });
+      return;
+    }
+
+    if (matchedLead) {
+      const activities = store.leadActivities
+        .filter((item) => item.leadId === matchedLead!.id)
+        .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
+        .slice(0, 8)
+        .map((item) => ({
+          id: item.id,
+          type: item.type,
+          content: item.content,
+          nextReminder: item.nextFollowAt || "",
+          operatorName: ownerNameOf(item.operatorId),
+          createdAt: item.createdAt
+        }));
+      const todos = store.todos
+        .filter((item) => !item.done && item.leadId === matchedLead!.id && canSeeOwner(req.user!, item.ownerId, item.teamId))
+        .sort((left, right) => left.dueAt.localeCompare(right.dueAt))
+        .slice(0, 5);
+      const research = summarizeResearch(await latestBackgroundResearch(req.user!, "lead", matchedLead.id));
+      res.json({
+        entityType: "lead",
+        customer: null,
+        lead: {
+          id: matchedLead.id,
+          company: matchedLead.company,
+          contact: matchedLead.contact,
+          country: matchedLead.country,
+          email: matchedLead.email,
+          phone: matchedLead.phone,
+          whatsapp: matchedLead.whatsapp || "",
+          sourceUrl: matchedLead.sourceUrl || "",
+          stage: matchedLead.stage,
+          intent: matchedLead.intent,
+          status: matchedLead.status,
+          nextFollowAt: matchedLead.nextFollowAt || "",
+          ownerName: ownerNameOf(matchedLead.ownerId),
+          remark: matchedLead.remark || "",
+          convertedCustomerId: matchedLead.convertedCustomerId || "",
+          conversion: resolveLeadConversion(matchedLead)
+        },
+        research,
+        activities,
+        todos
+      });
+      return;
+    }
+
+    res.json({
+      entityType: null,
+      customer: null,
+      lead: null,
+      research: null,
+      activities: [],
+      todos: []
+    });
+  }));
+
+  // 某客户的对话记录 + 绑定信息
+  app.get("/api/whatsapp/customers/:customerId/messages", requireAuth, (req, res) => {
+    const entity = findWhatsAppEntity(req.user!, "customer", req.params.customerId);
+    if (!entity) {
+      res.status(404).json({ message: "客户不存在或无权访问" });
+      return;
+    }
+    res.json(buildEntityMessagesResponse(entity));
+  });
+
+  // 绑定/更新 WhatsApp 手机号
+  app.post("/api/whatsapp/customers/:customerId/binding", requireAuth, asyncRoute(async (req, res) => {
+    await handleBindWhatsAppEntity(req, res, "customer", req.params.customerId);
+  }));
+
+  // 手动录入一条对话(收/发),非中文自动翻译
+  app.post("/api/whatsapp/customers/:customerId/messages", requireAuth, asyncRoute(async (req, res) => {
+    await handlePostWhatsAppEntityMessage(req, res, "customer", req.params.customerId);
+  }));
+
+  app.post("/api/whatsapp/customers/:customerId/read", requireAuth, asyncRoute(async (req, res) => {
+    await handleMarkWhatsAppEntityRead(req, res, "customer", req.params.customerId);
+  }));
+
+  // 通用实体（customer / lead）WhatsApp 接口
+  app.get("/api/whatsapp/entities/:entityType/:entityId/messages", requireAuth, (req, res) => {
+    const entityType = z.enum(["customer", "lead"]).parse(req.params.entityType);
+    const entity = findWhatsAppEntity(req.user!, entityType, req.params.entityId);
+    if (!entity) {
+      res.status(404).json({ message: entityType === "lead" ? "线索不存在或无权访问" : "客户不存在或无权访问" });
+      return;
+    }
+    res.json(buildEntityMessagesResponse(entity));
+  });
+
+  app.post("/api/whatsapp/entities/:entityType/:entityId/binding", requireAuth, asyncRoute(async (req, res) => {
+    const entityType = z.enum(["customer", "lead"]).parse(req.params.entityType);
+    await handleBindWhatsAppEntity(req, res, entityType, req.params.entityId);
+  }));
+
+  app.post("/api/whatsapp/entities/:entityType/:entityId/messages", requireAuth, asyncRoute(async (req, res) => {
+    const entityType = z.enum(["customer", "lead"]).parse(req.params.entityType);
+    await handlePostWhatsAppEntityMessage(req, res, entityType, req.params.entityId);
+  }));
+
+  app.post("/api/whatsapp/entities/:entityType/:entityId/read", requireAuth, asyncRoute(async (req, res) => {
+    const entityType = z.enum(["customer", "lead"]).parse(req.params.entityType);
+    await handleMarkWhatsAppEntityRead(req, res, entityType, req.params.entityId);
+  }));
+
+  // 一键生成 WhatsApp 破冰话术（2~3 句简短口语化英文，突出本人+公司及匹配卖点）
+  const cleanPersonalName = (raw?: string) =>
+    String(raw || "").trim().replace(/_+/gu, " ").replace(/\s+/gu, " ").trim();
+  const isSameAsCompany = (candidate: string, company: string) => {
+    const a = candidate.toLowerCase().replace(/[\s_\-.]+/gu, "");
+    const b = company.toLowerCase().replace(/[\s_\-.]+/gu, "");
+    if (!a || !b) return false;
+    return a === b || (b.length >= 4 && a.includes(b));
+  };
+  const isGenericName = (name: string) =>
+    /^(?:admin|super\s*admin|goodjob\s*admin.*|sales\s*team|team|support|info|user|test)$/iu.test(name.trim());
+  const resolveWhatsAppSenderName = (user: { name?: string; emailSenderName?: string }, companyName: string) => {
+    const userName = cleanPersonalName(user.name);
+    if (userName && !isSameAsCompany(userName, companyName) && !isGenericName(userName)) return userName;
+    const senderAlias = cleanPersonalName(user.emailSenderName);
+    if (senderAlias && !isSameAsCompany(senderAlias, companyName) && !isGenericName(senderAlias)) return senderAlias;
+    if (userName && !isSameAsCompany(userName, companyName)) return userName;
+    return "Sales Team";
+  };
+  const resolveWhatsAppGreeting = (contact?: string) => {
+    const raw = String(contact || "").trim();
+    if (!raw || /^(?:general|enquir|inquir|info|sales|support|office|contact|admin|reception|unknown|待维护|未维护|未知)/iu.test(raw)) {
+      return "Hi there,";
+    }
+    const first = raw.split(/[\s·,/]+/u)[0]?.trim() || "";
+    if (!first || /^(?:general|enquir|inquir|info|sales|support|office|contact|admin|reception|unknown|待维护|未维护|未知)$/iu.test(first)) {
+      return "Hi there,";
+    }
+    return `Hi ${first},`;
+  };
+  const compactProductSummary = (raw?: string) => {
+    const cleaned = String(raw || "")
+      .trim()
+      .replace(/^(?:supplies|we supply|specialize in|we specialize in)\s+/iu, "")
+      .trim();
+    if (!cleaned) return "industrial products";
+    const clause = cleaned.split(/[.;，。]|\bacross\b|\bwith\b|\bfor\b/iu)[0]?.trim() || cleaned;
+    if (clause.length <= 55) return clause.replace(/[,;:\s]+$/u, "") || "industrial products";
+    return `${clause.slice(0, 52).replace(/\s+\S*$/u, "").trim() || clause.slice(0, 52)}`.trim();
+  };
+
+  app.post("/api/whatsapp/entities/:entityType/:entityId/icebreaker", requireAuth, asyncRoute(async (req, res) => {
+    const entityType = z.enum(["customer", "lead"]).parse(req.params.entityType);
+    const entity = findWhatsAppEntity(req.user!, entityType, req.params.entityId);
+    if (!entity) {
+      res.status(404).json({ message: entityType === "lead" ? "线索不存在或无权访问" : "客户不存在或无权访问" });
+      return;
+    }
+    const rawPhone = entity.lead ? (entity.lead.whatsapp || entity.lead.phone) : (entity.customer?.whatsapp || entity.customer?.phone || "");
+    const normalizedPhone = normalizeInternationalPhone(rawPhone, entity.country);
+    const inferredFromCountry = Boolean(
+      rawPhone
+      && normalizedPhone
+      && !String(rawPhone).trim().startsWith("+")
+      && !String(rawPhone).replace(/\D/gu, "").startsWith("00")
+    );
+    const profile = companyProfileForTeam(req.user!.teamId);
+    const researchRecord = await latestBackgroundResearch(req.user!, entityType, entity.entityId);
+    const research = developmentEmailResearchInput(researchRecord);
+    const researchUsed = Boolean(research && (research.summary || research.facts.length || research.opportunities.length || research.talkTracks.length));
+    const companyName = profile.companyName || "our company";
+    const senderName = resolveWhatsAppSenderName(req.user!, companyName);
+    const productSummary = profile.productSummary || "industrial products";
+    const shortProduct = compactProductSummary(productSummary);
+    const greeting = resolveWhatsAppGreeting(entity.contact);
+
+    const buildFallbackIcebreaker = () => {
+      const rawHook = research?.opportunities?.[0]
+        || research?.talkTracks?.[0]
+        || (entity.lead?.remark ? entity.lead.remark : "");
+      const cleanHook = rawHook && !/[一-鿿]/u.test(rawHook)
+        ? rawHook.trim().replace(/[.。]+$/u, "").slice(0, 60).trim()
+        : "";
+      const line1 = `${greeting} I'm ${senderName} from ${companyName}.`;
+      const line2 = cleanHook && cleanHook.length <= 45
+        ? `We supply ${shortProduct} suited to ${cleanHook}.`
+        : `We supply ${shortProduct} tailored to ${entity.company ? `${entity.company}'s` : "your"} needs.`;
+      const line3 = "Could I share a quick spec sheet or sample?";
+      return `${line1} ${line2} ${line3}`.replace(/\s+/gu, " ").trim();
+    };
+
+    let message = "";
+    let engine = researchUsed ? "通用破冰模板（含背调摘要）" : "通用破冰模板";
+    const config = getAiConfig(req.user!, "emailDraft") || getAiConfig(req.user!);
+    if (config?.enabled && config.apiKey) {
+      const prompt = [
+        "Write one short, natural B2B WhatsApp icebreaker message in English (2 to 3 very short conversational sentences, strictly 25 to 40 words total).",
+        "Rules:",
+        `- Sentence 1 MUST start naturally with the sender's personal name and company, e.g. "${greeting} I'm ${senderName} from ${companyName}." NEVER use the company name as the sender's personal name, and NEVER use stiff phrasing like "reaching out from".`,
+        "- Sentence 2 MUST combine one brief 3–6 word reference to the recipient's actual business/application (e.g. 'Saw your architectural aluminum coating work —') with ONLY the SINGLE most relevant product/resin system + 1 supporting strength (e.g. custom color matching or certification) from sender.products.",
+        "- Strictly FORBID mentioning a second unrelated resin/product line just to fill space, and strictly FORBID mentioning example applications from sender.products (such as aluminum wheels, furniture, home appliances, agricultural equipment) unless the recipient actually makes them. Avoid brochure ad-copy like 'gives high-end exterior finishes'.",
+        "- Sentence 3 MUST be one natural, idiomatic, low-friction WhatsApp question tailored to recipient.contact: if the contact title indicates purchasing/owner/GM/decision-maker, lightly offer a quick spec sheet or sample; otherwise ask if they handle coating suppliers (e.g. 'Are you the right person for powder coating suppliers?'). Never write awkward phrases like 'sourcing for coating specs'.",
+        "- Plain text only. NO email subject line, NO 'Dear', NO 'Best regards' sign-off, NO Chinese characters, NO placeholders like [Company].",
+        JSON.stringify({
+          greeting,
+          sender: { name: senderName, company: companyName, products: productSummary },
+          recipient: {
+            company: entity.company,
+            contact: entity.contact,
+            country: entity.country,
+            remark: entity.lead?.remark || ""
+          },
+          research: research ? {
+            summary: research.summary,
+            facts: research.facts.slice(0, 4),
+            opportunities: research.opportunities.slice(0, 3),
+            talkTracks: research.talkTracks.slice(0, 2)
+          } : null
+        })
+      ].join("\n");
+      try {
+        const aiText = (await callAiModel(config, prompt, 6000)).trim().replace(/^["'`]+|["'`]+$/gu, "");
+        if (aiText && !/[一-鿿]/u.test(aiText) && aiText.length >= 20) {
+          message = aiText.slice(0, 420);
+          engine = researchUsed ? `${config.name || config.model}（含背调）` : (config.name || config.model || "AI");
+        }
+      } catch {
+        // AI 失败自动降级到确定性模板
+      }
+    }
+    if (!message) message = buildFallbackIcebreaker();
+    res.json({
+      message,
+      phone: normalizedPhone,
+      inferredFromCountry,
+      researchUsed,
+      engine
+    });
   }));
 
   // 对已有消息重新翻译(用户点击“翻译”按钮)
@@ -778,8 +1281,8 @@ export function registerCommunicationRoutes(app: Express) {
       res.status(404).json({ message: "消息不存在" });
       return;
     }
-    const customer = findWhatsAppCustomer(req.user!, message.customerId);
-    if (!customer) {
+    const entity = findWhatsAppEntity(req.user!, message.entityType || "customer", message.customerId);
+    if (!entity) {
       res.status(403).json({ message: "无权访问该消息" });
       return;
     }
@@ -805,8 +1308,8 @@ export function registerCommunicationRoutes(app: Express) {
       res.status(404).json({ message: "消息不存在" });
       return;
     }
-    const customer = findWhatsAppCustomer(req.user!, message.customerId);
-    if (!customer) {
+    const entity = findWhatsAppEntity(req.user!, message.entityType || "customer", message.customerId);
+    if (!entity) {
       res.status(403).json({ message: "无权访问该消息" });
       return;
     }
@@ -1040,6 +1543,23 @@ export function registerCommunicationRoutes(app: Express) {
    * 插件侧边栏的勾选列表靠它给每行打标签 —— 只读：不写库、不发站内信、不调模型、不留对接日志。
    * 判据与下面的 run 共用同一份号码索引，避免「预演说客户、实际写线索」。
    */
+  const followupSyncLeadsOf = (user: SessionUser) => {
+    const store = getStore();
+    return store.leads
+      .filter((lead) => !lead.deletedAt && !lead.convertedCustomerId && lead.ownerId === user.id)
+      .map((lead) => ({
+        id: lead.id,
+        company: lead.company,
+        phone: lead.phone || "",
+        whatsapp: lead.whatsapp
+          || store.whatsappBindings.find((binding) => bindingMatchesEntity(binding, "lead", lead.id))?.phoneNumber
+          || "",
+        country: lead.country || "",
+        stage: lead.stage,
+        status: lead.status
+      }));
+  };
+
   app.post("/api/whatsapp/followup-sync/preview", requireAuth, asyncRoute(async (req, res) => {
     const payload = followupPreviewPayloadSchema.parse(req.body);
     const store = getStore();
@@ -1048,8 +1568,9 @@ export function registerCommunicationRoutes(app: Express) {
         id: customer.id,
         company: customer.company,
         whatsapp: customer.whatsapp || "",
-        whatsappPhone: customer.whatsapp || store.whatsappBindings.find((binding) => binding.customerId === customer.id)?.phoneNumber || ""
-      }))
+        whatsappPhone: customer.whatsapp || store.whatsappBindings.find((binding) => bindingMatchesEntity(binding, "customer", customer.id))?.phoneNumber || ""
+      })),
+      leadsOf: followupSyncLeadsOf
     });
     res.json({ runDate: payload.runDate, items });
   }));
@@ -1089,8 +1610,9 @@ export function registerCommunicationRoutes(app: Express) {
       customersOf: (user) => ownedCustomersFor(user, "mine").map((customer) => ({
         id: customer.id,
         whatsapp: customer.whatsapp || "",
-        whatsappPhone: customer.whatsapp || store.whatsappBindings.find((binding) => binding.customerId === customer.id)?.phoneNumber || ""
+        whatsappPhone: customer.whatsapp || store.whatsappBindings.find((binding) => bindingMatchesEntity(binding, "customer", customer.id))?.phoneNumber || ""
       })),
+      leadsOf: followupSyncLeadsOf,
       aiConfig: (user) => getAiConfig(user),
       createLead: (user, input) => createLeadFromSource(user, input as Parameters<typeof createLeadFromSource>[1])
     });
@@ -1128,7 +1650,7 @@ export function registerCommunicationRoutes(app: Express) {
    * 插件挂了/没配置时回 502，前端图标点了会看到明确的错误提示而不是静默。
    */
   app.get("/api/whatsapp/followup-transcript/:activityId", requireAuth, asyncRoute(async (req, res) => {
-    const pluginBase = (process.env.WHATSAPP_PLUGIN_BASE_URL || "http://127.0.0.1:3100").replace(/\/+$/u, "");
+    const pluginBase = whatsappPluginBaseUrl();
     const activityId = encodeURIComponent(String(req.params.activityId || ""));
     const started = Date.now();
     const sourceIp = req.ip || req.socket?.remoteAddress || "";

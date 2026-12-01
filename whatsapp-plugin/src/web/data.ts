@@ -25,6 +25,7 @@ export const queryKeys = {
   crmContacts: ["crm-contacts"] as const,
   crmCustomers: ["crm-customers"] as const,
   crmTodos: ["crm-todos"] as const,
+  crmContext: (phone?: string, crmContactId?: string | null) => ["crm-context", phone ?? "", crmContactId ?? ""] as const,
   automation: ["automation"] as const,
   automationRuns: ["automation-runs"] as const,
   followupSyncRuns: ["followup-sync-runs"] as const,
@@ -63,12 +64,19 @@ export function useMetaConfigurations() {
 export function useRealtimeInvalidation(onEvent?: (event: RealtimeEvent) => void): void {
   const queryClient = useQueryClient();
   useEffect(() => {
-    const socket = io({ path: `${pluginBasePath}/socket.io` });
+    const socket = io({ path: `${pluginBasePath}/socket.io`, withCredentials: true });
     socket.on("plugin:event", (event: RealtimeEvent) => {
       onEvent?.(event);
-      void queryClient.invalidateQueries({ queryKey: queryKeys.accounts });
+      if (event.eventType.startsWith("account.") || event.eventType.startsWith("provider.")) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.accounts });
+      }
       if (event.eventType.startsWith("message.") || event.eventType.startsWith("translation.")) {
-        void queryClient.invalidateQueries({ queryKey: ["messages"] });
+        const data = event.data as { conversationId?: string } | null;
+        if (data?.conversationId) {
+          void queryClient.invalidateQueries({ queryKey: queryKeys.messages(data.conversationId) });
+        } else {
+          void queryClient.invalidateQueries({ queryKey: ["messages"] });
+        }
         void queryClient.invalidateQueries({ queryKey: ["conversations"] });
       }
       if (event.eventType.startsWith("conversation.analysis.")) {

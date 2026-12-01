@@ -2,6 +2,7 @@ import { z } from "zod";
 import { randomUUID } from "node:crypto";
 import { callAiModel, extractJsonObject } from "./ai-model-runtime.js";
 import { CLI_SUMMARY_MODEL, runCliSummary } from "./cli-ai.js";
+import { normalizeInternationalPhone } from "./phone-normalization.js";
 import { getStore } from "./store.js";
 import type { AiModelConfig, SessionUser } from "./types.js";
 
@@ -250,12 +251,24 @@ export interface FollowupSyncDispatchResult {
   outcomes: FollowupSyncOutcome[];
 }
 
+export interface FollowupLeadRef {
+  id: string;
+  company?: string;
+  phone?: string;
+  whatsapp?: string;
+  country?: string;
+  stage?: string;
+  status?: string;
+}
+
 export interface FollowupSyncDeps {
   /**
    * 「我的」客户列表（与 GET /api/customers scope=mine 同口径，由 server.ts 注入 ownedCustomersFor）。
    * `company` 只给预演用（列表里要显示「→ 客户 某某公司」），不参与匹配。
    */
   customersOf: (user: SessionUser) => Array<{ id: string; company?: string; whatsapp?: string; whatsappPhone?: string }>;
+  /** 「我的」未转客户、未删除的线索列表（未命中客户时优先回写已有线索，再考虑新建线索）。 */
+  leadsOf?: (user: SessionUser) => FollowupLeadRef[];
   /** 该用户启用的 AI 模型配置（server.ts 注入 getAiConfig(user)），null = 没配。后台补全的降级档。 */
   aiConfig: (user: SessionUser) => AiModelConfig | null;
   /** 线索创建（server.ts 注入 createLeadFromSource 的包装，保持幂等语义）。 */
@@ -274,8 +287,8 @@ export interface RefineTask {
   user: SessionUser;
   runDate: string;
   conversation: FollowupSyncConversationInput;
-  /** 改写目标：customer → customerActivities[recordId]；lead → leads[recordId].inquiryContent。 */
-  kind: "customer" | "lead";
+  /** 改写目标：customer → customerActivities[recordId]；lead_activity → leadActivities[recordId]；lead → leads[recordId].inquiryContent。 */
+  kind: "customer" | "lead" | "lead_activity";
   recordId: string;
   config: AiModelConfig | null;
 }
@@ -355,6 +368,10 @@ export async function executeRefineTask(task: RefineTask, deps: FollowupSyncDeps
       activity.content = content;
       activity.updatedAt = new Date().toISOString();
       activity.editedBy = task.user.id;
+    } else if (task.kind === "lead_activity") {
+      const activity = store.leadActivities.find((item) => item.id === task.recordId);
+      if (!activity) return;
+      activity.content = content;
     } else {
       const lead = store.leads.find((item) => item.id === task.recordId);
       if (!lead) return;
@@ -424,6 +441,20 @@ export function indexCustomersByPhone(customers: FollowupCustomerRef[]): Map<str
   return index;
 }
 
+export function indexLeadsByPhone(leads: FollowupLeadRef[]): Map<string, FollowupLeadRef[]> {
+  const index = new Map<string, FollowupLeadRef[]>();
+  for (const lead of leads) {
+    for (const raw of [lead.whatsapp, lead.phone]) {
+      const key = normalizeInternationalPhone(raw, lead.country) || normalizePhone(raw);
+      if (!key) continue;
+      const bucket = index.get(key) ?? [];
+      if (!bucket.some((item) => item.id === lead.id)) bucket.push(lead);
+      index.set(key, bucket);
+    }
+  }
+  return index;
+}
+
 /** 预演 payload：只有会话身份，没有消息正文 —— 「看一眼」不该把聊天记录再传一遍。 */
 export const followupPreviewPayloadSchema = z.object({
   runDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/u, "runDate 必须是 YYYY-MM-DD"),
@@ -439,9 +470,10 @@ export interface FollowupPreviewItem {
   conversationId: string;
   contactName: string;
   contactPhone: string;
-  /** customer = 写入已有客户的跟进；lead = 新建线索；ambiguous = 号码对应多个客户，同步会跳过。 */
+  /** customer = 写入已有客户的跟进；lead = 写入已有线索或新建线索；ambiguous = 号码对应多个客户或线索，同步会跳过。 */
   match: "customer" | "lead" | "ambiguous";
   customerId: string | null;
+  leadId?: string | null;
   /** 命中客户时是客户公司名（客户没填公司则为空串）。 */
   customerName: string;
   /** 给人看的一句话，直接显示在列表行上。 */
@@ -449,26 +481,28 @@ export interface FollowupPreviewItem {
 }
 
 /**
- * 预演：只回答「这一条会写成客户跟进，还是会新建线索」。
+ * 预演：只回答「这一条会写成客户跟进、写入已有线索还是会新建线索」。
  *
  * **不写库、不调模型、不留对接日志**。判据与 `runWhatsappFollowupSync` 完全一致
- * （共用 `indexCustomersByPhone`），只是把「写」换成「说」。
+ * （共用 `indexCustomersByPhone` 与 `indexLeadsByPhone`），只是把「写」换成「说」。
  */
 export function previewWhatsappFollowupSync(
   user: SessionUser,
   payload: { runDate: string; conversations: Array<{ conversationId: string; contactName: string; contactPhone: string }> },
-  deps: Pick<FollowupSyncDeps, "customersOf">
+  deps: Pick<FollowupSyncDeps, "customersOf" | "leadsOf">
 ): FollowupPreviewItem[] {
   const index = indexCustomersByPhone(deps.customersOf(user));
+  const leadIndex = indexLeadsByPhone(deps.leadsOf?.(user) ?? []);
   return payload.conversations.map((conversation) => {
-    const matched = index.get(normalizePhone(conversation.contactPhone)) ?? [];
+    const phoneKey = normalizePhone(conversation.contactPhone);
+    const matched = index.get(phoneKey) ?? [];
     const base = {
       conversationId: conversation.conversationId,
       contactName: conversation.contactName,
       contactPhone: conversation.contactPhone
     };
     if (matched.length > 1) {
-      return { ...base, match: "ambiguous" as const, customerId: null, customerName: "", note: `CRM 里有 ${matched.length} 个客户用这个号码，同步会跳过，请先合并重复客户` };
+      return { ...base, match: "ambiguous" as const, customerId: null, leadId: null, customerName: "", note: `CRM 里有 ${matched.length} 个客户用这个号码，同步会跳过，请先合并重复客户` };
     }
     if (matched.length === 1) {
       const customerName = String(matched[0].company || "").trim();
@@ -476,11 +510,27 @@ export function previewWhatsappFollowupSync(
         ...base,
         match: "customer" as const,
         customerId: matched[0].id,
+        leadId: null,
         customerName,
         note: customerName ? `写入客户「${customerName}」的跟进` : "写入已有客户的跟进"
       };
     }
-    return { ...base, match: "lead" as const, customerId: null, customerName: "", note: "CRM 里没有这个号码，会新建一条线索" };
+    const matchedLeads = leadIndex.get(phoneKey) ?? [];
+    if (matchedLeads.length > 1) {
+      return { ...base, match: "ambiguous" as const, customerId: null, leadId: null, customerName: "", note: `CRM 里有 ${matchedLeads.length} 条线索用这个号码，同步会跳过，请先合并重复线索` };
+    }
+    if (matchedLeads.length === 1) {
+      const leadName = String(matchedLeads[0].company || "").trim();
+      return {
+        ...base,
+        match: "lead" as const,
+        customerId: null,
+        leadId: matchedLeads[0].id,
+        customerName: leadName,
+        note: leadName ? `写入已有线索「${leadName}」的跟进` : "写入已有线索的跟进"
+      };
+    }
+    return { ...base, match: "lead" as const, customerId: null, leadId: null, customerName: "", note: "CRM 里没有这个号码，会新建一条线索" };
   });
 }
 
@@ -539,8 +589,45 @@ function writeActivity(
   return { ok: true, activityId: activity.id, error: null };
 }
 
+function writeLeadActivity(
+  user: SessionUser,
+  leadId: string,
+  runDate: string,
+  summary: string,
+  priorActivityId: string | undefined
+): { ok: boolean; activityId: string | null; error: string | null } {
+  const store = getStore();
+  const lead = store.leads.find((item) => item.id === leadId && !item.deletedAt);
+  if (!lead) return { ok: false, activityId: null, error: "线索不存在" };
+  const content = buildActivityContent(runDate, summary);
+  const marker = followupMarker(runDate);
+  const existing = (priorActivityId
+    ? store.leadActivities.find((item) => item.id === priorActivityId && item.leadId === lead.id)
+    : undefined)
+    || store.leadActivities.find((item) => item.leadId === lead.id && item.type === "whatsapp" && item.content.startsWith(marker));
+  if (existing) {
+    existing.content = content;
+    lead.lastActivityAt = "刚刚";
+    return { ok: true, activityId: existing.id, error: null };
+  }
+  const activity = {
+    id: `la_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+    leadId: lead.id,
+    type: "whatsapp" as const,
+    content,
+    operatorId: user.id,
+    nextFollowAt: "",
+    createdAt: new Date().toISOString()
+  };
+  store.leadActivities.unshift(activity);
+  if (lead.stage === "新线索") lead.stage = "已联系";
+  if (lead.status === "new") lead.status = "following";
+  lead.lastActivityAt = "刚刚";
+  return { ok: true, activityId: activity.id, error: null };
+}
+
 /**
- * 未匹配到客户的号码 → 线索。幂等交给 `createLeadFromSource`（按 owner+channel+externalId）。
+ * 未匹配到客户和已有线索的号码 → 线索。幂等交给 `createLeadFromSource`（按 owner+channel+externalId）。
  * `externalId` 不带日期 —— 线索是「这个人是谁」，一个号码只该有一条。
  */
 function leadInput(conversation: FollowupSyncConversationInput, runDate: string, summary: string): Record<string, unknown> {
@@ -549,6 +636,7 @@ function leadInput(conversation: FollowupSyncConversationInput, runDate: string,
     company: conversation.contactName?.trim() || phone || "WhatsApp 未知联系人",
     contact: conversation.contactName?.trim() || "",
     phone: phone || conversation.contactPhone,
+    whatsapp: phone || conversation.contactPhone,
     source: FOLLOWUP_LEAD_SOURCE,
     sourceType: "inbound",
     sourceChannel: FOLLOWUP_LEAD_CHANNEL,
@@ -573,7 +661,8 @@ function notify(
   }
   const written = result.outcomes.filter((outcome) => outcome.status === "written" || outcome.status === "existing");
   const customers = written.filter((outcome) => outcome.kind === "customer");
-  const newLeads = written.filter((outcome) => outcome.kind === "lead" && outcome.status === "written");
+  const existingLeads = written.filter((outcome) => outcome.kind === "lead" && Boolean(outcome.activityId));
+  const newLeads = written.filter((outcome) => outcome.kind === "lead" && outcome.status === "written" && !outcome.activityId);
   const warnings = result.outcomes.filter((outcome) => outcome.ambiguousWith > 1 || outcome.status === "failed");
   const pendingLines = result.outcomes.filter((outcome) => outcome.pending).slice(0, 20)
     .map((outcome) => ` · ${outcome.contactName || "（无联系人名）"}（${outcome.contactPhone || "号码未知"}） ${outcome.messageCount} 条消息`);
@@ -584,22 +673,28 @@ function notify(
     "",
     `已写入客户跟进（${customers.length}）`,
     ...(customers.slice(0, 20).map((outcome) => ` · ${outcome.contactName || "（无联系人名）"}（${outcome.contactPhone || "号码未知"}） ${outcome.messageCount} 条消息\n   ${outcome.summary}`)),
+    ...(existingLeads.length ? [
+      "",
+      `已回写线索跟进（${existingLeads.length}）`,
+      ...(existingLeads.slice(0, 20).map((outcome) => ` · ${outcome.contactName || "（无联系人名）"}（${outcome.contactPhone || "号码未知"}） ${outcome.messageCount} 条消息\n   ${outcome.summary}`))
+    ] : []),
     "",
-    `新建线索（${newLeads.length}）—— CRM 里没有对应客户，请认领或补充资料`,
+    `新建线索（${newLeads.length}）—— CRM 里没有对应客户或线索，请认领或补充资料`,
     ...(newLeads.slice(0, 20).map((outcome) => ` · ${outcome.contactPhone || "号码未知"}（联系人 "${outcome.contactName || "无"}"） ${outcome.messageCount} 条消息\n   ${outcome.summary}`)),
     ...(result.refineQueued
       ? ["", `AI 进展总结后台补全中（${result.refineQueued}）—— ${result.curationReason}，完成后自动更新对应跟进/线索`, ...pendingLines]
       : []),
     ...(warnings.length
       ? ["", `需要注意（${warnings.length}）`, ...warnings.slice(0, 20).map((outcome) => outcome.ambiguousWith > 1
-        ? ` · ${outcome.contactPhone} 同时匹配到 ${outcome.ambiguousWith} 个客户，已跳过未写入，请先合并 CRM 里的重复客户`
+        ? ` · ${outcome.contactPhone} 同时匹配到 ${outcome.ambiguousWith} 条重复记录，已跳过未写入，请先合并 CRM 里的重复数据`
         : ` · ${outcome.contactName || outcome.contactPhone}：${outcome.error}`)]
       : [])
   ].join("\n").slice(0, MAX_NOTIFICATION_CHARS);
 
+  const followupsCount = customers.length + existingLeads.length;
   const subject = result.refineQueued
-    ? `WhatsApp 同步：${customers.length} 个客户已更新跟进（AI 总结补全中），${newLeads.length} 个新线索待认领`
-    : `WhatsApp 同步：${customers.length} 个客户已更新跟进，${newLeads.length} 个新线索待认领`;
+    ? `WhatsApp 同步：${followupsCount} 个客户/线索已更新跟进（AI 总结补全中），${newLeads.length} 个新线索待认领`
+    : `WhatsApp 同步：${followupsCount} 个客户/线索已更新跟进，${newLeads.length} 个新线索待认领`;
 
   const now = clock().toISOString();
   const message = {
@@ -635,6 +730,7 @@ export async function runWhatsappFollowupSync(
   const clock = deps.clock ?? (() => new Date());
   const store = getStore();
   const customersByPhone = indexCustomersByPhone(deps.customersOf(user));
+  const leadsByPhone = indexLeadsByPhone(deps.leadsOf?.(user) ?? []);
 
   const config = deps.aiConfig(user);
   const outcomes: FollowupSyncOutcome[] = [];
@@ -644,7 +740,8 @@ export async function runWhatsappFollowupSync(
   for (const conversation of payload.conversations.slice(0, MAX_CONVERSATIONS_PER_BATCH)) {
     const outcome = emptyOutcome(conversation);
     try {
-      const matched = customersByPhone.get(normalizePhone(conversation.contactPhone)) ?? [];
+      const phoneKey = normalizePhone(conversation.contactPhone);
+      const matched = customersByPhone.get(phoneKey) ?? [];
       if (matched.length > 1) {
         // 多命中是数据质量问题：暴露它而不是猜一个。
         outcome.ambiguousWith = matched.length;
@@ -672,20 +769,46 @@ export async function runWhatsappFollowupSync(
           outcome.pending = true;
         }
       } else {
-        const basic = basicFollowupSummary(conversation);
-        const ingested = deps.createLead(user, leadInput(conversation, payload.runDate, basic));
-        outcome.kind = "lead";
-        outcome.leadId = ingested.lead?.id ?? null;
-        outcome.status = ingested.duplicate ? "existing" : "written";
-        outcome.summary = basic;
-        if (ingested.lead?.id && hasRecordableContent(conversation.messages)) {
-          const task: RefineTask = {
-            user, runDate: payload.runDate, conversation,
-            kind: "lead", recordId: ingested.lead.id, config
-          };
-          (deps.enqueueRefine ?? ((t: RefineTask) => defaultEnqueueRefine(t, deps)))(task);
-          refineQueued += 1;
-          outcome.pending = true;
+        const matchedLeads = leadsByPhone.get(phoneKey) ?? [];
+        if (matchedLeads.length > 1) {
+          outcome.ambiguousWith = matchedLeads.length;
+          outcome.kind = "skipped";
+          outcome.status = "skipped";
+          outcome.error = `CRM 里有 ${matchedLeads.length} 条线索使用了这个号码，请先合并重复线索`;
+        } else if (matchedLeads.length === 1) {
+          const basic = basicFollowupSummary(conversation);
+          const written = writeLeadActivity(user, matchedLeads[0].id, payload.runDate, basic, conversation.priorActivityId);
+          outcome.kind = "lead";
+          outcome.leadId = matchedLeads[0].id;
+          outcome.activityId = written.activityId;
+          outcome.status = written.ok ? "written" : "failed";
+          outcome.summary = basic;
+          if (!written.ok) outcome.error = written.error;
+          if (written.ok && hasRecordableContent(conversation.messages) && written.activityId) {
+            const task: RefineTask = {
+              user, runDate: payload.runDate, conversation,
+              kind: "lead_activity", recordId: written.activityId, config
+            };
+            (deps.enqueueRefine ?? ((t: RefineTask) => defaultEnqueueRefine(t, deps)))(task);
+            refineQueued += 1;
+            outcome.pending = true;
+          }
+        } else {
+          const basic = basicFollowupSummary(conversation);
+          const ingested = deps.createLead(user, leadInput(conversation, payload.runDate, basic));
+          outcome.kind = "lead";
+          outcome.leadId = ingested.lead?.id ?? null;
+          outcome.status = ingested.duplicate ? "existing" : "written";
+          outcome.summary = basic;
+          if (ingested.lead?.id && hasRecordableContent(conversation.messages)) {
+            const task: RefineTask = {
+              user, runDate: payload.runDate, conversation,
+              kind: "lead", recordId: ingested.lead.id, config
+            };
+            (deps.enqueueRefine ?? ((t: RefineTask) => defaultEnqueueRefine(t, deps)))(task);
+            refineQueued += 1;
+            outcome.pending = true;
+          }
         }
       }
     } catch (error) {

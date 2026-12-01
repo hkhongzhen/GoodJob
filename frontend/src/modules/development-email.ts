@@ -27,9 +27,10 @@ import { whatsAppWebLink } from "./whatsapp";
 import { api, toast } from "./ui";
 import { applyAuthedUser } from "./auth";
 import { closeLeadDrawer, reloadLeads } from "./leads";
+import { normalizeInternationalPhone } from "./phone-normalization";
 import { formatDateTime } from "./deals";
 
-let developmentEmailSubject: { entityType: BackgroundResearchEntity; entityId: string; company: string; backView: string; phone?: string } | null = null;
+let developmentEmailSubject: { entityType: BackgroundResearchEntity; entityId: string; company: string; backView: string; phone?: string; country?: string } | null = null;
 /** 发送通道：邮件（默认，走绑定 SMTP）或 WhatsApp（打开网页版预填消息，用户确认后发出） */
 let developmentEmailChannel: "email" | "whatsapp" = "email";
 let developmentEmailDraft: DevelopmentEmailDraft | null = null;
@@ -63,9 +64,37 @@ export function setBackgroundResearchSourceOverride(source: ResearchEngineSource
   backgroundResearchSourceOverride = source;
 }
 
+let instantCommUnreadBound = false;
+
 function installInstantCommunicationFrame() {
   const frame = qs<HTMLIFrameElement>("#whatsapp .whatsapp-plugin-frame");
   const retry = qs<HTMLButtonElement>("#instantCommunicationRetry");
+  if (!instantCommUnreadBound) {
+    instantCommUnreadBound = true;
+    window.addEventListener("message", (event) => {
+      if (event.origin !== window.location.origin) return;
+      const data = event.data as { type?: string; count?: number; customerId?: string } | null;
+      if (!data) return;
+      if (data.type === "goodjob:wa-unread" && typeof data.count === "number") {
+        const navUnread = qs<HTMLElement>("#waNavUnread");
+        if (!navUnread) return;
+        const count = Math.max(0, Math.floor(data.count));
+        navUnread.hidden = count === 0;
+        navUnread.textContent = count > 99 ? "99+" : String(count);
+        return;
+      }
+      if (data.type === "goodjob:open-customer" && typeof data.customerId === "string" && data.customerId) {
+        const customer = state.customers.find((item) => item.id === data.customerId);
+        if (!customer) {
+          toast("未在当前客户列表中找到该客户", "error");
+          return;
+        }
+        state.selectedCustomerId = customer.id;
+        renderCustomerDetailPage(customer);
+        activateNavView("customer-detail");
+      }
+    });
+  }
   if (!frame) return;
   if (frame.dataset.bound !== "true") {
     frame.dataset.bound = "true";
@@ -125,8 +154,8 @@ export async function ensureInstantCommunicationLoaded(force = false) {
  * 注：旧实现在这里查插件的 /v1/accounts + /v1/conversations 再切到「即刻沟通」的
  * 插件会话，没有 connected 账号时只会提示「WhatsApp 账号当前离线」，点了打不开。
  */
-export async function openWhatsAppForContact(input: { phone: string; displayName: string }) {
-  const phone = normalizeWhatsAppPhone(input.phone);
+export async function openWhatsAppForContact(input: { phone: string; displayName: string; country?: string }) {
+  const phone = normalizeWhatsAppPhone(input.phone, input.country);
   if (!phone) {
     toast("该联系人没有 WhatsApp 号码", "error");
     return;
@@ -328,10 +357,30 @@ function backgroundResearchOrbitLabel() {
   return source === "cli" ? "CLI" : source === "crm" ? "CRM" : "AI";
 }
 
+const RESEARCH_DECISION_MAKER_RE = /ceo|chief executive|founder|co-founder|owner|president|managing director|general manager|vice president|\bvp\b|director|head of|purchasing|procurement|supply chain|buyer|chairman|\bcoo\b|\bcfo\b|\bgm\b|总裁|总经理|创始人|采购总监|采购经理|董事长/iu;
+const RESEARCH_BUSINESS_ROLE_RE = /sales|export|import|commercial|business development|account|engineer|technical|operations|manager|project|销售|外贸|业务|工程|技术|经理/iu;
+
+function researchRoleInfo(title?: string, name?: string): { roleTier: 1 | 2 | 3; roleLabel: string } {
+  const combined = `${title || ""} ${name || ""}`.trim();
+  if (combined && RESEARCH_DECISION_MAKER_RE.test(combined)) return { roleTier: 1, roleLabel: "决策人" };
+  if (combined && RESEARCH_BUSINESS_ROLE_RE.test(combined)) return { roleTier: 2, roleLabel: "业务/技术" };
+  return { roleTier: 3, roleLabel: "通用联系" };
+}
+
+interface ResearchPhoneCandidate {
+  phone: string;
+  normalized: string;
+  name: string;
+  title: string;
+  channel: string;
+  roleTier: 1 | 2 | 3;
+  roleLabel: string;
+  isExplicitWhatsapp: boolean;
+}
+
 function extractResearchWritebackDefaults(report: BackgroundResearch) {
   const pickFact = (pattern: RegExp) =>
     report.facts.find((fact) => pattern.test(fact.label) && fact.value && !/^(?:待核实|未知|尚无明确业务资料|—)$/u.test(fact.value.trim()))?.value.trim() || "";
-  const primaryPerson = report.keyPeople?.find((item) => item.name || item.email || item.phone);
   const emailList: string[] = [];
   const seenEmails = new Set<string>();
   const pushEmail = (raw?: string) => {
@@ -350,12 +399,83 @@ function extractResearchWritebackDefaults(report: BackgroundResearch) {
   for (const f of report.facts || []) {
     if (/邮箱|email/iu.test(f.label)) pushEmail(f.value);
   }
-  const phoneFromContacts = report.contacts.find((item) => /电话|phone|whatsapp/iu.test(item.channel))?.value || "";
-  const contactFromContacts = report.contacts.find((item) => /联系人/u.test(item.channel))?.value || "";
   const companyFact = pickFact(/核实公司名|企业名称|公司名称/u) || (!/^https?:\/\//iu.test(report.company) ? report.company : "");
   const countryFact = pickFact(/核实国家|国家/u) || (report.country && report.country !== "待核实" ? report.country : "");
   const websiteFact = report.website || pickFact(/官网|网址/u) || report.sources.find((item) => /^https?:\/\//iu.test(item.url))?.url || "";
   const businessFact = pickFact(/主营业务|业务/u) || "";
+
+  const rankedPeople = [...(report.keyPeople || [])]
+    .filter((item) => item.name || item.email || item.phone)
+    .sort((left, right) => {
+      const leftTier = researchRoleInfo(left.title, left.name).roleTier;
+      const rightTier = researchRoleInfo(right.title, right.name).roleTier;
+      if (leftTier !== rightTier) return leftTier - rightTier;
+      if (Boolean(left.name) !== Boolean(right.name)) return left.name ? -1 : 1;
+      return (right.phone ? 1 : 0) - (left.phone ? 1 : 0);
+    });
+  const primaryPerson = rankedPeople.find((item) => Boolean(item.name?.trim())) || rankedPeople[0];
+  const contactFromContacts = report.contacts.find((item) => /联系人/u.test(item.channel))?.value || "";
+
+  const phoneMap = new Map<string, ResearchPhoneCandidate>();
+  const pushPhoneCandidate = (
+    rawPhone: string,
+    meta: { name?: string; title?: string; channel?: string; isExplicitWhatsapp?: boolean }
+  ) => {
+    const clean = String(rawPhone || "").trim();
+    if (!clean || !/\d{6,}/.test(clean)) return;
+    const normalized = normalizeInternationalPhone(clean, countryFact);
+    const key = (normalized || clean.replace(/\D/gu, "")).toLowerCase();
+    if (!key) return;
+    const { roleTier, roleLabel } = researchRoleInfo(meta.title, meta.name);
+    const candidate: ResearchPhoneCandidate = {
+      phone: normalized || clean,
+      normalized,
+      name: String(meta.name || "").trim(),
+      title: String(meta.title || "").trim(),
+      channel: String(meta.channel || "电话").trim(),
+      roleTier,
+      roleLabel,
+      isExplicitWhatsapp: Boolean(meta.isExplicitWhatsapp)
+    };
+    const existing = phoneMap.get(key);
+    if (!existing) {
+      phoneMap.set(key, candidate);
+      return;
+    }
+    if (
+      candidate.roleTier < existing.roleTier
+      || (candidate.roleTier === existing.roleTier && candidate.isExplicitWhatsapp && !existing.isExplicitWhatsapp)
+      || (candidate.roleTier === existing.roleTier && !existing.name && candidate.name)
+    ) {
+      phoneMap.set(key, {
+        ...candidate,
+        isExplicitWhatsapp: existing.isExplicitWhatsapp || candidate.isExplicitWhatsapp
+      });
+    } else if (candidate.isExplicitWhatsapp && !existing.isExplicitWhatsapp) {
+      existing.isExplicitWhatsapp = true;
+    }
+  };
+
+  for (const p of report.keyPeople || []) {
+    if (p.phone) pushPhoneCandidate(p.phone, { name: p.name, title: p.title, channel: "关键联系人" });
+  }
+  for (const c of report.contacts || []) {
+    if (/电话|phone|whatsapp/iu.test(c.channel || "")) {
+      pushPhoneCandidate(c.value, {
+        channel: c.channel || "电话",
+        isExplicitWhatsapp: /whatsapp/iu.test(c.channel || "")
+      });
+    }
+  }
+  const phoneCandidates = [...phoneMap.values()].sort((left, right) => {
+    if (left.roleTier !== right.roleTier) return left.roleTier - right.roleTier;
+    if (left.isExplicitWhatsapp !== right.isExplicitWhatsapp) return left.isExplicitWhatsapp ? -1 : 1;
+    if (Boolean(left.name) !== Boolean(right.name)) return left.name ? -1 : 1;
+    return 0;
+  });
+  const explicitWa = phoneCandidates.find((item) => item.isExplicitWhatsapp);
+  const topPhone = phoneCandidates[0];
+
   return {
     company: companyFact,
     country: countryFact,
@@ -364,13 +484,40 @@ function extractResearchWritebackDefaults(report: BackgroundResearch) {
     contact: primaryPerson?.name ? [primaryPerson.name, primaryPerson.title].filter(Boolean).join(" · ") : contactFromContacts,
     email: emailList[0] || "",
     extraEmails: emailList.slice(1),
-    phone: primaryPerson?.phone || phoneFromContacts
+    phone: topPhone?.phone || "",
+    whatsapp: explicitWa?.phone || topPhone?.normalized || topPhone?.phone || "",
+    phoneCandidates
   };
 }
 
 function openResearchApplyModal(report: BackgroundResearch) {
+  const targetType = backgroundResearchSubject?.entityType || report.entityType;
+  const targetId = backgroundResearchSubject?.entityId || report.entityId;
   const defaults = extractResearchWritebackDefaults(report);
-  const targetLabel = report.entityType === "lead" ? "线索" : report.entityType === "customer" ? "客户" : "候选";
+  const targetLabel = targetType === "lead" ? "线索" : targetType === "customer" ? "客户" : "候选";
+  const candidatesHtml = defaults.phoneCandidates.length
+    ? `<div class="form-field full">
+        <span>背调探测到的号码（按决策人排序）</span>
+        <div style="border:1px solid var(--line,#dce3ee);border-radius:8px;padding:6px 8px;display:flex;flex-direction:column;gap:6px;max-height:170px;overflow:auto">
+          ${defaults.phoneCandidates.map((item, idx) => {
+            const tone = item.roleTier === 1 ? "green" : item.roleTier === 2 ? "blue" : "gray";
+            const personLabel = [item.name, item.title].filter(Boolean).join(" · ") || item.channel;
+            return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;${idx > 0 ? "border-top:1px solid var(--line-soft,#eef1f6);padding-top:6px;" : ""}">
+              <div style="min-width:0;flex:1">
+                ${badge(item.roleLabel, tone)}
+                <b style="margin-left:4px">${escapeHtml(item.phone)}</b>
+                <span style="color:var(--text-2,#666);margin-left:6px">${escapeHtml(personLabel)}</span>
+              </div>
+              <div class="inline-actions" style="flex-shrink:0">
+                <button class="btn tiny" type="button" data-pick-wa="${idx}">设为 WA</button>
+                <button class="btn tiny" type="button" data-pick-phone="${idx}">设为电话</button>
+                ${item.name ? `<button class="btn tiny" type="button" data-pick-contact-wa="${idx}">设为联系人+WA</button>` : ""}
+              </div>
+            </div>`;
+          }).join("")}
+        </div>
+      </div>`
+    : "";
   openModal(
     `保存背调结果到${targetLabel}`,
     `<form id="researchApplyForm" class="form-grid">
@@ -380,7 +527,9 @@ function openResearchApplyModal(report: BackgroundResearch) {
       <label class="form-field">公司官网<input name="website" value="${escapeHtml(defaults.website)}" placeholder="https://example.com"></label>
       <label class="form-field">联系人<input name="contact" value="${escapeHtml(defaults.contact)}" placeholder="姓名与职位"></label>
       <label class="form-field">主邮箱<input name="email" type="email" value="${escapeHtml(defaults.email)}" placeholder="公开工作邮箱"></label>
-      <label class="form-field">电话 / WhatsApp<input name="phone" value="${escapeHtml(defaults.phone)}" placeholder="联系电话"></label>
+      <label class="form-field">电话<input name="phone" value="${escapeHtml(defaults.phone)}" placeholder="联系电话"></label>
+      <label class="form-field">WhatsApp<input name="whatsapp" value="${escapeHtml(defaults.whatsapp)}" placeholder="+201061644444"></label>
+      ${candidatesHtml}
       <label class="form-field full">更多备用邮箱（每行一个，可同时保存多个）<textarea name="extraEmailsText" rows="2" placeholder="例如 info@company.com&#10;sales@company.com">${escapeHtml(defaults.extraEmails.join("\n"))}</textarea></label>
       <label class="form-field full">主营业务 / 备注<textarea name="business" rows="2" placeholder="核心产品与业务描述">${escapeHtml(defaults.business)}</textarea></label>
       <label class="form-field full" style="display:flex;align-items:center;gap:8px;flex-direction:row"><input type="checkbox" name="recordNote" checked style="width:auto">同时将背调结论（${report.score} 分 · ${escapeHtml(report.verdict)}）写入跟进记录</label>
@@ -388,6 +537,26 @@ function openResearchApplyModal(report: BackgroundResearch) {
     `<button class="btn" data-modal-close>取消</button><button class="btn primary" type="submit" form="researchApplyForm">确认保存并写回</button>`
   );
   const form = qs<HTMLFormElement>("#researchApplyForm");
+  qsa<HTMLButtonElement>("[data-pick-wa]", form || document).forEach((btn) => btn.addEventListener("click", () => {
+    const candidate = defaults.phoneCandidates[Number(btn.dataset.pickWa)];
+    const waInput = qs<HTMLInputElement>('input[name="whatsapp"]', form || document);
+    if (candidate && waInput) waInput.value = candidate.normalized || candidate.phone;
+  }));
+  qsa<HTMLButtonElement>("[data-pick-phone]", form || document).forEach((btn) => btn.addEventListener("click", () => {
+    const candidate = defaults.phoneCandidates[Number(btn.dataset.pickPhone)];
+    const phoneInput = qs<HTMLInputElement>('input[name="phone"]', form || document);
+    if (candidate && phoneInput) phoneInput.value = candidate.phone;
+  }));
+  qsa<HTMLButtonElement>("[data-pick-contact-wa]", form || document).forEach((btn) => btn.addEventListener("click", () => {
+    const candidate = defaults.phoneCandidates[Number(btn.dataset.pickContactWa)];
+    const contactInput = qs<HTMLInputElement>('input[name="contact"]', form || document);
+    const waInput = qs<HTMLInputElement>('input[name="whatsapp"]', form || document);
+    if (!candidate) return;
+    if (contactInput && candidate.name) {
+      contactInput.value = [candidate.name, candidate.title].filter(Boolean).join(" · ");
+    }
+    if (waInput) waInput.value = candidate.normalized || candidate.phone;
+  }));
   form?.addEventListener("submit", async (event) => {
     event.preventDefault();
     const button = qs<HTMLButtonElement>('button[form="researchApplyForm"]');
@@ -407,6 +576,7 @@ function openResearchApplyModal(report: BackgroundResearch) {
       email: String(data.get("email") || "").trim() || undefined,
       extraEmails: extraEmails.length ? extraEmails : undefined,
       phone: String(data.get("phone") || "").trim() || undefined,
+      whatsapp: String(data.get("whatsapp") || "").trim() || undefined,
       summary: report.summary,
       verdict: report.verdict,
       score: report.score,
@@ -414,17 +584,17 @@ function openResearchApplyModal(report: BackgroundResearch) {
     };
     try {
       const res = await api<{ ok: boolean; updatedFields: string[] }>(
-        `/api/ai-background-research/${encodeURIComponent(report.entityType)}/${encodeURIComponent(report.entityId)}/apply`,
+        `/api/ai-background-research/${encodeURIComponent(targetType)}/${encodeURIComponent(targetId)}/apply`,
         { method: "POST", body: JSON.stringify(payload) }
       );
       closeModal();
-      if (report.entityType === "lead") await reloadLeads();
-      else if (report.entityType === "customer") {
+      if (targetType === "lead") await reloadLeads();
+      else if (targetType === "customer") {
         const refreshed = await api<{ customers: Customer[] }>("/api/customers");
         state.customers = refreshed.customers;
         renderCustomers(state.customers);
       } else {
-        const refreshed = await api<{ opportunities: WebsiteOpportunity[] }>("/api/website-opportunities");
+        const refreshed = await api<{ opportunities: WebsiteOpportunity[] }>("/api/tools/website-opportunities");
         state.websiteOpportunities = refreshed.opportunities;
         renderProspectList();
       }
@@ -1231,7 +1401,7 @@ async function sendDevelopmentWhatsAppFromStudio() {
     toast("消息内容太短，写几句再发", "error");
     return;
   }
-  const phone = normalizeWhatsAppPhone(subject.phone || "");
+  const phone = normalizeWhatsAppPhone(subject.phone || "", subject.country || "");
   const link = phone ? whatsAppWebLink(phone, body) : "";
   if (!phone || !link) {
     toast("该联系人没有可用的 WhatsApp 号码，请先补齐带国家码的手机号", "error");
@@ -1344,8 +1514,8 @@ async function sendDevelopmentEmailFromStudio() {
   }
 }
 
-export function openDevelopmentEmail(entityType: BackgroundResearchEntity, entityId: string, company: string, backView: string, phone = "") {
-  developmentEmailSubject = { entityType, entityId, company, backView, phone: phone || "" };
+export function openDevelopmentEmail(entityType: BackgroundResearchEntity, entityId: string, company: string, backView: string, phone = "", country = "") {
+  developmentEmailSubject = { entityType, entityId, company, backView, phone: phone || "", country: country || "" };
   developmentEmailChannel = "email";
   developmentEmailDraft = null;
   developmentEmailReadiness = null;

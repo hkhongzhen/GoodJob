@@ -255,7 +255,7 @@ export function loadConfig(environment: NodeJS.ProcessEnv = process.env): AppCon
     cliWorkspacePath: path.resolve(process.cwd(), environment.GOODJOB_CLI_WORKSPACE?.trim() || ".data/cli-workspace"),
     // 与 Runner 侧同名：一处配置就能同时管住「CRM 任务用的技能目录」和「插件自动回复用的技能目录」。
     cliSkillsDirs: environment.GOODJOB_SKILLS_DIRS?.trim() || undefined,
-    cliWarm: parseBoolean("GOODJOB_CLI_WARM", environment.GOODJOB_CLI_WARM, nodeEnv !== "test"),
+    cliWarm: parseBoolean("GOODJOB_CLI_WARM", environment.GOODJOB_CLI_WARM, nodeEnv === "development"),
     autoChatCache: parseBoolean("AUTO_CHAT_CACHE", environment.AUTO_CHAT_CACHE, nodeEnv !== "test"),
     autoChatSweep: parseBoolean("AUTO_CHAT_SWEEP", environment.AUTO_CHAT_SWEEP, nodeEnv !== "test")
   };

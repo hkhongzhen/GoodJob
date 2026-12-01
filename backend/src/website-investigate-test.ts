@@ -5,6 +5,7 @@ import { app } from "./server.js";
 import { applyResearchEnginePatch } from "./ai-engine-prompts.js";
 import { InboundMailWatcher } from "./inbound-mail-watcher.js";
 import { setDecisionMakerLookupFetchForTest } from "./lead-providers.js";
+import { getBackgroundResearchRepository, setBackgroundResearchRepository } from "./outreach-journey.js";
 import { serializeEmailVerificationPolicy, setEmailVerificationPolicyRuntime } from "./email-verifier.js";
 import { getStore } from "./store.js";
 
@@ -123,7 +124,7 @@ async function run() {
     assert.ok(history.json.research, "expected saved research returned");
     assert.ok(Array.isArray(history.json.history) && history.json.history.length >= 1);
 
-    // 7) Apply research results back to lead and log activity
+    // 7) Apply research results back to lead (including WhatsApp normalization) and log activity
     const applied = await request(`/api/ai-background-research/lead/${encodeURIComponent(invLead.id)}/apply`, {
       method: "POST",
       headers: auth,
@@ -134,6 +135,7 @@ async function run() {
         contact: "Khalid Mansoor",
         email: "khalid@gulf-aluminum.sa",
         phone: "+966-11-5550199",
+        whatsapp: "050-1234567",
         business: "Aluminum extrusion & powder coating",
         summary: "沙特大型铝型材挤压和喷涂厂",
         verdict: "可优先推进",
@@ -142,11 +144,59 @@ async function run() {
       })
     });
     assert.equal(applied.status, 200);
-    const updatedLead = applied.json.lead as { company: string; email: string; contact: string; remark: string };
+    const updatedLead = applied.json.lead as { company: string; email: string; contact: string; remark: string; phone: string; whatsapp: string };
+    const updatedFields = (applied.json.updatedFields || []) as string[];
     assert.equal(updatedLead.company, "Gulf Aluminum Industries LLC");
     assert.equal(updatedLead.email, "khalid@gulf-aluminum.sa");
     assert.equal(updatedLead.contact, "Khalid Mansoor");
+    assert.equal(updatedLead.phone, "+966115550199");
+    assert.equal(updatedLead.whatsapp, "+966501234567");
+    assert.ok(updatedFields.includes("WhatsApp"), `expected WhatsApp in updatedFields: ${JSON.stringify(updatedFields)}`);
     assert.ok(updatedLead.remark.includes("Aluminum extrusion"));
+
+    // 7b) GET research aligns stale copied prospect entityType/entityId to requested lead
+    const previousResearchRepo = getBackgroundResearchRepository();
+    try {
+      setBackgroundResearchRepository({
+        list: async () => [{
+          id: "bgr_copied_stale",
+          teamId: salesUser.teamId,
+          ownerId: salesUser.id,
+          entityType: "lead",
+          entityId: invLead.id,
+          company: "Gulf Aluminum Industries LLC",
+          country: "Saudi Arabia",
+          score: 85,
+          verdict: "可优先推进",
+          summary: "inherited research",
+          engine: "cli",
+          crmOnly: false,
+          payloadJson: JSON.stringify({
+            entityType: "prospect",
+            entityId: "lf_stale_cand_id",
+            company: "Gulf Aluminum Industries LLC",
+            score: 85,
+            contacts: [],
+            facts: [],
+            opportunities: [],
+            risks: [],
+            sources: []
+          }),
+          createdAt: new Date().toISOString(),
+          createdBy: salesUser.id
+        }]
+      } as never);
+      const alignedHistory = await request(`/api/ai-background-research/lead/${encodeURIComponent(invLead.id)}`, {
+        method: "GET",
+        headers: auth
+      });
+      assert.equal(alignedHistory.status, 200);
+      const alignedResearch = alignedHistory.json.research as { entityType: string; entityId: string };
+      assert.equal(alignedResearch.entityType, "lead");
+      assert.equal(alignedResearch.entityId, invLead.id);
+    } finally {
+      setBackgroundResearchRepository(previousResearchRepo);
+    }
 
     // 8) Verify activity note was recorded
     const detail = await request(`/api/leads/${encodeURIComponent(invLead.id)}`, { method: "GET", headers: auth });

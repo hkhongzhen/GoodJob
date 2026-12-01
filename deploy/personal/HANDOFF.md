@@ -1,6 +1,6 @@
 # GoodJob 个人部署交接文档
 
-更新：2026-11-30。给下一次对话（或下一位维护者）接着调试用。
+更新：2026-12-01。给下一次对话（或下一位维护者）接着调试用。
 本文刻意不含服务器 IP、SSH 密钥路径、邮箱账号和任何密码；这些在维护者本机的私有笔记里。
 
 ## 1. 现状一览
@@ -8,12 +8,12 @@
 | 项目 | 状态 |
 |---|---|
 | 部署位置 | 新加坡 VPS，Docker compose 项目名 `goodjobcrm`，网关只监听 `127.0.0.1:4188`，前面由 Caddy 反代到 `https://goodjob.360sanit.com`（**未安装**宝塔面板，`baota-update.sh` 仅为占位） |
-| 线上版本 / 分支 | 后端 `3.4.0-111bece-q20261130-005055` / 前端 `3.4.0-111bece-q20261130-004219`（基于完整包 `3.4.0-111bece-20261129-203115`）；当前主分支已合并同步至 `master`（本仓库 fork：`hkhongzhen/GoodJob`，上游 `huangguojia/GoodJob`） |
+| 线上版本 / 分支 | `gateway` / `backend` `3.4.0-4b7a9c8-q20261201-041016`、`communication` `3.4.0-4b7a9c8-20261201-030736`；已合并同步至 `master`（本仓库 fork：`hkhongzhen/GoodJob`，上游 `huangguojia/GoodJob`） |
 | 镜像模式 | `GOODJOB_IMAGE_MODE=local`（在服务器上构建；官方 registry 镜像不含本 fork 的代码）；VPS 内存 3.6GB，完整升级需带 `GOODJOB_ALLOW_LOW_MEMORY=true`；日常纯前/后端改动走 `deploy/personal/quick-deploy.sh`（约 30–60 秒） |
 | 时区 | 所有容器统一 `America/Los_Angeles`（mysql 与 Node 容器必须同一时区，否则 `expires_at > NOW()` 类判断错位） |
-| 数据库规模 | MySQL 8.4.6，262 张表 / 3910 列（含 `leads.extra_emails_json`、`customers.extra_emails_json`、`app_settings`） |
+| 数据库规模 | MySQL 8.4.6，262 张表 / 3913 列（含 `leads.whatsapp`、`leads.extra_emails_json`、`customers.extra_emails_json`、`app_settings`） |
 | Runner（双端并发） | ① **新加坡 VPS · Codex CLI**（systemd `goodjob-vps-codex-runner.service`，`arlo` 用户，`/home/arlo/.local/bin/codex` `0.171.0`，模型 `gpt-6.2-sol`，并发 `2`，已开 `GOODJOB_CODEX_WEB_SEARCH=live` + **无头 Chromium 152 + Playwright MCP `goodjob_browser`** `127.0.0.1:8931/mcp` / CDP `8933` + Ubuntu 24.04 AppArmor 配置 `/etc/apparmor.d/goodjob-playwright-chrome`，直连 `127.0.0.1:4188`）<br>② **Mac 本机 Runner**（`com.goodjob.local-runner.prod` LaunchAgent，指向本仓库 `goodjob-runner/dist/cli.js`，WorkBuddy CLI `2.185.0`，并发 `2`） |
-| WhatsApp | 已允许 Baileys（非官方通道），见第 4 节；账号创建/扫码**尚未验证** |
+| WhatsApp | 已允许 Baileys（非官方通道）并修复 405 握手/二维码问题，已验证扫码登录与线索/客户联通 |
 
 ## 2. 目录与命令（在服务器上）
 
@@ -86,13 +86,37 @@
    - 线上历史断链数据已完成一次性无损自愈（44 条已发信候选全部补齐并入线索、55 条邮件活动、64 份背调、48 封历史邮件补归属）。
 7. **部署提速**：新增 `deploy/personal/quick-deploy.sh`（日常前/后端增量发布约 30–60 秒）并优化 `pack.sh` 内 `Dockerfile.backend` 的 `--chown` 避免全量扫描 `node_modules`。
 
+## 3.7 2026-12-01 本轮已完成并上线功能
+
+1. **即刻沟通（`whatsapp-plugin`）阶段一/二稳定性与安全修复 + Baileys 405/二维码修复**：
+   - 合并 `whatsapp-plugin` 阶段一/二稳定性、鉴权及代理安全加固（`phase1-fixes.test.ts`、`phase2-security-stability.test.ts`）；
+   - 修复 WhatsApp Baileys `fetchLatestBaileysVersion()` 返回过期版本号被服务端 `405` 拒连导致不出二维码的问题（[baileys-provider.ts](whatsapp-plugin/src/server/providers/baileys-provider.ts)：优先调用 `fetchLatestWaWebVersion()`、使用 `Browsers.macOS("Chrome")` 指纹、遇到 `405` 清空缓存版本）。
+2. **退信线索新增/更换邮箱后恢复发信**：
+   - 修复 `outreach-journey.ts`、`server-core.ts`：当退信线索补充备用邮箱或更换有效主邮箱后，自动解除 `bounced` 发信阻断并切换到未退信邮箱继续生成/发送开发信。
+3. **线索 × WhatsApp 全链路打通**：
+   - 新增前后端国家感知国际号码 E.164 归一化工具（`backend/src/phone-normalization.ts`、`frontend/src/modules/phone-normalization.ts`）及 `leads.whatsapp` 字段；
+   - WhatsApp 绑定与消息收发支持 `entityType: "lead"`，线索抽屉新增 WA 聊天/记录弹窗与 AI 一键破冰话术接口；
+   - 线索转为客户时自动继承 `whatsapp` 并无缝迁移绑定与历史消息；`whatsapp-followup-sync.ts` 支持自动匹配已有线索（测试见 `backend/src/lead-whatsapp-test.ts`）。
+4. **AI WhatsApp 破冰话术精调**：
+   - `/api/whatsapp/entities/:entityType/:entityId/icebreaker` 自动清洗个人姓名（如 `Bob_Chen` → `Bob Chen`）、避开与公司名重复的 `email_sender_name`、过滤 `General Enquiries` 等泛称呼；
+   - 收紧 AI 提示词至 2–3 句 / 25–40 词，只匹配 1 个最贴合客户业务的树脂体系与优势、禁止无关应用举例与手册套话，并按决策人角色自适应收尾提问。
+5. **背调「审阅完整报告 / 调整写回」修复与升级**：
+   - 修复候选转线索时 `copyEntityResearch` 未重写 `payload_json` 导致写回串号回原候选的问题，并在 `GET /api/ai-background-research/:entityType/:entityId` 兜底对齐当前请求对象；
+   - 修复前端写回候选后刷新列表请求 `/api/website-opportunities` 报 `404` 的问题（改为 `/api/tools/website-opportunities`）；
+   - 背调写回弹窗、写回接口及自动补全全面接入 `whatsapp` 字段，并按「决策人 → 业务/技术 → 通用联系」权重排序展示多联系人号码。
+6. **即刻沟通右侧栏极简聚焦改版**：
+   - 新增 `GET /api/whatsapp/crm-context`，按当前会话关联的 `crmContactId` / 绑定 / E.164 号码严格隔离返回对应的客户或线索、背调摘要、跟进记录与专属待办，彻底消除未命中客户时串入其他公司待办的问题；
+   - 线索态支持内联切换跟进阶段/意向、写跟进与一键转为客户；未建档号码提供一键新建线索表单；移除冗余的「渠道身份」「翻译策略」并将「AI 会话分析」收起为默认折叠区块。
+7. **协作与热发布工具链完善**：
+   - 仓库根目录新增 `AGENTS.md` 协作与发布规范；`deploy/personal/quick-deploy.sh` 支持在热更 `frontend` 时同步更新 `whatsapp-plugin/dist`。
+
 ## 4. Baileys（非官方 WhatsApp 通道）
 
 - whatsapp-plugin 的生产模式原本强制 `WHATSAPP_OFFICIAL_ONLY=true`。新增显式开关 `WHATSAPP_ALLOW_UNOFFICIAL_IN_PRODUCTION`（默认关闭，不设则行为与上游一致），见 `whatsapp-plugin/src/server/config.ts`、`app.ts`，测试在 `whatsapp-plugin/tests/config.test.ts`。
 - `pack.sh` 默认设 `WHATSAPP_OFFICIAL_ONLY=false` + 该开关；`GOODJOB_ALLOW_BAILEYS=false` 可关闭。
 - 风险：Baileys 不是官方接口，可能被限制/封号；服务器是机房 IP，风险高于家用网络。用备用号，低频使用。通信容器内存上限 384MB，先只挂一个号。
 - 登录会话存在 MySQL（用 `SESSION_MASTER_KEY` 加密），随 `backup.sh` 备份。
-- **未验证**：在服务器页面创建 Baileys 账号并扫码。下一步：WhatsApp 页 → 通道选「Baileys 免费非官方通道」→ 勾风险确认 → 创建 → 扫码登录；失败看 `goodjobcrm-communication-1` 日志。
+- **已验证并加固**：已验证 Baileys 账号创建与扫码登录；`whatsapp-plugin/src/server/providers/baileys-provider.ts` 已优先采用 `fetchLatestWaWebVersion()` + `Browsers.macOS("Chrome")`，并在握手返回 `405` 时清理版本缓存以防止断线后不出二维码。
 
 ## 5. 2026-11-19 事故：后端崩溃循环（已修）
 

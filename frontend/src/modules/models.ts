@@ -3136,6 +3136,7 @@ export interface Lead {
   email: string;
   extraEmails?: ContactEmailEntry[];
   phone: string;
+  whatsapp?: string;
   wechat: string;
   source: string;
   sourceType?: string;
@@ -3543,6 +3544,7 @@ export interface AgentUiAction {
 export interface WhatsAppMessage {
   id: string;
   customerId: string;
+  entityType?: "customer" | "lead";
   direction: "inbound" | "outbound";
   content: string;
   contentTranslated: string;
@@ -3555,6 +3557,7 @@ export interface WhatsAppMessage {
 export interface WhatsAppBinding {
   id: string;
   customerId: string;
+  entityType?: "customer" | "lead";
   phoneNumber: string;
   waProfileName: string;
   lastMessageAt: string;
@@ -3570,6 +3573,8 @@ export interface WhatsAppBinding {
 
 export interface WhatsAppThread {
   customerId: string;
+  entityType?: "customer" | "lead";
+  entityId?: string;
   company: string;
   country: string;
   contact: string;

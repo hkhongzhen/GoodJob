@@ -76,7 +76,7 @@ const CLI_OK = '{"summary":"客户询问样品进度并等待我方安排","wort
 const CLI_SKIP = '{"summary":"","worthRecording":false}';
 
 interface TestRig {
-  store: { customers: any[]; customerActivities: any[]; leads?: any[]; internalMessages: any[]; persistCalls: number };
+  store: { customers: any[]; customerActivities: any[]; leads?: any[]; leadActivities: any[]; internalMessages: any[]; persistCalls: number };
   leads: Array<Record<string, unknown>>;
   deps: FollowupSyncDeps;
   refineTasks: RefineTask[];
@@ -86,6 +86,7 @@ interface TestRig {
 
 function rig(options: {
   customers?: any[];
+  existingLeads?: any[];
   aiConfig?: AiModelConfig | null;
   aiCall?: FollowupSyncDeps["aiCall"];
   cliRun?: FollowupSyncDeps["cliRun"];
@@ -94,7 +95,8 @@ function rig(options: {
   const store: TestRig["store"] = {
     customers: options.customers ?? [],
     customerActivities: [],
-    leads: options.withLeadStore ? [] : undefined,
+    leads: options.existingLeads ?? (options.withLeadStore ? [] : undefined),
+    leadActivities: [],
     internalMessages: [],
     persistCalls: 0,
     async persist() {
@@ -107,6 +109,7 @@ function rig(options: {
   const refineTasks: RefineTask[] = [];
   const deps: FollowupSyncDeps = {
     customersOf: () => store.customers,
+    leadsOf: () => store.leads ?? [],
     aiConfig: () => options.aiConfig === undefined ? modelConfig() : options.aiConfig,
     createLead: (_user, input) => {
       leads.push(input);
@@ -437,6 +440,86 @@ async function behaviorTests() {
         runId: "run_12", runDate: RUN_DATE, timezone: "Asia/Shanghai", conversations: []
       }, rig11.deps);
       check("空批次：无明细、无站内信", result.outcomes.length === 0 && result.notificationSent === false && rig11.store.internalMessages.length === 0);
+    } finally {
+      restoreStore(previous);
+    }
+  }
+
+  // 12. 未命中客户但命中唯一已有线索（支持本地号+国家推导）→ 写线索跟进、推进阶段、同日重跑改写、AI 补全改写同一条。
+  {
+    const previous = getStore();
+    const existingLead = {
+      id: "lead_eg_1",
+      company: "Al Dawlia 21",
+      country: "Egypt",
+      phone: "01220922228",
+      whatsapp: "",
+      stage: "新线索",
+      status: "new",
+      deletedAt: ""
+    };
+    const rig12 = rig({ existingLeads: [existingLead] });
+    try {
+      const conv = conversation({
+        conversationId: "wa:201220922228@c.us",
+        contactName: "Haitham",
+        contactPhone: "+201220922228"
+      });
+      const preview = previewWhatsappFollowupSync(USER, {
+        runDate: RUN_DATE,
+        conversations: [{ conversationId: conv.conversationId, contactName: conv.contactName, contactPhone: conv.contactPhone }]
+      }, rig12.deps);
+      check("预演：0 客户 + 1 已有线索 → lead 且带 leadId", preview[0]?.match === "lead" && preview[0]?.leadId === "lead_eg_1", preview[0]);
+
+      const first = await runWhatsappFollowupSync(USER, {
+        runId: "run_13", runDate: RUN_DATE, timezone: "Asia/Shanghai", conversations: [conv]
+      }, rig12.deps);
+      check(
+        "命中已有线索：写入 leadActivities 且不新建重复线索",
+        first.outcomes[0]?.kind === "lead"
+          && first.outcomes[0]?.leadId === "lead_eg_1"
+          && Boolean(first.outcomes[0]?.activityId)
+          && rig12.leads.length === 0
+          && rig12.store.leadActivities.length === 1,
+        first.outcomes[0]
+      );
+      check("命中已有线索：新线索自动推进为已联系", existingLead.stage === "已联系" && existingLead.status === "following", existingLead);
+
+      const second = await runWhatsappFollowupSync(USER, {
+        runId: "run_14", runDate: RUN_DATE, timezone: "Asia/Shanghai",
+        conversations: [{ ...conv, priorActivityId: first.outcomes[0]?.activityId || undefined }]
+      }, rig12.deps);
+      check("命中已有线索同日重跑：改写原跟进记录而非新增", rig12.store.leadActivities.length === 1 && second.outcomes[0]?.activityId === first.outcomes[0]?.activityId);
+
+      await rig12.drainRefines();
+      const refined = String(rig12.store.leadActivities[0]?.content || "");
+      check("命中已有线索后台补全：改写同一条 leadActivity", refined.includes("客户询问样品进度并等待我方安排"), refined);
+    } finally {
+      restoreStore(previous);
+    }
+  }
+
+  // 13. 未命中客户但命中 >=2 条重复线索 → 歧义跳过不乱写。
+  {
+    const previous = getStore();
+    const rig13 = rig({
+      existingLeads: [
+        { id: "lead_dup_1", company: "Dup Lead A", country: "Egypt", phone: "01220922228", stage: "新线索", status: "new", deletedAt: "" },
+        { id: "lead_dup_2", company: "Dup Lead B", country: "Egypt", phone: "+201220922228", stage: "新线索", status: "new", deletedAt: "" }
+      ]
+    });
+    try {
+      const preview = previewWhatsappFollowupSync(USER, {
+        runDate: RUN_DATE,
+        conversations: [{ conversationId: "wa:dup", contactName: "Haitham", contactPhone: "+201220922228" }]
+      }, rig13.deps);
+      check("预演：多条线索撞号 → ambiguous", preview[0]?.match === "ambiguous", preview[0]);
+
+      const result = await runWhatsappFollowupSync(USER, {
+        runId: "run_15", runDate: RUN_DATE, timezone: "Asia/Shanghai",
+        conversations: [conversation({ conversationId: "wa:dup", contactName: "Haitham", contactPhone: "+201220922228" })]
+      }, rig13.deps);
+      check("同步：多条线索撞号跳过不写", result.outcomes[0]?.status === "skipped" && result.outcomes[0]?.ambiguousWith === 2 && rig13.store.leadActivities.length === 0, result.outcomes[0]);
     } finally {
       restoreStore(previous);
     }

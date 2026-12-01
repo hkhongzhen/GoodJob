@@ -15,6 +15,9 @@ async function request(path: string, options: RequestInit = {}) {
 const store = getStore();
 const config = store.aiModelConfigs.find((item) => item.ownerId === "u_sales_shirley");
 const originalConfig = config ? structuredClone(config) : null;
+const originalLeadsCount = store.leads.length;
+const originalLogsCount = store.outboundEmailLogs.length;
+const originalTouchpointsCount = store.prospectTouchpoints.length;
 
 try {
   const login = await request("/api/auth/login", { method: "POST", body: JSON.stringify({ email: "shirley@goodjob.com", password: "goodjob123" }) });
@@ -50,8 +53,100 @@ try {
   assert.equal(stageSubjects.size, 1, "首触与日常跟进都按当前阶段写，主题应一致（同阶段同一封信）");
   const explicitAi = await request("/api/development-email/draft", { method: "POST", headers: { authorization }, body: JSON.stringify({ entityType: "lead", entityId: "l1", scenario: "custom_goal", goal: "Invite the customer to a short video meeting", requireAi: true }) });
   assert.equal(explicitAi.response.status, 400, "only an explicit AI request may reach the configured model");
-  console.log(JSON.stringify({ ok: true, scenarios: scenarios.length }));
+
+  // 退信线索新增有效邮箱后，应能正常生成草稿并自动切换到新邮箱
+  const bouncedLeadId = "l_bounce_recovery_test";
+  const now = new Date().toISOString();
+  store.leads.push({
+    id: bouncedLeadId,
+    company: "Aluminum Extruded Shapes",
+    contact: "Jordan",
+    country: "United States",
+    email: "bounced@aluminum-shapes.example",
+    phone: "",
+    wechat: "",
+    source: "手工录入",
+    sourceType: "manual",
+    sourceChannel: "manual",
+    sourceCampaign: "",
+    externalId: "",
+    sourceUrl: "",
+    intent: "高",
+    stage: "已联系",
+    status: "following",
+    ownerId: "u_sales_shirley",
+    teamId: "europe",
+    estimatedAmount: 10000,
+    nextFollowAt: "",
+    lastActivityAt: now,
+    remark: "Test bounced lead recovery",
+    convertedCustomerId: "",
+    convertedDealId: "",
+    createdAt: now
+  });
+  store.outboundEmailLogs.push({
+    id: "oel_bounce_recovery_test",
+    teamId: "europe",
+    ownerId: "u_sales_shirley",
+    messageId: "<bounce_recovery_test@goodjob>",
+    entityType: "lead",
+    entityId: bouncedLeadId,
+    to: "bounced@aluminum-shapes.example",
+    subject: "Aluminum extrusion inquiry",
+    source: "development_email_send",
+    dispatchStatus: "sent",
+    sentAt: now,
+    bouncedAt: now,
+    openCount: 0,
+    clickCount: 0,
+    createdAt: now
+  });
+  store.prospectTouchpoints.push({
+    id: "ptp_bounce_recovery_test",
+    teamId: "europe",
+    ownerId: "u_sales_shirley",
+    prospectCandidateId: "",
+    leadId: bouncedLeadId,
+    channel: "email",
+    direction: "inbound",
+    contactValue: "mailer-daemon@example.com",
+    subject: "Delivery Status Notification (Failure)",
+    content: "550 5.1.1 User unknown",
+    requestId: "req_bounce_recovery_test",
+    occurredAt: now,
+    createdAt: now,
+    eventType: "bounce",
+    replyClassification: "bounced"
+  });
+
+  const blockedDraft = await request("/api/development-email/draft", {
+    method: "POST",
+    headers: { authorization },
+    body: JSON.stringify({ entityType: "lead", entityId: bouncedLeadId, scenario: "first_touch", requireAi: false })
+  });
+  assert.equal(blockedDraft.response.status, 400, "未新增有效邮箱前，退信线索仍应拒绝生成草稿");
+  assert.match(String(blockedDraft.json.message || ""), /联系方式退信/u);
+
+  const patchLead = await request(`/api/leads/${bouncedLeadId}`, {
+    method: "PATCH",
+    headers: { authorization },
+    body: JSON.stringify({ extraEmails: [{ email: "valid@aluminum-shapes.example", source: "人工补充" }] })
+  });
+  assert.equal(patchLead.response.ok, true, "补充备用邮箱应成功");
+
+  const recoveredDraft = await request("/api/development-email/draft", {
+    method: "POST",
+    headers: { authorization },
+    body: JSON.stringify({ entityType: "lead", entityId: bouncedLeadId, scenario: "first_touch", requireAi: false })
+  });
+  assert.equal(recoveredDraft.response.ok, true, "退信线索新增有效邮箱后应能正常生成草稿");
+  assert.equal(recoveredDraft.json.draft.to, "valid@aluminum-shapes.example", "草稿收件人应自动切换为新添加的未退信邮箱");
+
+  console.log(JSON.stringify({ ok: true, scenarios: scenarios.length, bounceRecoveryVerified: true }));
 } finally {
+  store.leads.length = originalLeadsCount;
+  store.outboundEmailLogs.length = originalLogsCount;
+  store.prospectTouchpoints.length = originalTouchpointsCount;
   if (config && originalConfig) Object.assign(config, originalConfig);
   await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
 }

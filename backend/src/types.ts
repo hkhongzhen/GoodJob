@@ -891,6 +891,7 @@ export interface Lead {
   email: string;
   extraEmails?: ContactEmailEntry[];
   phone: string;
+  whatsapp?: string;
   wechat: string;
   source: string;
   intent: string;
@@ -958,6 +959,7 @@ export interface LeadActivity {
 export interface WhatsAppMessage {
   id: string;
   customerId: string;
+  entityType?: "customer" | "lead";
   direction: "inbound" | "outbound";
   content: string;
   contentTranslated: string;
@@ -970,6 +972,7 @@ export interface WhatsAppMessage {
 export interface WhatsAppBinding {
   id: string;
   customerId: string;
+  entityType?: "customer" | "lead";
   phoneNumber: string;
   waProfileName: string;
   lastMessageAt: string;

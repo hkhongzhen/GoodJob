@@ -91,10 +91,11 @@ perl -0pi -e 's#(log "启动应用容器"\n)#log "执行个人部署修复（官
 grep -q 'personal-fixups.sh' "$D/install.sh" || { echo "install.sh 补丁未生效（personal-fixups）" >&2; exit 1; }
 cp "$P/deploy/personal/personal-fixups.sh" "$D/personal-fixups.sh"
 
-# 4) compose.yml：统一时区 + 后端持久卷。
+# 4) compose.yml：统一时区 + 后端持久卷 + 打通 communication -> backend 内网地址并默认关闭 Docker 内无效的 CLI 预热。
 perl -0pi -e '
   s/TZ: Asia\/Shanghai/TZ: $ENV{GOODJOB_TZ}/g;
   s/(    environment: &(?:backend|communication)_environment\n      NODE_ENV: production\n)/$1      TZ: $ENV{GOODJOB_TZ}\n/g;
+  s/(      MEDIA_STORAGE_PATH: \/data\/media\n)/$1      CRM_BASE_URL: http:\/\/backend:4188\n      GOODJOB_CLI_WARM: "false"\n/g;
   s/(    secrets: \*backend_secrets\n    networks:\n      - private\n    volumes:\n      - uploads_data:\/app\/uploads\n)/$1      - backend_private:\/app\/backend\/.data\n/;
   s/(  uploads_data:\n    name: goodjobcrm_uploads_data\n)/$1  backend_private:\n    name: goodjobcrm_backend_private\n/;
 ' "$D/compose.yml"
@@ -102,6 +103,8 @@ tz_count=$(grep -c "TZ: $GOODJOB_TZ" "$D/compose.yml" || true)
 [[ "$tz_count" == "4" ]] || { echo "compose.yml 时区补丁未生效（期望 4 处，实际 $tz_count）" >&2; exit 1; }
 if grep -q 'Asia/Shanghai' "$D/compose.yml"; then echo "compose.yml 仍含 Asia/Shanghai" >&2; exit 1; fi
 [[ "$(grep -c 'backend_private' "$D/compose.yml" || true)" == "3" ]] || { echo "compose.yml 持久卷补丁未生效" >&2; exit 1; }
+grep -q 'CRM_BASE_URL: http://backend:4188' "$D/compose.yml" || { echo "compose.yml CRM_BASE_URL 补丁未生效" >&2; exit 1; }
+grep -q 'GOODJOB_CLI_WARM: "false"' "$D/compose.yml" || { echo "compose.yml GOODJOB_CLI_WARM 补丁未生效" >&2; exit 1; }
 
 if [[ "$GOODJOB_ALLOW_BAILEYS" == "true" ]]; then
   perl -0pi -e 's/      WHATSAPP_OFFICIAL_ONLY: "true"\n/      WHATSAPP_OFFICIAL_ONLY: "false"\n      WHATSAPP_ALLOW_UNOFFICIAL_IN_PRODUCTION: "true"\n/' "$D/compose.yml"
@@ -109,13 +112,14 @@ if [[ "$GOODJOB_ALLOW_BAILEYS" == "true" ]]; then
   grep -q 'WHATSAPP_OFFICIAL_ONLY: "false"' "$D/compose.yml" || { echo "compose.yml Baileys 补丁未生效（OFFICIAL_ONLY）" >&2; exit 1; }
 fi
 
-# 5) Dockerfile.backend：改用 COPY --chown=node:node，避免每次构建对整个 /app/node_modules 递归 chown 耗时 2 分钟+。
+# 5) Dockerfile.backend：改用 COPY --chown=node:node，避免每次构建对整个 /app/node_modules 递归 chown 耗时 2 分钟+；
+#    同时确保所有工作区目录与 package.json 归属 node:node 且可读（umask 027 会让 root 复制的 package.json 变成 0640，导致 uid=1000 读不到 exports）。
 perl -0pi -e '
   s/^COPY (backend\/dist|backend\/resources|integration-sdk\/dist|agent-knowledge|agent-skills|deploy\/fontconfig) /COPY --chown=node:node $1 /mg;
-  s/&& chown -R node:node \/app \/home\/node/&& chown node:node \/app && chown -R node:node \/home\/node/;
+  s/&& chown -R node:node \/app \/home\/node/&& chown node:node \/app \/app\/package.json \/app\/package-lock.json \/app\/backend \/app\/backend\/package.json \/app\/frontend \/app\/frontend\/package.json \/app\/integration-sdk \/app\/integration-sdk\/package.json \/app\/integration-worker \/app\/integration-worker\/package.json && chmod a+r \/app\/package.json \/app\/package-lock.json \/app\/*\/package.json && chown -R node:node \/home\/node/;
 ' "$D/Dockerfile.backend"
 grep -q 'COPY --chown=node:node backend/dist backend/dist' "$D/Dockerfile.backend" || { echo "Dockerfile.backend 补丁未生效（COPY --chown）" >&2; exit 1; }
-grep -q 'chown node:node /app && chown -R node:node /home/node' "$D/Dockerfile.backend" || { echo "Dockerfile.backend 补丁未生效（chown）" >&2; exit 1; }
+grep -q 'chmod a+r /app/package.json' "$D/Dockerfile.backend" || { echo "Dockerfile.backend 补丁未生效（chown/chmod）" >&2; exit 1; }
 
 bash -n "$D/install.sh" "$D/configure.sh" "$D/personal-fixups.sh"
 

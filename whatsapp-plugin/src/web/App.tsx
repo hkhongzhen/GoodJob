@@ -2,9 +2,11 @@ import { Component, type ErrorInfo, type ReactNode, useCallback, useEffect, useR
 import {
   Activity,
   Bot,
+  ChevronDown,
   CircleAlert,
   ContactRound,
   MessageSquareText,
+  MoreHorizontal,
   Network,
   SlidersHorizontal,
   ClipboardCheck,
@@ -28,18 +30,23 @@ import { TrainingPage } from "./pages/TrainingPage";
 
 type View = "accounts" | "workspace" | "contacts" | "routing" | "access" | "ai" | "diagnostics" | "automation" | "training" | "readiness";
 
-const views: Array<{ id: View; label: string; icon: typeof Smartphone }> = [
-  { id: "accounts", label: "账号与扫码", icon: Smartphone },
+const primaryViews: Array<{ id: View; label: string; icon: typeof Smartphone }> = [
   { id: "workspace", label: "会话", icon: MessageSquareText },
   { id: "contacts", label: "联系人", icon: ContactRound },
-  { id: "routing", label: "线索路由", icon: Network },
-  { id: "access", label: "接入设置", icon: SlidersHorizontal },
+  { id: "accounts", label: "账号与扫码", icon: Smartphone },
   { id: "ai", label: "AI 翻译", icon: Bot },
   { id: "training", label: "训练与自动回复", icon: GraduationCap },
-  { id: "diagnostics", label: "诊断", icon: Activity },
   { id: "automation", label: "自动化节奏", icon: TimerReset }
-  ,{ id: "readiness", label: "商业上线", icon: ClipboardCheck }
 ];
+
+const secondaryViews: Array<{ id: View; label: string; icon: typeof Smartphone }> = [
+  { id: "routing", label: "线索路由", icon: Network },
+  { id: "access", label: "接入设置", icon: SlidersHorizontal },
+  { id: "diagnostics", label: "诊断", icon: Activity },
+  { id: "readiness", label: "商业上线", icon: ClipboardCheck }
+];
+
+const allViews = [...primaryViews, ...secondaryViews];
 
 class WorkspaceErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
   state = { failed: false };
@@ -69,10 +76,12 @@ export function App() {
   const embedded = launchParams.get("embedded") === "1";
   const requestedView = launchParams.get("view");
   const accountsQuery = useAccounts();
-  const [view, setView] = useState<View>(() => views.some((item) => item.id === requestedView) ? requestedView as View : "workspace");
+  const [view, setView] = useState<View>(() => allViews.some((item) => item.id === requestedView) ? requestedView as View : "workspace");
   const [selectedAccountId, setSelectedAccountId] = useState<string | undefined>(launchParams.get("accountId") || undefined);
   const [requestedConversationId, setRequestedConversationId] = useState<string | undefined>(launchParams.get("conversationId") || undefined);
   const [lastEvent, setLastEvent] = useState<RealtimeEvent | null>(null);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
   const initialQrRouteHandled = useRef(false);
   const onEvent = useCallback((event: RealtimeEvent) => setLastEvent(event), []);
   const openConversation = useCallback((accountId: string, conversationId: string) => {
@@ -84,6 +93,24 @@ export function App() {
   useRealtimeInvalidation(onEvent);
 
   useEffect(() => {
+    if (!moreMenuOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(event.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMoreMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [moreMenuOpen]);
+
+  useEffect(() => {
     if (!selectedAccountId && accountsQuery.data?.[0]) setSelectedAccountId(accountsQuery.data[0].id);
     if (selectedAccountId && accountsQuery.data && !accountsQuery.data.some((item) => item.id === selectedAccountId)) {
       setSelectedAccountId(accountsQuery.data[0]?.id);
@@ -93,12 +120,13 @@ export function App() {
   useEffect(() => {
     if (initialQrRouteHandled.current || !accountsQuery.data) return;
     initialQrRouteHandled.current = true;
-    if (!requestedConversationId && accountsQuery.data.some((account) => account.status === "waiting_qr" && account.qrDataUrl)) {
+    if (!requestedView && !requestedConversationId && accountsQuery.data.some((account) => account.status === "waiting_qr" && account.qrDataUrl)) {
       setView("accounts");
     }
-  }, [accountsQuery.data, requestedConversationId]);
+  }, [accountsQuery.data, requestedConversationId, requestedView]);
 
   const selectedAccount = accountsQuery.data?.find((item) => item.id === selectedAccountId);
+  const activeSecondary = secondaryViews.find((item) => item.id === view);
 
   return (
     <div className={`app-shell ${embedded ? "is-embedded" : ""}`}>
@@ -108,7 +136,7 @@ export function App() {
           <span className="product-name">即刻沟通</span>
         </div>
         <nav className="primary-nav" aria-label="主导航">
-          {views.map((item) => {
+          {primaryViews.map((item) => {
             const Icon = item.icon;
             return (
               <button
@@ -119,27 +147,67 @@ export function App() {
                 aria-label={item.label}
                 aria-current={view === item.id ? "page" : undefined}
                 title={item.label}
-                onClick={() => setView(item.id)}
+                onClick={() => {
+                  setView(item.id);
+                  setMoreMenuOpen(false);
+                }}
               >
                 <Icon size={16} />
                 <span>{item.label}</span>
               </button>
             );
           })}
+          <div className="nav-more-wrap" ref={moreMenuRef}>
+            <button
+              type="button"
+              className={`nav-more-trigger ${activeSecondary ? "is-active" : ""}`}
+              aria-haspopup="menu"
+              aria-expanded={moreMenuOpen}
+              title={activeSecondary ? `更多 · ${activeSecondary.label}` : "更多设置与诊断"}
+              onClick={() => setMoreMenuOpen((open) => !open)}
+            >
+              <MoreHorizontal size={16} />
+              <span>{activeSecondary ? activeSecondary.label : "更多"}</span>
+              <ChevronDown size={13} className={`nav-more-chevron ${moreMenuOpen ? "is-open" : ""}`} />
+            </button>
+            {moreMenuOpen && (
+              <div className="nav-more-menu" role="menu">
+                {secondaryViews.map((item) => {
+                  const Icon = item.icon;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="menuitem"
+                      data-view={item.id}
+                      className={view === item.id ? "is-active" : ""}
+                      onClick={() => {
+                        setView(item.id);
+                        setMoreMenuOpen(false);
+                      }}
+                    >
+                      <Icon size={15} />
+                      <span>{item.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </nav>
         <div className="header-status">
           <span className={`live-dot ${selectedAccount?.status === "connected" ? "is-online" : ""}`} />
-          <span>{selectedAccount?.name ?? "未选择账号"}</span>
+          <span title={selectedAccount?.name ?? "未选择账号"}>{selectedAccount?.name ?? "未选择账号"}</span>
           <Wifi size={15} />
         </div>
       </header>
 
       <main className="app-main">
-        {view === "accounts" && (
-          <AccountsPage selectedAccountId={selectedAccountId} onSelectAccount={setSelectedAccountId} onOpenWorkspace={() => setView("workspace")} onOpenAccessSettings={() => setView("access")} />
-        )}
-        {view === "workspace" && (
-          <WorkspaceErrorBoundary>
+        <WorkspaceErrorBoundary key={view}>
+          {view === "accounts" && (
+            <AccountsPage selectedAccountId={selectedAccountId} onSelectAccount={setSelectedAccountId} onOpenWorkspace={() => setView("workspace")} onOpenAccessSettings={() => setView("access")} />
+          )}
+          {view === "workspace" && (
             <WorkspacePage
               selectedAccountId={selectedAccountId}
               requestedConversationId={requestedConversationId}
@@ -147,16 +215,16 @@ export function App() {
               onSelectAccount={setSelectedAccountId}
               onManageAccounts={() => setView("accounts")}
             />
-          </WorkspaceErrorBoundary>
-        )}
-        {view === "contacts" && <ContactsPage selectedAccountId={selectedAccountId} onSelectAccount={setSelectedAccountId} onOpenConversation={openConversation} />}
-        {view === "routing" && <RoutingPage />}
-        {view === "access" && <AccessSettingsPage selectedAccountId={selectedAccountId} onManageAccounts={() => setView("accounts")} />}
-        {view === "ai" && <AiSettingsPage />}
-        {view === "training" && <TrainingPage />}
-        {view === "diagnostics" && <DiagnosticsPage lastEvent={lastEvent} />}
-        {view === "automation" && <AutomationPage />}
-        {view === "readiness" && <CommercialReadinessPage onNavigate={setView} />}
+          )}
+          {view === "contacts" && <ContactsPage selectedAccountId={selectedAccountId} onSelectAccount={setSelectedAccountId} onOpenConversation={openConversation} />}
+          {view === "routing" && <RoutingPage />}
+          {view === "access" && <AccessSettingsPage selectedAccountId={selectedAccountId} onManageAccounts={() => setView("accounts")} />}
+          {view === "ai" && <AiSettingsPage />}
+          {view === "training" && <TrainingPage />}
+          {view === "diagnostics" && <DiagnosticsPage lastEvent={lastEvent} />}
+          {view === "automation" && <AutomationPage />}
+          {view === "readiness" && <CommercialReadinessPage onNavigate={setView} />}
+        </WorkspaceErrorBoundary>
       </main>
     </div>
   );

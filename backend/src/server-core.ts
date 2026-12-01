@@ -1,4 +1,5 @@
 import { currentAiModelConfig, listAiModelConfigs } from "./ai-model-selection.js";
+import { formatPhoneForStorage, normalizeInternationalPhone } from "./phone-normalization.js";
 /**
  * GoodJob CRM API 共享内核：应用实例、全局中间件与权限闸、跨模块共享的辅助函数与运行时状态。
  * 各业务路由在 routes/*.ts，由 server.ts 按原顺序注册。
@@ -2109,6 +2110,7 @@ export const leadWritableSchema = z.object({
   email: z.string().optional().default(""),
   extraEmails: z.array(z.union([z.string(), contactEmailEntrySchema])).max(12).optional(),
   phone: z.string().optional().default(""),
+  whatsapp: z.string().optional().default(""),
   wechat: z.string().optional().default(""),
   source: z.string().optional().default("手动录入"),
   intent: z.enum(["高", "中", "低"]).optional().default("中"),
@@ -2148,7 +2150,8 @@ export function resolveLeadWebsite(lead?: Pick<Lead, "sourceUrl" | "company"> | 
   return normalizeResearchWebsiteUrl(lead.sourceUrl) || normalizeResearchWebsiteUrl(lead.company);
 }
 
-export type LeadIntake = z.infer<typeof leadWritableSchema> & {
+export type LeadIntake = Omit<z.infer<typeof leadWritableSchema>, "whatsapp"> & {
+  whatsapp?: string;
   occurredAt?: string;
   rawPayload?: unknown;
 };
@@ -2170,6 +2173,8 @@ export function createLeadFromSource(user: SessionUser, input: LeadIntake) {
   const resolvedSourceUrl = input.sourceUrl?.trim()
     || normalizeResearchWebsiteUrl(input.website)
     || normalizeResearchWebsiteUrl(input.company);
+  const resolvedPhone = formatPhoneForStorage(input.phone, input.country);
+  const resolvedWhatsapp = formatPhoneForStorage(input.whatsapp, input.country);
   const lead: Lead = {
     id: `lead_${uniquePart}`,
     company: input.company,
@@ -2177,7 +2182,8 @@ export function createLeadFromSource(user: SessionUser, input: LeadIntake) {
     country: input.country,
     email: input.email,
     extraEmails: normalizeContactEmailEntries(input.email, input.extraEmails),
-    phone: input.phone,
+    phone: resolvedPhone,
+    whatsapp: resolvedWhatsapp,
     wechat: input.wechat,
     source: input.source,
     sourceType: input.sourceType,
@@ -3463,6 +3469,77 @@ export async function persistBackgroundResearchRecord(user: SessionUser, researc
   }
 }
 
+const RESEARCH_DECISION_MAKER_RE = /ceo|chief executive|founder|co-founder|owner|president|managing director|general manager|vice president|\bvp\b|director|head of|purchasing|procurement|supply chain|buyer|chairman|\bcoo\b|\bcfo\b|\bgm\b|总裁|总经理|创始人|采购总监|采购经理|董事长/iu;
+const RESEARCH_BUSINESS_ROLE_RE = /sales|export|import|commercial|business development|account|engineer|technical|operations|manager|project|销售|外贸|业务|工程|技术|经理/iu;
+
+function researchRoleTier(title?: string, name?: string): 1 | 2 | 3 {
+  const combined = `${title || ""} ${name || ""}`.trim();
+  if (!combined) return 3;
+  if (RESEARCH_DECISION_MAKER_RE.test(combined)) return 1;
+  if (RESEARCH_BUSINESS_ROLE_RE.test(combined)) return 2;
+  return 3;
+}
+
+interface RankedResearchPhoneCandidate {
+  phone: string;
+  normalized: string;
+  name: string;
+  title: string;
+  roleTier: 1 | 2 | 3;
+  isExplicitWhatsapp: boolean;
+}
+
+function rankResearchPhoneCandidates(data: Partial<BackgroundResearchPayload>, country: string): RankedResearchPhoneCandidate[] {
+  const deduped = new Map<string, RankedResearchPhoneCandidate>();
+  const push = (rawPhone: string, meta: { name?: string; title?: string; isExplicitWhatsapp?: boolean }) => {
+    const clean = String(rawPhone || "").trim();
+    if (!clean || !/\d{6,}/.test(clean)) return;
+    const normalized = normalizeInternationalPhone(clean, country);
+    const key = (normalized || clean.replace(/\D/gu, "")).toLowerCase();
+    if (!key) return;
+    const roleTier = researchRoleTier(meta.title, meta.name);
+    const candidate: RankedResearchPhoneCandidate = {
+      phone: normalized || clean,
+      normalized,
+      name: String(meta.name || "").trim(),
+      title: String(meta.title || "").trim(),
+      roleTier,
+      isExplicitWhatsapp: Boolean(meta.isExplicitWhatsapp)
+    };
+    const existing = deduped.get(key);
+    if (!existing) {
+      deduped.set(key, candidate);
+      return;
+    }
+    if (
+      candidate.roleTier < existing.roleTier
+      || (candidate.roleTier === existing.roleTier && candidate.isExplicitWhatsapp && !existing.isExplicitWhatsapp)
+      || (candidate.roleTier === existing.roleTier && !existing.name && candidate.name)
+    ) {
+      deduped.set(key, {
+        ...candidate,
+        isExplicitWhatsapp: existing.isExplicitWhatsapp || candidate.isExplicitWhatsapp
+      });
+    } else if (candidate.isExplicitWhatsapp && !existing.isExplicitWhatsapp) {
+      existing.isExplicitWhatsapp = true;
+    }
+  };
+  for (const kp of data.keyPeople || []) {
+    if (kp.phone) push(kp.phone, { name: kp.name, title: kp.title });
+  }
+  for (const c of data.contacts || []) {
+    if (/电话|phone|whatsapp/iu.test(c.channel || "")) {
+      push(c.value, { isExplicitWhatsapp: /whatsapp/iu.test(c.channel || "") });
+    }
+  }
+  return [...deduped.values()].sort((left, right) => {
+    if (left.roleTier !== right.roleTier) return left.roleTier - right.roleTier;
+    if (left.isExplicitWhatsapp !== right.isExplicitWhatsapp) return left.isExplicitWhatsapp ? -1 : 1;
+    if (Boolean(left.name) !== Boolean(right.name)) return left.name ? -1 : 1;
+    return 0;
+  });
+}
+
 export async function autoSaveResearchForReview(
   user: SessionUser,
   research: unknown,
@@ -3509,13 +3586,24 @@ export async function autoSaveResearchForReview(
   for (const f of data.facts || []) {
     if (/邮箱|email/iu.test(String(f.label || ""))) pushEmail(f.value, "", "", "后台背调");
   }
-  const primaryPerson = (data.keyPeople || []).find((kp) => kp.name || kp.phone);
+  const rankedPeople = [...(data.keyPeople || [])]
+    .filter((kp) => kp.name || kp.phone)
+    .sort((left, right) => {
+      const leftTier = researchRoleTier(left.title, left.name);
+      const rightTier = researchRoleTier(right.title, right.name);
+      if (leftTier !== rightTier) return leftTier - rightTier;
+      if (Boolean(left.name) !== Boolean(right.name)) return left.name ? -1 : 1;
+      return (right.phone ? 1 : 0) - (left.phone ? 1 : 0);
+    });
+  const primaryPerson = rankedPeople.find((kp) => Boolean(kp.name?.trim())) || rankedPeople[0];
   const foundContact = primaryPerson?.name
     ? [primaryPerson.name, primaryPerson.title].filter(Boolean).join(" · ")
     : "";
-  const foundPhone = primaryPerson?.phone
-    || (data.contacts || []).find((c) => /电话|phone|whatsapp/iu.test(c.channel))?.value.trim()
-    || "";
+  const phoneCandidates = rankResearchPhoneCandidates(data, foundCountry);
+  const foundPhone = phoneCandidates[0]?.phone || "";
+  const explicitWa = phoneCandidates.find((item) => item.isExplicitWhatsapp);
+  const foundWhatsapp = explicitWa?.phone
+    || (phoneCandidates[0]?.normalized ? phoneCandidates[0].normalized : "");
 
   const updatedFields: string[] = [];
   let displayCompany = foundCompany || String(data.company || "");
@@ -3545,8 +3633,12 @@ export async function autoSaveResearchForReview(
         if (merged.added.length) updatedFields.push(`邮箱(${merged.added.length}个)`);
       }
       if (foundPhone && isPlaceholder(lead.phone)) {
-        lead.phone = foundPhone;
+        lead.phone = formatPhoneForStorage(foundPhone, lead.country);
         updatedFields.push("电话");
+      }
+      if (foundWhatsapp && isPlaceholder(lead.whatsapp)) {
+        lead.whatsapp = formatPhoneForStorage(foundWhatsapp, lead.country);
+        updatedFields.push("WhatsApp");
       }
       if (foundBusiness && isPlaceholder(lead.remark)) {
         lead.remark = foundBusiness.slice(0, 1200);
@@ -4350,9 +4442,13 @@ function buildEntityCandidateEmails(
   entityType: "lead" | "customer" | "prospect_candidate",
   entityId: string,
   primaryEmail: string,
-  extras: ContactEmailEntry[] = []
+  extras: ContactEmailEntry[] = [],
+  linkedScopes: Array<{ entityType: "lead" | "customer" | "prospect_candidate"; entityId: string }> = []
 ): { defaultEmail: string; candidateEmails: CandidateEmailOption[] } {
-  const logs = store.outboundEmailLogs.filter((item) => item.entityType === entityType && item.entityId === entityId);
+  const scopes = [{ entityType, entityId }, ...linkedScopes].filter((scope) => Boolean(scope.entityId));
+  const logs = store.outboundEmailLogs.filter((item) =>
+    scopes.some((scope) => item.entityType === scope.entityType && item.entityId === scope.entityId)
+  );
   const bouncedByEmail = new Map<string, string>();
   const repliedByEmail = new Map<string, string>();
   for (const log of logs) {
@@ -4400,8 +4496,11 @@ export function developmentEmailEntity(user: SessionUser, entityType: Background
   if (entityType === "lead") {
     const lead = store.leads.find((item) => item.id === entityId && canSeeOwner(user, item.ownerId, item.teamId));
     if (!lead) return null;
+    const linkedScopes: Array<{ entityType: "lead" | "customer" | "prospect_candidate"; entityId: string }> = [];
+    if (lead.externalId) linkedScopes.push({ entityType: "prospect_candidate", entityId: lead.externalId });
+    if (lead.convertedCustomerId) linkedScopes.push({ entityType: "customer", entityId: lead.convertedCustomerId });
     const { defaultEmail, candidateEmails } = buildEntityCandidateEmails(
-      store, user.teamId, "lead", lead.id, lead.email || "", lead.extraEmails || []
+      store, user.teamId, "lead", lead.id, lead.email || "", lead.extraEmails || [], linkedScopes
     );
     return {
       entityType,
@@ -4425,8 +4524,11 @@ export function developmentEmailEntity(user: SessionUser, entityType: Background
       .match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) || [];
     const primary = regexEmails[0] || "";
     const extraEntries = regexEmails.slice(1).map((email) => ({ email, source: "候选提取" }));
+    const linkedScopes: Array<{ entityType: "lead" | "customer" | "prospect_candidate"; entityId: string }> = [];
+    if (candidate.leadId) linkedScopes.push({ entityType: "lead", entityId: candidate.leadId });
+    if (candidate.customerId) linkedScopes.push({ entityType: "customer", entityId: candidate.customerId });
     const { defaultEmail, candidateEmails } = buildEntityCandidateEmails(
-      store, user.teamId, "prospect_candidate", candidate.id, primary, extraEntries
+      store, user.teamId, "prospect_candidate", candidate.id, primary, extraEntries, linkedScopes
     );
     return {
       entityType,
@@ -4453,8 +4555,14 @@ export function developmentEmailEntity(user: SessionUser, entityType: Background
     ...(customer.extraEmails || []),
     ...contactTextEmails.map((email) => ({ email, source: "单据联系人" }))
   ];
+  const linkedLead = store.leads.find((item) => item.convertedCustomerId === customer.id && !item.deletedAt);
+  const linkedScopes: Array<{ entityType: "lead" | "customer" | "prospect_candidate"; entityId: string }> = [];
+  if (linkedLead) {
+    linkedScopes.push({ entityType: "lead", entityId: linkedLead.id });
+    if (linkedLead.externalId) linkedScopes.push({ entityType: "prospect_candidate", entityId: linkedLead.externalId });
+  }
   const { defaultEmail, candidateEmails } = buildEntityCandidateEmails(
-    store, user.teamId, "customer", customer.id, primaryEmail, extraEntries
+    store, user.teamId, "customer", customer.id, primaryEmail, extraEntries, linkedScopes
   );
   const deals = store.deals.filter((deal) => deal.customerId === customer.id);
   return {

@@ -14,7 +14,7 @@ import {
   LEAD_ACTIVITY_LABEL, LEAD_PAGE_SIZE, LEAD_STAGES, LEAD_STATUS_LABEL, LEAD_STATUS_TONE, leadFollowState,
   leadSourceLabel, leadStageTone, refreshDashboardOnly
 } from "./dashboard";
-import { renderCustomers } from "./customers";
+import { normalizeWhatsAppPhone, renderCustomers } from "./customers";
 import {
   PROSPECT_PAGE_SIZE, bindProcurementContextActions, prospectFilteredRows, prospectRequestId,
   renderProcurementContextPanel
@@ -23,7 +23,7 @@ import { amount, badge, escapeHtml, qs, qsa } from "./shared";
 import { countryFlag, isContactDockRowAction, leadContactDockSubject, refreshContactDock, selectLeadForContact } from "./customer-detail";
 import { openDecisionMakerLookupModal, openDevelopmentEmail, openWebsiteInvestigateModal, openWhatsAppForContact, researchButtonIcon, setBackgroundResearchSourceOverride } from "./development-email";
 import { bindEmailVerifyControls, emailVerifyControlHtml } from "./email-verification";
-import { whatsAppEntryAttrs, whatsAppEntryClass } from "./whatsapp";
+import { openWhatsAppThreadForEntity, whatsAppEntryAttrs, whatsAppEntryClass, whatsAppWebLink } from "./whatsapp";
 import { api, toast } from "./ui";
 import { defaultFutureDate, renderPipeline } from "./deals";
 
@@ -248,10 +248,12 @@ function renderLeadDrawer(
   const inTrash = Boolean(lead.deletedAt);
   const sourceEvent = sourceEvents[0];
   const website = leadWebsiteUrl(lead, sourceEvent);
+  const rawWaPhone = lead.whatsapp || lead.phone || "";
+  const leadWaPhone = normalizeWhatsAppPhone(rawWaPhone, lead.country || "");
   const fields: Array<[string, string, boolean?]> = [
     ["公司官网", website || "—", Boolean(website)],
     ["联系人", lead.contact || "—"], ["国家/地区", lead.country || "—"], ["邮箱", lead.email || "—"],
-    ["电话", lead.phone || "—"], ["微信", lead.wechat || "—"], ["预估金额", amount(lead.estimatedAmount || 0)]
+    ["电话", lead.phone || "—"], ["WhatsApp", leadWaPhone || lead.whatsapp || "—"], ["微信", lead.wechat || "—"], ["预估金额", amount(lead.estimatedAmount || 0)]
   ];
   const sourceFields: Array<[string, string]> = [
     ["来源类型", sourceTypeText(sourceEvent?.sourceType || lead.sourceType)],
@@ -269,7 +271,7 @@ function renderLeadDrawer(
   drawer.innerHTML = `
     <div class="drawer-head">
       <div><h2>${escapeHtml(lead.company)}</h2><p>${escapeHtml(lead.country || "—")} · ${escapeHtml(lead.contact || "—")}</p></div>
-      <div class="lead-drawer-head-actions">${inTrash ? "" : `<button class="${whatsAppEntryClass(lead.phone || "")}" id="leadWhatsAppButton" ${whatsAppEntryAttrs(lead.phone || "", "该线索未维护电话 / WhatsApp 号码，补齐后再联系")}>WhatsApp</button><button class="btn" id="leadDevelopmentEmailButton">写开发信</button><button class="btn primary ai-entry-button" id="leadAiResearchButton">${researchButtonIcon()}背景调查</button>`}${badge(inTrash ? "垃圾箱" : (LEAD_STATUS_LABEL[lead.status] || lead.status), inTrash ? "red" : (LEAD_STATUS_TONE[lead.status] || ""))}<button class="btn icon-only" id="leadDrawerClose" title="关闭">×</button></div>
+      <div class="lead-drawer-head-actions">${inTrash ? "" : `<button class="${whatsAppEntryClass(rawWaPhone, "btn", lead.country || "")}" id="leadWhatsAppButton" ${whatsAppEntryAttrs(rawWaPhone, "该线索未维护电话 / WhatsApp 号码，补齐后再联系", lead.country || "")}>WhatsApp</button><button class="btn" id="leadDevelopmentEmailButton">写开发信</button><button class="btn primary ai-entry-button" id="leadAiResearchButton">${researchButtonIcon()}背景调查</button>`}${badge(inTrash ? "垃圾箱" : (LEAD_STATUS_LABEL[lead.status] || lead.status), inTrash ? "red" : (LEAD_STATUS_TONE[lead.status] || ""))}<button class="btn icon-only" id="leadDrawerClose" title="关闭">×</button></div>
     </div>
     ${lead.remark ? `<p class="lead-remark">${escapeHtml(lead.remark)}</p>` : ""}
     ${inTrash ? `
@@ -354,9 +356,9 @@ function renderLeadDrawer(
 
   qs("#leadDrawerClose", drawer)?.addEventListener("click", closeLeadDrawer);
   qs<HTMLButtonElement>("#leadWhatsAppButton", drawer)?.addEventListener("click", () => {
-    void openWhatsAppForContact({ phone: lead.phone || "", displayName: lead.contact || lead.company });
+    openLeadWhatsAppModal(lead);
   });
-  qs<HTMLButtonElement>("#leadDevelopmentEmailButton", drawer)?.addEventListener("click", () => openDevelopmentEmail("lead", lead.id, lead.company, "leads", lead.phone || ""));
+  qs<HTMLButtonElement>("#leadDevelopmentEmailButton", drawer)?.addEventListener("click", () => openDevelopmentEmail("lead", lead.id, lead.company, "leads", lead.whatsapp || lead.phone || "", lead.country || ""));
   qs<HTMLButtonElement>("#leadEditContactButton", drawer)?.addEventListener("click", () => openLeadContactModal(lead, website));
   qs<HTMLButtonElement>("#leadLookupDecisionMakerButton", drawer)?.addEventListener("click", () => {
     openDecisionMakerLookupModal({
@@ -841,6 +843,129 @@ async function addLeadActivity(id: string) {
   }
 }
 
+function openLeadWhatsAppModal(lead: Lead) {
+  const rawSource = lead.whatsapp || lead.phone || "";
+  const normalized = normalizeWhatsAppPhone(rawSource, lead.country || "");
+  const inferred = Boolean(
+    rawSource
+    && normalized
+    && !rawSource.trim().startsWith("+")
+    && !rawSource.replace(/\D/gu, "").startsWith("00")
+  );
+  openModal(`WhatsApp 联系 · ${lead.company}`, `
+    <div class="form-grid">
+      <label class="form-field full">WhatsApp 号码（E.164）
+        <input id="leadWaPhoneInput" type="tel" value="${escapeHtml(normalized || rawSource)}" placeholder="例如 +201220922228">
+        ${inferred ? `<small style="color:#16866f">已根据国家「${escapeHtml(lead.country)}」自动补全国际区号（原号码：${escapeHtml(rawSource)}）</small>` : ""}
+      </label>
+      <label class="form-field full">破冰 / 跟进话术（英文，可编辑后预填到网页版）
+        <textarea id="leadWaMessageInput" rows="5" placeholder="点击下方「AI 生成破冰话术」，或直接输入英文消息…"></textarea>
+        <small id="leadWaIcebreakerMeta" style="color:var(--text-2,#666)">发送由你在网页版 WhatsApp 中点击确认；使用「预填打开并记录跟进」会自动写入线索跟进与「即刻沟通」。</small>
+      </label>
+    </div>
+  `, `
+    <button class="btn" type="button" id="leadWaOpenWorkbenchBtn">进入即刻沟通</button>
+    <button class="btn" type="button" id="leadWaOpenDirectBtn">直接打开网页版</button>
+    <button class="btn" type="button" id="leadWaGenerateBtn">AI 生成破冰话术</button>
+    <button class="btn primary" type="button" id="leadWaSendAndLogBtn">预填打开并记录跟进</button>
+  `);
+
+  const resolvePhone = () => {
+    const raw = qs<HTMLInputElement>("#leadWaPhoneInput")?.value.trim() || "";
+    return normalizeWhatsAppPhone(raw, lead.country || "");
+  };
+
+  qs<HTMLButtonElement>("#leadWaOpenDirectBtn")?.addEventListener("click", () => {
+    const phone = resolvePhone();
+    const url = phone ? whatsAppWebLink(phone) : "";
+    if (!phone || !url) {
+      toast("请填写包含国家码的有效 WhatsApp 号码", "error");
+      return;
+    }
+    window.open(url, "_blank", "noopener,noreferrer");
+  });
+
+  qs<HTMLButtonElement>("#leadWaOpenWorkbenchBtn")?.addEventListener("click", async () => {
+    const phone = resolvePhone();
+    if (phone) {
+      await api(`/api/whatsapp/entities/lead/${encodeURIComponent(lead.id)}/binding`, {
+        method: "POST",
+        body: JSON.stringify({ phoneNumber: phone, waProfileName: lead.contact || "" })
+      }).catch(() => null);
+    }
+    closeModal();
+    closeLeadDrawer();
+    void openWhatsAppThreadForEntity("lead", lead.id);
+  });
+
+  qs<HTMLButtonElement>("#leadWaGenerateBtn")?.addEventListener("click", async () => {
+    const button = qs<HTMLButtonElement>("#leadWaGenerateBtn");
+    const textarea = qs<HTMLTextAreaElement>("#leadWaMessageInput");
+    const meta = qs<HTMLElement>("#leadWaIcebreakerMeta");
+    const phoneInput = qs<HTMLInputElement>("#leadWaPhoneInput");
+    if (button) button.disabled = true;
+    try {
+      const result = await api<{ message: string; phone: string; researchUsed: boolean; engine: string }>(
+        `/api/whatsapp/entities/lead/${encodeURIComponent(lead.id)}/icebreaker`,
+        { method: "POST", body: "{}" }
+      );
+      if (textarea) textarea.value = result.message;
+      if (phoneInput && !phoneInput.value.trim() && result.phone) phoneInput.value = result.phone;
+      if (meta) {
+        meta.textContent = `${result.researchUsed ? "已结合最新背调" : "通用破冰模板"} · 来源：${result.engine}`;
+      }
+    } catch (error) {
+      toast(error instanceof Error ? error.message : "破冰话术生成失败", "error");
+    } finally {
+      if (button) button.disabled = false;
+    }
+  });
+
+  qs<HTMLButtonElement>("#leadWaSendAndLogBtn")?.addEventListener("click", async () => {
+    const button = qs<HTMLButtonElement>("#leadWaSendAndLogBtn");
+    const phone = resolvePhone();
+    const text = qs<HTMLTextAreaElement>("#leadWaMessageInput")?.value.trim() || "";
+    if (!phone) {
+      toast("请填写包含国家码的有效 WhatsApp 号码", "error");
+      return;
+    }
+    if (text.length < 5) {
+      toast("请先生成或输入要发送的 WhatsApp 消息", "error");
+      return;
+    }
+    const url = whatsAppWebLink(phone, text);
+    if (!url) {
+      toast("WhatsApp 号码格式无效", "error");
+      return;
+    }
+    if (button) button.disabled = true;
+    try {
+      window.open(url, "_blank", "noopener,noreferrer");
+      await Promise.all([
+        api(`/api/leads/${encodeURIComponent(lead.id)}/activities`, {
+          method: "POST",
+          body: JSON.stringify({ type: "whatsapp", content: `[WhatsApp] ${text.slice(0, 500)}` })
+        }),
+        api(`/api/whatsapp/entities/lead/${encodeURIComponent(lead.id)}/binding`, {
+          method: "POST",
+          body: JSON.stringify({ phoneNumber: phone, waProfileName: lead.contact || "" })
+        }).then(() => api(`/api/whatsapp/entities/lead/${encodeURIComponent(lead.id)}/messages`, {
+          method: "POST",
+          body: JSON.stringify({ direction: "outbound", content: text })
+        }))
+      ]);
+      closeModal();
+      await reloadLeads();
+      if (state.selectedLeadId === lead.id && qs("#leadDrawer")?.classList.contains("open")) await openLead(lead.id);
+      toast("已在 WhatsApp 预填消息，并同步到线索跟进与即刻沟通");
+    } catch (error) {
+      toast(error instanceof Error ? error.message : "跟进记录写入失败（WhatsApp 页面已打开）", "error");
+    } finally {
+      if (button) button.disabled = false;
+    }
+  });
+}
+
 function openLeadContactModal(lead: Lead, resolvedWebsite = "") {
   const existingExtras = (lead.extraEmails || []).map((item) => item.email).join("\n");
   openModal("编辑基础与联系方式", `
@@ -850,7 +975,8 @@ function openLeadContactModal(lead: Lead, resolvedWebsite = "") {
       <label class="form-field">国家/地区<input name="country" value="${escapeHtml(lead.country || "")}"></label>
       <label class="form-field">联系人<input name="contact" value="${escapeHtml(lead.contact || "")}"></label>
       <label class="form-field">主邮箱<input name="email" type="email" value="${escapeHtml(lead.email || "")}"></label>
-      <label class="form-field">电话 / WhatsApp<input name="phone" type="tel" value="${escapeHtml(lead.phone || "")}"></label>
+      <label class="form-field">电话<input name="phone" type="tel" value="${escapeHtml(lead.phone || "")}"></label>
+      <label class="form-field">WhatsApp<input name="whatsapp" type="tel" placeholder="例如 +201220922228" value="${escapeHtml(lead.whatsapp || "")}"></label>
       <label class="form-field">微信<input name="wechat" value="${escapeHtml(lead.wechat || "")}"></label>
       <label class="form-field full">备用邮箱（每行一个，可同时保存多个）<textarea name="extraEmailsText" rows="3" placeholder="例如 info@company.com&#10;sales@company.com">${escapeHtml(existingExtras)}</textarea></label>
       <label class="form-field full">需求备注<textarea name="remark" rows="2">${escapeHtml(lead.remark || "")}</textarea></label>

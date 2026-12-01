@@ -138,6 +138,8 @@ export interface OutreachJourneyEntity {
   company: string;
   contact: string;
   email: string;
+  candidateEmails?: string[];
+  bouncedExtraEmails?: string[];
   country: string;
   website: string;
   ownerId: string;
@@ -153,16 +155,68 @@ export interface OutreachJourneyEntity {
   nextFollowAt: string;
 }
 
+const JOURNEY_EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/giu;
+
+function extractEmails(text?: string) {
+  return (text || "").match(JOURNEY_EMAIL_RE) || [];
+}
+
 function ownerNameOf(store: CrmStore, ownerId: string) {
   return store.users.find((user) => user.id === ownerId)?.name || "";
 }
 
 function emailFromCandidate(candidate: WebsiteOpportunity) {
-  const direct = (candidate.contactInfo || "").match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/iu)?.[0];
+  const direct = extractEmails(candidate.contactInfo)[0];
   return direct
     || (candidate.extractedContacts || []).flatMap((item) => item.emails || [])[0]
     || candidate.lastDevelopmentEmailTo
     || "";
+}
+
+function collectEntityEmails(
+  customer?: Customer,
+  lead?: Lead,
+  candidate?: WebsiteOpportunity
+): { candidateEmails: string[]; bouncedExtraEmails: string[] } {
+  const candidateEmails: string[] = [];
+  const seen = new Set<string>();
+  const pushMany = (values: Array<string | undefined>) => {
+    for (const raw of values) {
+      for (const email of extractEmails(raw)) {
+        const clean = email.trim();
+        const key = clean.toLowerCase();
+        if (!clean || seen.has(key)) continue;
+        seen.add(key);
+        candidateEmails.push(clean);
+      }
+    }
+  };
+
+  pushMany([
+    customer?.email,
+    ...(customer?.extraEmails || []).map((item) => item.email),
+    customer?.documentContact,
+    customer?.contact,
+    lead?.email,
+    ...(lead?.extraEmails || []).map((item) => item.email)
+  ]);
+  if (candidate) {
+    pushMany([
+      candidate.contactInfo,
+      candidate.contact,
+      ...(candidate.extractedContacts || []).flatMap((item) => item.emails || []),
+      candidate.lastDevelopmentEmailTo
+    ]);
+  }
+
+  const bouncedSet = new Set<string>();
+  for (const item of [...(customer?.extraEmails || []), ...(lead?.extraEmails || [])]) {
+    if (!item?.bouncedAt) continue;
+    for (const email of extractEmails(item.email)) {
+      bouncedSet.add(email.trim().toLowerCase());
+    }
+  }
+  return { candidateEmails, bouncedExtraEmails: [...bouncedSet] };
 }
 
 export function resolveOutreachJourneyEntity(
@@ -200,13 +254,17 @@ export function resolveOutreachJourneyEntity(
   const ownerId = customer?.ownerId || lead?.ownerId || candidate?.ownerId || "";
   const teamId = customer?.teamId || lead?.teamId || candidate?.teamId || "";
   const suppressedReason = candidate?.excludedReason || "";
+  const { candidateEmails, bouncedExtraEmails } = collectEntityEmails(customer, lead, candidate);
+  const primaryEmail = customer?.email || lead?.email || (candidate ? emailFromCandidate(candidate) : "") || candidateEmails[0] || "";
 
   return {
     entityType,
     entityId: id,
     company: customer?.company || lead?.company || candidate?.company || "",
     contact: customer?.contact || lead?.contact || candidate?.contact || "",
-    email: customer?.email || lead?.email || (candidate ? emailFromCandidate(candidate) : ""),
+    email: primaryEmail,
+    candidateEmails,
+    bouncedExtraEmails,
     country: customer?.country || lead?.country || candidate?.country || "",
     website: customer?.website || candidate?.website || "",
     ownerId,
@@ -562,6 +620,34 @@ export interface OutreachJourneyStageSnapshot {
   lastReplyLabel: string;
 }
 
+function isBounceReply(reply?: OutreachJourneyReply) {
+  return Boolean(reply && (reply.eventType === "bounce" || reply.classification === "bounced"));
+}
+
+function collectBouncedEmails(
+  entity: OutreachJourneyEntity,
+  emails: OutreachJourneyEmail[],
+  replies: OutreachJourneyReply[]
+) {
+  const bounced = new Set<string>();
+  for (const email of emails) {
+    if (!email.bouncedAt) continue;
+    for (const addr of extractEmails(email.recipient)) {
+      bounced.add(addr.trim().toLowerCase());
+    }
+  }
+  for (const reply of replies) {
+    if (!isBounceReply(reply)) continue;
+    for (const addr of extractEmails(reply.contactValue)) {
+      bounced.add(addr.trim().toLowerCase());
+    }
+  }
+  for (const addr of entity.bouncedExtraEmails || []) {
+    if (addr) bounced.add(addr.trim().toLowerCase());
+  }
+  return bounced;
+}
+
 function deriveStage(
   entity: OutreachJourneyEntity,
   emails: OutreachJourneyEmail[],
@@ -573,18 +659,35 @@ function deriveStage(
   const lastReplyAt = lastReply?.occurredAt || "";
   const lastReplyClassification = lastReply?.classification || "";
 
+  const bouncedEmails = collectBouncedEmails(entity, emails, replies);
+  const availableEmails = entity.candidateEmails?.length
+    ? entity.candidateEmails
+    : (entity.email ? [entity.email] : []);
+  const healthyEmails = availableEmails.filter((addr) => !bouncedEmails.has(addr.trim().toLowerCase()));
+  const bounceBlocking = isBounceReply(lastReply) && (bouncedEmails.size === 0 || healthyEmails.length === 0);
+
+  if (healthyEmails.length > 0 && (!entity.email || bouncedEmails.has(entity.email.trim().toLowerCase()))) {
+    entity.email = healthyEmails[0]!;
+  }
+
+  const effectiveReply = bounceBlocking
+    ? lastReply
+    : [...replies].reverse().find((reply) => !isBounceReply(reply));
+  const effectiveClassification = effectiveReply?.classification || "";
+  const effectiveOutboundCount = emails.filter((email) => !email.bouncedAt).length;
+
   let key: OutreachJourneyStageKey;
-  if (lastReply?.eventType === "bounce" || lastReplyClassification === "bounced") {
+  if (bounceBlocking) {
     key = "bounced";
-  } else if (NEGATIVE_CLASSIFICATIONS.includes(lastReplyClassification as ProspectReplyClassification)) {
+  } else if (NEGATIVE_CLASSIFICATIONS.includes(effectiveClassification as ProspectReplyClassification)) {
     key = "replied_negative";
-  } else if (lastReply) {
+  } else if (effectiveReply) {
     key = "replied_interested";
   } else if (entity.convertedToCustomer || entity.convertedToLead) {
     key = "converted";
-  } else if (outboundCount >= 2) {
+  } else if (effectiveOutboundCount >= 2) {
     key = "following_up";
-  } else if (outboundCount === 1) {
+  } else if (effectiveOutboundCount === 1) {
     key = "first_touch_sent";
   } else {
     key = "not_contacted";
@@ -761,6 +864,21 @@ export class MysqlBackgroundResearchRepository {
     const source = await this.list(teamId, fromEntityType, fromEntityId, 1);
     const latest = source[0];
     if (!latest) return false;
+    let payloadJson = latest.payloadJson;
+    try {
+      const parsed = JSON.parse(latest.payloadJson || "null") as Record<string, unknown> | null;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        parsed.entityType = toEntityType;
+        parsed.entityId = toEntityId;
+        if (parsed.research && typeof parsed.research === "object" && !Array.isArray(parsed.research)) {
+          (parsed.research as Record<string, unknown>).entityType = toEntityType;
+          (parsed.research as Record<string, unknown>).entityId = toEntityId;
+        }
+        payloadJson = JSON.stringify(parsed);
+      }
+    } catch {
+      // ignore invalid legacy JSON and preserve raw string
+    }
     await this.save({
       id: `bgr_cp_${fromEntityId.slice(-16)}_${toEntityId.slice(-16)}`.slice(0, 64),
       teamId: latest.teamId,
@@ -774,7 +892,7 @@ export class MysqlBackgroundResearchRepository {
       summary: latest.summary,
       engine: latest.engine,
       crmOnly: latest.crmOnly,
-      payloadJson: latest.payloadJson,
+      payloadJson,
       createdBy: latest.createdBy
     });
     return true;

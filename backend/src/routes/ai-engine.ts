@@ -17,6 +17,7 @@ import { lookupDecisionMakerContacts, type DecisionMakerLookupContact } from "..
 import { companyNameFromWebsiteReference, normalizeWebsiteReference, withProspectVerificationReport } from "../prospect-verification.js";
 import { type Lead, type SessionUser, type WebsiteOpportunity } from "../types.js";
 import { getStore } from "../store.js";
+import { formatPhoneForStorage } from "../phone-normalization.js";
 import { queueWebsiteProbe, waitForWebsiteProbeAttempt, WebsiteProbeError } from "../website-probe.js";
 import {
   asyncRoute,
@@ -240,7 +241,11 @@ export function registerAiEngineRoutes(app: Express) {
     const parsePayload = (raw: string) => {
       try {
         const parsed = JSON.parse(raw || "null") as Record<string, unknown> | null;
-        return (parsed?.research as Record<string, unknown>) ?? parsed;
+        const inner = (parsed?.research as Record<string, unknown>) ?? parsed;
+        if (inner && typeof inner === "object" && !Array.isArray(inner)) {
+          return { ...inner, entityType: entityType.data, entityId };
+        }
+        return inner;
       } catch {
         return null;
       }
@@ -280,6 +285,7 @@ export function registerAiEngineRoutes(app: Express) {
       email: z.string().trim().max(180).optional(),
       extraEmails: z.array(z.union([z.string(), contactEmailEntrySchema])).max(12).optional(),
       phone: z.string().trim().max(80).optional(),
+      whatsapp: z.string().trim().max(80).optional(),
       remark: z.string().trim().max(1200).optional(),
       summary: z.string().trim().max(1200).optional(),
       verdict: z.string().trim().max(160).optional(),
@@ -305,7 +311,8 @@ export function registerAiEngineRoutes(app: Express) {
       } else if (body.email && lead.extraEmails?.length) {
         lead.extraEmails = normalizeContactEmailEntries(lead.email, lead.extraEmails);
       }
-      if (body.phone) { lead.phone = body.phone; updatedFields.push("电话"); }
+      if (body.phone) { lead.phone = formatPhoneForStorage(body.phone, lead.country); updatedFields.push("电话"); }
+      if (body.whatsapp) { lead.whatsapp = formatPhoneForStorage(body.whatsapp, lead.country); updatedFields.push("WhatsApp"); }
       const remarkText = body.remark || body.business || "";
       if (remarkText) {
         lead.remark = lead.remark && !lead.remark.includes(remarkText)
@@ -349,7 +356,8 @@ export function registerAiEngineRoutes(app: Express) {
       } else if (body.email && customer.extraEmails?.length) {
         customer.extraEmails = normalizeContactEmailEntries(customer.email, customer.extraEmails);
       }
-      if (body.phone) { customer.phone = body.phone; updatedFields.push("电话"); }
+      if (body.phone) { customer.phone = formatPhoneForStorage(body.phone, customer.country); updatedFields.push("电话"); }
+      if (body.whatsapp) { customer.whatsapp = formatPhoneForStorage(body.whatsapp, customer.country); updatedFields.push("WhatsApp"); }
       if (body.recordNote || updatedFields.length) {
         const noteParts = [
           body.verdict ? `背调结论（${body.score ?? "-"}分）：${body.verdict}` : "已保存背调资料",
@@ -378,8 +386,8 @@ export function registerAiEngineRoutes(app: Express) {
     if (body.website) { prospect.website = normalizeResearchWebsiteUrl(body.website) || body.website; updatedFields.push("官网"); }
     if (body.business) { prospect.business = body.business; updatedFields.push("主营业务"); }
     if (body.contact) { prospect.contact = body.contact; updatedFields.push("联系人"); }
-    if (body.email || body.phone) {
-      const incoming = [body.email, body.phone].filter(Boolean) as string[];
+    if (body.email || body.phone || body.whatsapp) {
+      const incoming = [body.email, body.phone, body.whatsapp].filter(Boolean) as string[];
       const existingTokens = String(prospect.contactInfo || "")
         .split(/\s*(?:\||\/|;|；|,|，)\s*/u)
         .map((token) => token.trim())

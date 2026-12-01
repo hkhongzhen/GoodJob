@@ -241,6 +241,196 @@
       min-height: 100vh;
       display: grid;
       grid-template-columns: 248px minmax(0, 1fr);
+      transition: grid-template-columns .22s cubic-bezier(.22, 1, .36, 1);
+    }
+
+    .sidebar-collapse-toggle {
+      flex: none;
+      width: 34px;
+      height: 34px;
+      display: inline-grid;
+      place-items: center;
+      padding: 0;
+      border: 1px solid transparent;
+      border-radius: 9px;
+      background: transparent;
+      color: #6b7688;
+      cursor: pointer;
+      transition: background .16s ease, color .16s ease, border-color .16s ease;
+    }
+
+    .sidebar-collapse-toggle:hover {
+      background: #f2f5fa;
+      color: var(--ink);
+    }
+
+    .sidebar-collapse-toggle svg {
+      width: 17px;
+      height: 17px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.9;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    body.sidebar-collapsed:not(.platform-mode) .shell {
+      grid-template-columns: 68px minmax(0, 1fr);
+    }
+
+    body.sidebar-collapsed .sidebar {
+      padding: 14px 8px 12px;
+      align-items: center;
+    }
+
+    body.sidebar-collapsed .sidebar .brand {
+      justify-content: center;
+      width: 100%;
+      padding: 4px 0 13px;
+      gap: 0;
+    }
+
+    body.sidebar-collapsed .sidebar .brand > div:last-child {
+      display: none;
+    }
+
+    body.sidebar-collapsed .sidebar .brand-mark {
+      width: 38px;
+      height: 38px;
+      flex: 0 0 38px;
+    }
+
+    body.sidebar-collapsed .sidebar .nav {
+      width: 100%;
+      align-items: center;
+    }
+
+    body.sidebar-collapsed .sidebar .nav-primary {
+      width: 100%;
+    }
+
+    body.sidebar-collapsed .sidebar .nav-primary button {
+      position: relative;
+      grid-template-columns: 1fr;
+      justify-items: center;
+      gap: 0;
+      padding: 0;
+      width: 44px;
+      height: 40px;
+      margin: 0 auto;
+      overflow: visible;
+    }
+
+    body.sidebar-collapsed .sidebar .nav-primary button:hover {
+      transform: none;
+    }
+
+    body.sidebar-collapsed .sidebar .nav-primary button > span {
+      display: none;
+    }
+
+    body.sidebar-collapsed .sidebar .nav-primary button > em:not([hidden]) {
+      position: absolute;
+      top: 2px;
+      right: 1px;
+      min-width: 16px;
+      height: 16px;
+      padding: 0 4px;
+      font-size: 9px;
+      line-height: 16px;
+      border-radius: 999px;
+    }
+
+    body.sidebar-collapsed .sidebar .nav-primary button[data-view="dashboard"] > em {
+      display: none;
+    }
+
+    body.sidebar-collapsed .sidebar .nav-section {
+      width: 100%;
+    }
+
+    body.sidebar-collapsed .sidebar .nav-section-title {
+      display: grid;
+      grid-template-columns: 1fr;
+      place-items: center;
+      gap: 0;
+      padding: 0;
+      width: 44px;
+      height: 38px;
+      margin: 0 auto;
+    }
+
+    body.sidebar-collapsed .sidebar .nav-section-title > span,
+    body.sidebar-collapsed .sidebar .nav-section-title > .nav-chevron,
+    body.sidebar-collapsed .sidebar .nav-secondary-grid {
+      display: none;
+    }
+
+    body.sidebar-collapsed .sidebar-collapse-toggle .icon-collapse,
+    body.sidebar-collapsed .sidebar-footer-toggle .icon-collapse {
+      display: none;
+    }
+
+    body:not(.sidebar-collapsed) .sidebar-collapse-toggle .icon-expand,
+    body:not(.sidebar-collapsed) .sidebar-footer-toggle .icon-expand {
+      display: none;
+    }
+
+    .sidebar-footer-toggle {
+      flex: none;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      width: 100%;
+      height: 38px;
+      margin-top: auto;
+      padding: 0 12px;
+      border: 1px solid transparent;
+      border-radius: 10px;
+      background: transparent;
+      color: inherit;
+      font-size: 12.5px;
+      opacity: .78;
+      cursor: pointer;
+      transition: background .16s ease, opacity .16s ease;
+    }
+
+    .sidebar-footer-toggle:hover {
+      opacity: 1;
+      background: rgba(127, 134, 160, .16);
+    }
+
+    .sidebar-footer-toggle svg {
+      width: 18px;
+      height: 18px;
+      flex: none;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.9;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    body.sidebar-collapsed .sidebar-footer-toggle {
+      width: 44px;
+      justify-content: center;
+      padding: 0;
+    }
+
+    body.sidebar-collapsed .sidebar-footer-toggle .sidebar-toggle-label {
+      display: none;
+    }
+
+    @media (max-width: 1180px) {
+      .sidebar-footer-toggle {
+        display: none;
+      }
+    }
+
+    @media (max-width: 900px) {
+      .sidebar-collapse-toggle {
+        display: none;
+      }
     }
 
     .sidebar {
@@ -26154,11 +26344,20 @@ body.platform-mode .workspace-tabs { display:none !important; }
           </div>
         </details>
       </nav>
+      <button class="sidebar-footer-toggle" data-sidebar-toggle type="button" aria-label="收起左侧菜单栏" aria-pressed="false" title="收起左侧菜单栏（⌘B）">
+        <svg class="icon-collapse" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/><path d="m16 9-3 3 3 3"/></svg>
+        <svg class="icon-expand" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/><path d="m14 9 3 3-3 3"/></svg>
+        <span class="sidebar-toggle-label">收起菜单</span>
+      </button>
     </aside>
 
     <main class="main">
       <header class="topbar">
         <div class="top-core">
+          <button class="sidebar-collapse-toggle" id="sidebarCollapseToggle" data-sidebar-toggle type="button" aria-label="收起左侧菜单栏" aria-pressed="false" title="收起左侧菜单栏（⌘B）">
+            <svg class="icon-collapse" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/><path d="m16 9-3 3 3 3"/></svg>
+            <svg class="icon-expand" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/><path d="m14 9 3 3-3 3"/></svg>
+          </button>
           <div class="command" id="topSearchWrap">
             <button class="command-toggle" id="topSearchToggle" type="button" aria-label="全局搜索" aria-expanded="false" title="全局搜索（⌘K）">
               <svg width="17" height="17" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="m21 21-4.35-4.35M11 19a8 8 0 1 1 0-16 8 8 0 0 1 0 16Z"/></svg>
@@ -29433,8 +29632,8 @@ body.platform-mode .workspace-tabs { display:none !important; }
           #whatsapp .instant-communication-shell {
             position: relative;
             width: 100%;
-            height: calc(100dvh - 108px);
-            min-height: 560px;
+            height: calc(100dvh - 96px);
+            min-height: 440px;
           }
           #whatsapp .whatsapp-plugin-frame {
             display: block;

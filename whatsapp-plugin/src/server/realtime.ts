@@ -35,6 +35,10 @@ export class RealtimeHub {
     if (ownerUserId) this.accountOwners.set(accountId, ownerUserId);
   }
 
+  unregisterAccountOwner(accountId: string): void {
+    this.accountOwners.delete(accountId);
+  }
+
   publish<T>(eventType: string, accountId: string | null, data: T): RealtimeEvent<T> {
     const event: RealtimeEvent<T> = {
       eventId: randomUUID(),
@@ -45,6 +49,19 @@ export class RealtimeHub {
     };
     const owner = accountId ? this.accountOwners.get(accountId) : null;
     if (owner) this.socket.to(`crm-owner:${owner}`).emit("plugin:event", event);
+    this.events.emit("plugin:event", event);
+    return event;
+  }
+
+  publishToOwner<T>(eventType: string, ownerUserId: string | null | undefined, data: T): RealtimeEvent<T> {
+    const event: RealtimeEvent<T> = {
+      eventId: randomUUID(),
+      eventType,
+      accountId: null,
+      occurredAt: new Date().toISOString(),
+      data
+    };
+    if (ownerUserId) this.socket.to(`crm-owner:${ownerUserId}`).emit("plugin:event", event);
     this.events.emit("plugin:event", event);
     return event;
   }

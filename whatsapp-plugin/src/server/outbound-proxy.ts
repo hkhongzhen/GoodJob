@@ -17,8 +17,20 @@ let proxyDispatcher: Dispatcher | undefined;
 
 /** 由运行时在启动时调用一次；传空值即关闭代理（默认直连）。 */
 export function configureOutboundProxy(proxyUrl: string | undefined): void {
+  const previous = proxyDispatcher;
   const candidate = proxyUrl?.trim();
   proxyDispatcher = candidate ? new ProxyAgent(candidate) : undefined;
+  if (previous) {
+    void previous.close().catch(() => undefined);
+  }
+}
+
+export async function closeOutboundProxy(): Promise<void> {
+  const current = proxyDispatcher;
+  proxyDispatcher = undefined;
+  if (current) {
+    await current.close().catch(() => undefined);
+  }
 }
 
 export function isProxiedHost(

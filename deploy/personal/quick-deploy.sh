@@ -62,8 +62,9 @@ if [[ "$SKIP_BUILD" != "true" ]]; then
     npm run build --workspace backend
   fi
   if [[ "$DEPLOY_FRONTEND" == "true" ]]; then
-    log "本地编译 frontend..."
+    log "本地编译 frontend 与 whatsapp-plugin Web..."
     npm run build --workspace frontend
+    (cd "$REPO_ROOT/whatsapp-plugin" && npm run build:web)
   fi
 fi
 
@@ -92,6 +93,11 @@ if [[ "$DEPLOY_FRONTEND" == "true" ]]; then
   mkdir -p "$STAGE/frontend"
   rsync -a "$REPO_ROOT/frontend/dist/" "$STAGE/frontend/dist/"
   chmod -R a+rX "$STAGE/frontend/dist"
+  if [[ -f "$REPO_ROOT/whatsapp-plugin/dist/index.html" ]]; then
+    mkdir -p "$STAGE/whatsapp-plugin"
+    rsync -a "$REPO_ROOT/whatsapp-plugin/dist/" "$STAGE/whatsapp-plugin/dist/"
+    chmod -R a+rX "$STAGE/whatsapp-plugin/dist"
+  fi
 fi
 
 COMMIT="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || printf 'local')"
@@ -175,6 +181,12 @@ FROM ${GATEWAY_REPO}:${BASE_RELEASE}
 RUN rm -rf /usr/share/nginx/html/assets
 COPY frontend/dist /usr/share/nginx/html
 DOCKER
+  if [[ -f "$REMOTE_DIR/whatsapp-plugin/dist/index.html" ]]; then
+    cat >> "$REMOTE_DIR/Dockerfile.gateway.quick" <<DOCKER
+RUN rm -rf /usr/share/nginx/html/whatsapp-plugin
+COPY whatsapp-plugin/dist /usr/share/nginx/html/whatsapp-plugin
+DOCKER
+  fi
   docker build -q -f "$REMOTE_DIR/Dockerfile.gateway.quick" -t "${GATEWAY_REPO}:${NEW_RELEASE}" "$REMOTE_DIR" >/dev/null
   SERVICES+=("gateway")
 else

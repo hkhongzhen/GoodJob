@@ -218,12 +218,13 @@ export function selectCustomerForContact(customer: Customer) {
 
 /** 线索列表行 → 联系条数据（线索只有一列电话，WhatsApp 复用该号码，与线索详情一致） */
 export function leadContactDockSubject(lead: Lead): ContactDockSubject {
+  const waPhone = normalizeWhatsAppPhone(lead.whatsapp || lead.phone || "", lead.country || "") || lead.whatsapp || lead.phone || "";
   return {
     name: lead.company,
     meta: [lead.contact || "联系人待补充", lead.country || "国家待补充", lead.stage].filter(Boolean).join(" · "),
     email: lead.email || "",
     phone: lead.phone || "",
-    whatsapp: lead.phone || "",
+    whatsapp: waPhone,
     wechat: lead.wechat || "",
     onMissing: (channel) => toast(`该线索还没有${CONTACT_DOCK_LABEL[channel]}，可在线索详情里补充`)
   };

@@ -70,8 +70,8 @@ describeMysql("MySQL Communication persistence", () => {
       defaultProvider: "baileys"
     });
     await expect(repository.getMediaRetentionPolicy("mysql-default-recovery-user")).resolves.toMatchObject({
-      mode: "immediate",
-      days: 0
+      mode: "days",
+      days: 30
     });
 
     await seed(database, repository, config);

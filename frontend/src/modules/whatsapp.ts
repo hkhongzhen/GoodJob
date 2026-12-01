@@ -7,15 +7,25 @@
 import { activateNavView, closeModal, openModal, state } from "../prototype-api";
 import { type WhatsAppBinding, type WhatsAppMessage, type WhatsAppModes, type WhatsAppThread } from "./models";
 import { customerContactDetails, normalizeWhatsAppPhone } from "./customers";
-import { escapeHtml, qs, qsa } from "./shared";
+import { badge, escapeHtml, qs, qsa } from "./shared";
 import { renderCustomerDetailPage } from "./customer-detail";
+import { openLead } from "./leads";
 import { api, toast } from "./ui";
 
 let whatsappRefreshTimer = 0;
 let whatsappRefreshing = false;
+let waThreadFilter: "all" | "customer" | "lead" = "all";
 
 // ===================== WhatsApp 会话工作台 =====================
-type WhatsAppCustomerSummary = { id: string; company: string; country: string; contact: string };
+type WhatsAppEntityType = "customer" | "lead";
+type WhatsAppEntitySummary = {
+  id: string;
+  entityType?: WhatsAppEntityType;
+  company: string;
+  country: string;
+  contact: string;
+  phoneNumber?: string;
+};
 type WhatsAppBindingMode = "manual" | "twilio-api" | "web-scan";
 
 function waInitials(name: string) {
@@ -47,17 +57,18 @@ export function whatsAppWebLink(phone: string, text = "") {
 
 // WhatsApp 入口统一可用性判定。判定源就是 openWhatsAppForContact() 用的那两个函数，
 // 所以「灰」精确等于「点了必然打不开」——不会出现按钮亮着、点下去才弹错的落差。
-export function whatsAppEntryHref(phone: string) {
-  return whatsAppWebLink(normalizeWhatsAppPhone(phone));
+export function whatsAppEntryHref(phone: string, country = "") {
+  return whatsAppWebLink(normalizeWhatsAppPhone(phone, country));
 }
 
-export function whatsAppEntryClass(phone: string, base = "btn") {
-  return `${base} wa-action ${whatsAppEntryHref(phone) ? "is-ready" : "is-empty"}`;
+export function whatsAppEntryClass(phone: string, base = "btn", country = "") {
+  return `${base} wa-action ${whatsAppEntryHref(phone, country) ? "is-ready" : "is-empty"}`;
 }
 
-export function whatsAppEntryAttrs(phone: string, emptyTip = "该客户未维护 WhatsApp 号码，补齐国家码手机号后即可直接打开") {
-  return whatsAppEntryHref(phone)
-    ? `title="在网页版 WhatsApp 打开该客户会话"`
+export function whatsAppEntryAttrs(phone: string, emptyTip = "该客户未维护 WhatsApp 号码，补齐国家码手机号后即可直接打开", country = "") {
+  const normalized = normalizeWhatsAppPhone(phone, country);
+  return normalized && whatsAppWebLink(normalized)
+    ? `title="在网页版 WhatsApp 打开该联系人会话（${escapeHtml(normalized)}）"`
     : `disabled aria-disabled="true" title="${emptyTip}"`;
 }
 
@@ -84,30 +95,74 @@ function updateWhatsAppStatus() {
   if (label) label.textContent = officialReady ? "官方通道已连接" : "人工同步";
 }
 
+function ensureWhatsAppThreadFilters(list: HTMLElement) {
+  const parent = list.parentElement;
+  if (!parent) return null;
+  let bar = qs<HTMLElement>("#waThreadFilters", parent);
+  if (!bar) {
+    bar = document.createElement("div");
+    bar.id = "waThreadFilters";
+    bar.className = "wa-thread-filters";
+    bar.style.cssText = "display:flex;gap:6px;padding:8px 12px;border-bottom:1px solid #e2e8e6;background:#f9fbfa;";
+    parent.insertBefore(bar, list);
+  }
+  const allCount = state.whatsappThreads.length;
+  const customerCount = state.whatsappThreads.filter((item) => (item.entityType || "customer") === "customer").length;
+  const leadCount = state.whatsappThreads.filter((item) => item.entityType === "lead").length;
+  const pills: Array<{ id: "all" | "customer" | "lead"; label: string; count: number }> = [
+    { id: "all", label: "全部", count: allCount },
+    { id: "customer", label: "客户", count: customerCount },
+    { id: "lead", label: "线索", count: leadCount }
+  ];
+  bar.innerHTML = pills.map((pill) => {
+    const active = waThreadFilter === pill.id;
+    return `<button type="button" data-wa-filter="${pill.id}" style="flex:1;height:26px;border-radius:6px;border:1px solid ${active ? "#16866f" : "#d9e2df"};background:${active ? "#e6f5f0" : "#fff"};color:${active ? "#146b59" : "#49615b"};font-size:11px;font-weight:${active ? "700" : "500"};cursor:pointer">${pill.label} (${pill.count})</button>`;
+  }).join("");
+  qsa<HTMLButtonElement>("[data-wa-filter]", bar).forEach((button) => {
+    button.addEventListener("click", () => {
+      waThreadFilter = (button.dataset.waFilter || "all") as "all" | "customer" | "lead";
+      renderWhatsAppThreads();
+    });
+  });
+  return bar;
+}
+
 export function renderWhatsAppThreads() {
   const list = qs<HTMLElement>("#waThreadList");
   if (!list) return;
+  ensureWhatsAppThreadFilters(list);
   const keyword = state.waThreadSearch.trim().toLowerCase();
   const threads = state.whatsappThreads.filter((item) => {
+    const kind = item.entityType || "customer";
+    if (waThreadFilter !== "all" && kind !== waThreadFilter) return false;
     const haystack = [item.company, item.country, item.contact, item.phoneNumber, item.lastMessage].join(" ").toLowerCase();
     return !keyword || haystack.includes(keyword);
   });
   if (!threads.length) {
-    list.innerHTML = `<div class="wa-empty"><b>${state.whatsappThreads.length ? "没有匹配会话" : "暂无会话"}</b><span>${state.whatsappThreads.length ? "" : "点击新会话选择客户"}</span></div>`;
+    list.innerHTML = `<div class="wa-empty"><b>${state.whatsappThreads.length ? "没有匹配会话" : "暂无会话"}</b><span>${state.whatsappThreads.length ? "" : "点击新会话选择客户或线索"}</span></div>`;
     updateWhatsAppStatus();
     return;
   }
-  list.innerHTML = threads.map((item) => `
-    <button class="wa-thread ${item.customerId === state.selectedWaCustomerId ? "active" : ""}" data-wa-customer="${escapeHtml(item.customerId)}" type="button">
+  list.innerHTML = threads.map((item) => {
+    const entityType: WhatsAppEntityType = item.entityType === "lead" ? "lead" : "customer";
+    const entityId = item.entityId || item.customerId;
+    const isActive = entityId === state.selectedWaCustomerId && entityType === state.selectedWaEntityType;
+    const kindBadge = entityType === "lead" ? badge("线索", "blue") : badge("客户", "green");
+    return `
+    <button class="wa-thread ${isActive ? "active" : ""}" data-wa-customer="${escapeHtml(entityId)}" data-wa-entity-type="${entityType}" type="button">
       <span class="wa-avatar">${escapeHtml(waInitials(item.company))}</span>
       <span class="wa-thread-main">
-        <span class="wa-thread-line"><b>${escapeHtml(item.company)}</b><time>${escapeHtml(waFormatTime(item.lastMessageAt, true))}</time></span>
+        <span class="wa-thread-line"><b>${escapeHtml(item.company)}</b>${kindBadge}<time>${escapeHtml(waFormatTime(item.lastMessageAt, true))}</time></span>
         <span>${escapeHtml(item.lastMessage || item.phoneNumber || item.contact || "暂无消息")}</span>
       </span>
       ${item.unreadCount ? `<span class="wa-unread">${Math.min(item.unreadCount, 99)}</span>` : ""}
-    </button>`).join("");
+    </button>`;
+  }).join("");
   qsa<HTMLButtonElement>("[data-wa-customer]", list).forEach((button) => {
-    button.addEventListener("click", () => void openWhatsAppThread(button.dataset.waCustomer || ""));
+    button.addEventListener("click", () => {
+      const entityType = (button.dataset.waEntityType === "lead" ? "lead" : "customer") as WhatsAppEntityType;
+      void openWhatsAppThread(button.dataset.waCustomer || "", false, entityType);
+    });
   });
   updateWhatsAppStatus();
 }
@@ -118,32 +173,55 @@ export function openWhatsAppCustomerPicker() {
     if (!list) return;
     const query = keyword.trim().toLowerCase();
     const customers = state.customers.filter((customer) =>
-      !query || [customer.company, customer.contact, customer.country].join(" ").toLowerCase().includes(query)
+      !query || [customer.company, customer.contact, customer.country, customer.whatsapp, customer.phone].join(" ").toLowerCase().includes(query)
     );
-    list.innerHTML = customers.length ? customers.map((customer) => `
-      <button class="customer-picker-row" type="button" data-wa-pick-customer="${escapeHtml(customer.id)}">
+    const activeLeads = state.leads.filter((lead) =>
+      !lead.deletedAt && !lead.convertedCustomerId
+      && (!query || [lead.company, lead.contact, lead.country, lead.whatsapp, lead.phone].join(" ").toLowerCase().includes(query))
+    );
+    const customerRows = customers.map((customer) => `
+      <button class="customer-picker-row" type="button" data-wa-pick-customer="${escapeHtml(customer.id)}" data-wa-pick-type="customer">
         <span class="wa-avatar">${escapeHtml(waInitials(customer.company))}</span>
-        <span><b>${escapeHtml(customer.company)}</b><small>${escapeHtml([customer.contact, customer.country].filter(Boolean).join(" · ") || "客户资料")}</small></span>
-      </button>`).join("") : `<div class="empty-cell">没有匹配客户</div>`;
+        <span><b>${escapeHtml(customer.company)} ${badge("客户", "green")}</b><small>${escapeHtml([customer.contact, customer.country, customer.whatsapp || customer.phone].filter(Boolean).join(" · ") || "客户资料")}</small></span>
+      </button>`);
+    const leadRows = activeLeads.map((lead) => `
+      <button class="customer-picker-row" type="button" data-wa-pick-customer="${escapeHtml(lead.id)}" data-wa-pick-type="lead">
+        <span class="wa-avatar">${escapeHtml(waInitials(lead.company))}</span>
+        <span><b>${escapeHtml(lead.company)} ${badge("线索", "blue")}</b><small>${escapeHtml([lead.contact, lead.country, lead.whatsapp || lead.phone].filter(Boolean).join(" · ") || "线索资料")}</small></span>
+      </button>`);
+    const rows = [...customerRows, ...leadRows];
+    list.innerHTML = rows.length ? rows.join("") : `<div class="empty-cell">没有匹配客户或线索</div>`;
     qsa<HTMLButtonElement>("[data-wa-pick-customer]", list).forEach((button) => {
       button.addEventListener("click", () => {
-        const customerId = button.dataset.waPickCustomer || "";
+        const entityId = button.dataset.waPickCustomer || "";
+        const entityType = (button.dataset.waPickType === "lead" ? "lead" : "customer") as WhatsAppEntityType;
         closeModal();
-        void openWhatsAppThread(customerId);
+        void openWhatsAppThread(entityId, false, entityType);
       });
     });
   };
   openModal("新建 WhatsApp 会话", `
-    <div class="form-field"><label>客户</label><input id="waCustomerPickerSearch" placeholder="搜索客户或联系人"></div>
+    <div class="form-field"><label>客户或线索</label><input id="waCustomerPickerSearch" placeholder="搜索客户、线索或手机号"></div>
     <div class="customer-picker-list" id="waCustomerPickerList"></div>
   `, `<button class="btn" data-modal-close>关闭</button>`);
   renderList();
   qs<HTMLInputElement>("#waCustomerPickerSearch")?.addEventListener("input", (event) => renderList((event.currentTarget as HTMLInputElement).value));
 }
 
-async function openWhatsAppThread(customerId: string, quiet = false) {
-  if (!customerId) return;
-  state.selectedWaCustomerId = customerId;
+export async function openWhatsAppThreadForEntity(entityType: WhatsAppEntityType, entityId: string) {
+  if (!entityId) return;
+  state.selectedWaCustomerId = entityId;
+  state.selectedWaEntityType = entityType;
+  activateNavView("whatsapp", async () => {
+    await Promise.all([reloadWhatsAppThreads(true), reloadWhatsAppModes()]);
+    await openWhatsAppThread(entityId, false, entityType);
+  });
+}
+
+async function openWhatsAppThread(entityId: string, quiet = false, entityType: WhatsAppEntityType = state.selectedWaEntityType || "customer") {
+  if (!entityId) return;
+  state.selectedWaCustomerId = entityId;
+  state.selectedWaEntityType = entityType;
   renderWhatsAppThreads();
   const layout = qs<HTMLElement>("#whatsapp .wa-layout");
   layout?.classList.add("wa-mobile-chat-open");
@@ -151,25 +229,38 @@ async function openWhatsAppThread(customerId: string, quiet = false) {
   const chat = qs<HTMLElement>("#waChatCol");
   if (chat && !quiet) chat.innerHTML = `<div class="wa-empty"><b>正在读取会话</b></div>`;
   try {
-    const data = await api<{ binding: WhatsAppBinding | null; messages: WhatsAppMessage[]; canManage: boolean; customer: WhatsAppCustomerSummary }>(`/api/whatsapp/customers/${encodeURIComponent(customerId)}/messages`);
+    const data = await api<{ binding: WhatsAppBinding | null; messages: WhatsAppMessage[]; canManage: boolean; customer: WhatsAppEntitySummary; entityType?: WhatsAppEntityType }>(`/api/whatsapp/entities/${entityType}/${encodeURIComponent(entityId)}/messages`);
+    const resolvedType: WhatsAppEntityType = data.entityType || data.customer.entityType || entityType;
+    const entitySummary: WhatsAppEntitySummary = { ...data.customer, entityType: resolvedType };
     state.whatsappMessages = data.messages;
     state.whatsappBinding = data.binding;
-    renderWhatsAppChat(data.customer, data.binding, data.messages, data.canManage);
-    renderWhatsAppInfo(data.customer, data.binding, data.canManage);
-    const thread = state.whatsappThreads.find((item) => item.customerId === customerId);
+    renderWhatsAppChat(entitySummary, data.binding, data.messages, data.canManage);
+    renderWhatsAppInfo(entitySummary, data.binding, data.canManage);
+    const thread = state.whatsappThreads.find((item) => (item.entityId || item.customerId) === entityId && (item.entityType || "customer") === resolvedType);
     if (thread?.unreadCount) {
       thread.unreadCount = 0;
       renderWhatsAppThreads();
-      void api(`/api/whatsapp/customers/${encodeURIComponent(customerId)}/read`, { method: "POST" }).catch(() => null);
+      void api(`/api/whatsapp/entities/${resolvedType}/${encodeURIComponent(entityId)}/read`, { method: "POST" }).catch(() => null);
     }
   } catch (error) {
     if (chat) chat.innerHTML = `<div class="wa-empty"><b>会话读取失败</b><span>${escapeHtml(error instanceof Error ? error.message : "请稍后重试")}</span></div>`;
   }
 }
 
-function renderWhatsAppChat(customer: WhatsAppCustomerSummary, binding: WhatsAppBinding | null, messages: WhatsAppMessage[], canManage: boolean) {
+function resolveWhatsAppEntityPhone(entity: WhatsAppEntitySummary, binding: WhatsAppBinding | null) {
+  if (binding?.phoneNumber) return binding.phoneNumber;
+  if (entity.entityType === "lead") {
+    const leadRecord = state.leads.find((item) => item.id === entity.id);
+    return normalizeWhatsAppPhone(leadRecord?.whatsapp || leadRecord?.phone || entity.phoneNumber || "", leadRecord?.country || entity.country || "");
+  }
+  const customerRecord = state.customers.find((item) => item.id === entity.id);
+  return customerRecord ? customerContactDetails(customerRecord).whatsapp : normalizeWhatsAppPhone(entity.phoneNumber || "", entity.country || "");
+}
+
+function renderWhatsAppChat(customer: WhatsAppEntitySummary, binding: WhatsAppBinding | null, messages: WhatsAppMessage[], canManage: boolean) {
   const chat = qs<HTMLElement>("#waChatCol");
   if (!chat) return;
+  const entityType: WhatsAppEntityType = customer.entityType === "lead" ? "lead" : "customer";
   const bubbles = messages.map((message) => {
     const isChinese = /[一-鿿]/.test(message.content);
     const translated = message.contentTranslated
@@ -184,35 +275,35 @@ function renderWhatsAppChat(customer: WhatsAppCustomerSummary, binding: WhatsApp
   const integrated = mode !== "manual";
   const connected = mode === "twilio-api" || (mode === "web-scan" && binding?.connectionStatus === "connected");
   const canCompose = canManage && Boolean(binding) && (!integrated || connected);
-  const customerRecord = state.customers.find((item) => item.id === customer.id);
-  const masterWhatsapp = customerRecord ? customerContactDetails(customerRecord).whatsapp : "";
-  const link = whatsAppWebLink(binding?.phoneNumber || masterWhatsapp);
+  const resolvedPhone = resolveWhatsAppEntityPhone(customer, binding);
+  const link = whatsAppWebLink(resolvedPhone);
+  const kindBadge = entityType === "lead" ? badge("线索", "blue") : badge("客户", "green");
   chat.innerHTML = `
     <div class="wa-chat-head">
       <button class="wa-icon-button wa-mobile-back" id="waMobileBackButton" type="button" title="返回会话" aria-label="返回会话"><svg viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg></button>
       <span class="wa-avatar">${escapeHtml(waInitials(customer.company))}</span>
-      <span class="wa-chat-title"><b>${escapeHtml(customer.company)}</b><span>${escapeHtml(binding?.phoneNumber || masterWhatsapp || "未绑定号码")}</span></span>
+      <span class="wa-chat-title"><b>${escapeHtml(customer.company)} ${kindBadge}</b><span>${escapeHtml(resolvedPhone || "未绑定号码")}</span></span>
       <span class="wa-chat-actions">
         ${link ? `<a class="wa-icon-button wa-open-link" href="${link}" target="_blank" rel="noopener" title="在 WhatsApp 打开" aria-label="在 WhatsApp 打开"><svg viewBox="0 0 24 24"><path d="M14 5h5v5"/><path d="m10 14 9-9"/><path d="M19 13v6H5V5h6"/></svg></a>` : ""}
-        <button class="wa-icon-button wa-mobile-info" id="waMobileInfoButton" type="button" title="客户与通道" aria-label="客户与通道"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg></button>
+        <button class="wa-icon-button wa-mobile-info" id="waMobileInfoButton" type="button" title="${entityType === "lead" ? "线索与通道" : "客户与通道"}" aria-label="${entityType === "lead" ? "线索与通道" : "客户与通道"}"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg></button>
       </span>
     </div>
     <div class="wa-messages" id="waMessages">${bubbles || `<div class="wa-empty"><b>暂无消息</b></div>`}</div>
     <div class="wa-compose">
       <select id="waDirection" ${integrated ? "disabled" : ""}>${integrated ? `<option value="outbound">发送消息</option>` : `<option value="inbound">收到消息</option><option value="outbound">发送消息</option>`}</select>
-      <textarea id="waContentInput" placeholder="${!canManage ? "仅客户负责人可发送" : binding ? (canCompose ? "输入消息" : "通道未连接") : "先完成号码绑定"}" ${canCompose ? "" : "disabled"}></textarea>
+      <textarea id="waContentInput" placeholder="${!canManage ? "仅负责人可发送" : binding ? (canCompose ? "输入消息" : "通道未连接") : "先完成号码绑定"}" ${canCompose ? "" : "disabled"}></textarea>
       <button class="btn" id="waSendButton" type="button" ${canCompose ? "" : "disabled"}>${integrated ? "发送" : "记录"}</button>
     </div>`;
   const messageBox = qs<HTMLElement>("#waMessages", chat);
   if (messageBox) messageBox.scrollTop = messageBox.scrollHeight;
   qsa<HTMLButtonElement>("[data-wa-translate]", chat).forEach((button) => {
-    button.addEventListener("click", () => void translateWhatsAppMessage(button.dataset.waTranslate || "", customer.id));
+    button.addEventListener("click", () => void translateWhatsAppMessage(button.dataset.waTranslate || "", customer.id, entityType));
   });
-  qs<HTMLButtonElement>("#waSendButton", chat)?.addEventListener("click", () => void addWhatsAppMessage(customer.id));
+  qs<HTMLButtonElement>("#waSendButton", chat)?.addEventListener("click", () => void addWhatsAppMessage(customer.id, entityType));
   qs<HTMLTextAreaElement>("#waContentInput", chat)?.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
-      void addWhatsAppMessage(customer.id);
+      void addWhatsAppMessage(customer.id, entityType);
     }
   });
   qs<HTMLButtonElement>("#waMobileBackButton", chat)?.addEventListener("click", () => layoutForWhatsApp()?.classList.remove("wa-mobile-chat-open"));
@@ -223,44 +314,53 @@ function layoutForWhatsApp() {
   return qs<HTMLElement>("#whatsapp .wa-layout");
 }
 
-function renderWhatsAppInfo(customer: WhatsAppCustomerSummary, binding: WhatsAppBinding | null, canManage: boolean) {
+function renderWhatsAppInfo(customer: WhatsAppEntitySummary, binding: WhatsAppBinding | null, canManage: boolean) {
   const info = qs<HTMLElement>("#waInfoCol");
   if (!info) return;
+  const entityType: WhatsAppEntityType = customer.entityType === "lead" ? "lead" : "customer";
   const mode = binding?.bindingMode || "manual";
-  const contact = state.customers.find((item) => item.id === customer.id);
-  const details = contact ? customerContactDetails(contact) : { email: "", phone: "", whatsapp: "", wechat: "" };
+  const contact = entityType === "customer" ? state.customers.find((item) => item.id === customer.id) : undefined;
+  const leadRecord = entityType === "lead" ? state.leads.find((item) => item.id === customer.id) : undefined;
+  const fallbackPhone = resolveWhatsAppEntityPhone(customer, null);
   const modes = state.whatsappModes;
   const modeOptions: Array<{ id: WhatsAppBindingMode; label: string; available: boolean }> = [
     { id: "manual", label: "人工", available: true },
-    { id: "twilio-api", label: "官方 API", available: Boolean(modes?.twilioApi.available) || mode === "twilio-api" },
-    { id: "web-scan", label: "测试扫码", available: Boolean(modes?.webScan.available) || mode === "web-scan" }
+    { id: "twilio-api", label: "官方 API", available: entityType === "customer" && (Boolean(modes?.twilioApi.available) || mode === "twilio-api") },
+    { id: "web-scan", label: "测试扫码", available: entityType === "customer" && (Boolean(modes?.webScan.available) || mode === "web-scan") }
   ];
-  const link = whatsAppWebLink(binding?.phoneNumber || details.whatsapp || "");
+  const resolvedPhone = binding?.phoneNumber || fallbackPhone;
+  const link = whatsAppWebLink(resolvedPhone);
   info.innerHTML = `
     <div class="wa-info-head">
-      <div><h3>${escapeHtml(customer.company)}</h3><p class="wa-info-sub">${escapeHtml([customer.contact, customer.country].filter(Boolean).join(" · ") || "客户资料")}</p></div>
+      <div><h3>${escapeHtml(customer.company)}</h3><p class="wa-info-sub">${escapeHtml([customer.contact, customer.country].filter(Boolean).join(" · ") || (entityType === "lead" ? "线索资料" : "客户资料"))}</p></div>
       <button class="wa-icon-button wa-info-close" id="waInfoCloseButton" type="button" title="关闭" aria-label="关闭"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
     </div>
     <div class="wa-contact-facts">
-      <div class="info"><span>客户号码</span><b>${escapeHtml(binding?.phoneNumber || details.whatsapp || "未绑定")}</b></div>
+      <div class="info"><span>${entityType === "lead" ? "线索号码" : "客户号码"}</span><b>${escapeHtml(resolvedPhone || "未绑定")}</b></div>
       <div class="info"><span>联系人</span><b>${escapeHtml(customer.contact || binding?.waProfileName || "未填写")}</b></div>
     </div>
     <div class="wa-channel-panel">
       <label>通道</label>
       <div class="wa-mode-switch">${modeOptions.map((item) => `<button type="button" data-wa-mode="${item.id}" class="${item.id === mode ? "active" : ""}" ${item.available && canManage ? "" : "disabled"}>${item.label}</button>`).join("")}</div>
-      <div class="wa-binding-content" id="waBindingModeContent">${renderBindingModeContent(mode, binding, details.whatsapp, canManage)}</div>
+      <div class="wa-binding-content" id="waBindingModeContent">${renderBindingModeContent(mode, binding, fallbackPhone, canManage)}</div>
     </div>
     <div class="wa-info-footer">
       ${link ? `<a class="btn wa-open-link" href="${link}" target="_blank" rel="noopener">在 WhatsApp 打开</a>` : ""}
-      <button class="btn" id="waOpenCustomerButton" type="button">客户全景</button>
+      ${entityType === "lead"
+        ? `<button class="btn" id="waOpenLeadButton" type="button">线索详情</button>`
+        : `<button class="btn" id="waOpenCustomerButton" type="button">客户全景</button>`}
     </div>`;
-  setupBindingModeListeners(customer.id, binding, details.whatsapp, canManage);
+  setupBindingModeListeners(customer.id, binding, fallbackPhone, canManage, entityType);
   qs<HTMLButtonElement>("#waInfoCloseButton", info)?.addEventListener("click", () => info.classList.remove("is-open"));
   qs<HTMLButtonElement>("#waOpenCustomerButton", info)?.addEventListener("click", () => {
     if (!contact) return;
     state.selectedCustomerId = contact.id;
     renderCustomerDetailPage(contact);
     activateNavView("customer-detail");
+  });
+  qs<HTMLButtonElement>("#waOpenLeadButton", info)?.addEventListener("click", () => {
+    if (!leadRecord && !customer.id) return;
+    activateNavView("leads", () => void openLead(customer.id));
   });
 }
 
@@ -298,39 +398,43 @@ function renderBindingModeContent(mode: WhatsAppBindingMode, binding: WhatsAppBi
     <div class="wa-safety">非官方协议仅限隔离测试账号，生产环境不可启用。</div>`;
 }
 
-function setupBindingModeListeners(customerId: string, binding: WhatsAppBinding | null, fallbackPhone = "", canManage = true) {
+function setupBindingModeListeners(customerId: string, binding: WhatsAppBinding | null, fallbackPhone = "", canManage = true, entityType: WhatsAppEntityType = "customer") {
   const content = qs<HTMLElement>("#waBindingModeContent");
   qsa<HTMLButtonElement>("[data-wa-mode]", qs<HTMLElement>("#waInfoCol") || document).forEach((button) => {
     button.addEventListener("click", () => {
       const mode = button.dataset.waMode as WhatsAppBindingMode;
       qsa<HTMLButtonElement>("[data-wa-mode]").forEach((item) => item.classList.toggle("active", item === button));
       if (content) content.innerHTML = renderBindingModeContent(mode, binding, fallbackPhone, canManage);
-      setupBindingActions(customerId, mode);
+      setupBindingActions(customerId, mode, entityType);
     });
   });
   if (!canManage) return;
-  setupBindingActions(customerId, binding?.bindingMode || "manual");
+  setupBindingActions(customerId, binding?.bindingMode || "manual", entityType);
 }
 
-function setupBindingActions(customerId: string, mode: WhatsAppBindingMode) {
+function setupBindingActions(customerId: string, mode: WhatsAppBindingMode, entityType: WhatsAppEntityType = "customer") {
   if (mode === "manual") {
-    qs<HTMLButtonElement>("#waBindButton")?.addEventListener("click", () => void bindWhatsAppManual(customerId));
-  } else if (mode === "twilio-api") {
+    qs<HTMLButtonElement>("#waBindButton")?.addEventListener("click", () => void bindWhatsAppManual(customerId, entityType));
+  } else if (mode === "twilio-api" && entityType === "customer") {
     qs<HTMLButtonElement>("#waTwilioBindButton")?.addEventListener("click", () => void bindWhatsAppTwilio(customerId));
-  } else {
+  } else if (entityType === "customer") {
     qs<HTMLButtonElement>("#waStartScanButton")?.addEventListener("click", () => void startWebScanBinding(customerId));
     qs<HTMLButtonElement>("#waDisconnectButton")?.addEventListener("click", () => void disconnectWebScan(customerId));
   }
 }
 
-async function bindWhatsAppManual(customerId: string) {
-  const phoneNumber = qs<HTMLInputElement>("#waBindPhone")?.value.trim() || "";
+async function bindWhatsAppManual(customerId: string, entityType: WhatsAppEntityType = "customer") {
+  const rawPhone = qs<HTMLInputElement>("#waBindPhone")?.value.trim() || "";
   const waProfileName = qs<HTMLInputElement>("#waBindName")?.value.trim() || "";
-  if (phoneNumber.length < 5) { toast("请输入有效的客户号码", "error"); return; }
+  const country = entityType === "lead"
+    ? (state.leads.find((item) => item.id === customerId)?.country || "")
+    : (state.customers.find((item) => item.id === customerId)?.country || "");
+  const phoneNumber = normalizeWhatsAppPhone(rawPhone, country) || rawPhone;
+  if (phoneNumber.length < 5) { toast("请输入有效的联系人号码", "error"); return; }
   try {
-    await api(`/api/whatsapp/customers/${encodeURIComponent(customerId)}/binding`, { method: "POST", body: JSON.stringify({ phoneNumber, waProfileName }) });
+    await api(`/api/whatsapp/entities/${entityType}/${encodeURIComponent(customerId)}/binding`, { method: "POST", body: JSON.stringify({ phoneNumber, waProfileName }) });
     await reloadWhatsAppThreads(true);
-    await openWhatsAppThread(customerId);
+    await openWhatsAppThread(customerId, false, entityType);
     toast("WhatsApp 号码已绑定");
   } catch (error) {
     toast(error instanceof Error ? error.message : "绑定失败", "error");
@@ -437,7 +541,7 @@ export async function refreshWhatsAppWorkspace() {
   whatsappRefreshing = true;
   try {
     await Promise.all([reloadWhatsAppThreads(true), reloadWhatsAppModes()]);
-    if (state.selectedWaCustomerId) await openWhatsAppThread(state.selectedWaCustomerId, true);
+    if (state.selectedWaCustomerId) await openWhatsAppThread(state.selectedWaCustomerId, true, state.selectedWaEntityType || "customer");
   } finally {
     whatsappRefreshing = false;
   }
@@ -450,7 +554,7 @@ export function syncWhatsAppRefresh(active: boolean) {
   whatsappRefreshTimer = window.setInterval(() => void refreshWhatsAppWorkspace(), 12000);
 }
 
-async function addWhatsAppMessage(customerId: string) {
+async function addWhatsAppMessage(customerId: string, entityType: WhatsAppEntityType = "customer") {
   const direction = (qs<HTMLSelectElement>("#waDirection")?.value || "outbound") as "inbound" | "outbound";
   const input = qs<HTMLTextAreaElement>("#waContentInput");
   const content = input?.value.trim() || "";
@@ -458,10 +562,10 @@ async function addWhatsAppMessage(customerId: string) {
   const button = qs<HTMLButtonElement>("#waSendButton");
   if (button) button.disabled = true;
   try {
-    const result = await api<{ delivery: { mode: WhatsAppBindingMode; delivered: boolean } }>(`/api/whatsapp/customers/${encodeURIComponent(customerId)}/messages`, { method: "POST", body: JSON.stringify({ direction, content }) });
+    const result = await api<{ delivery: { mode: WhatsAppBindingMode; delivered: boolean } }>(`/api/whatsapp/entities/${entityType}/${encodeURIComponent(customerId)}/messages`, { method: "POST", body: JSON.stringify({ direction, content }) });
     if (input) input.value = "";
     await reloadWhatsAppThreads(true);
-    await openWhatsAppThread(customerId, true);
+    await openWhatsAppThread(customerId, true, entityType);
     if (direction === "outbound" && result.delivery.mode !== "manual") {
       toast(result.delivery.delivered ? "消息已发送" : "消息发送失败，已保留失败记录", result.delivery.delivered ? "ok" : "error");
     } else {
@@ -474,12 +578,12 @@ async function addWhatsAppMessage(customerId: string) {
   }
 }
 
-async function translateWhatsAppMessage(messageId: string, customerId: string) {
+async function translateWhatsAppMessage(messageId: string, customerId: string, entityType: WhatsAppEntityType = "customer") {
   if (!messageId) return;
   try {
     const result = await api<{ skipped?: boolean }>(`/api/whatsapp/messages/${encodeURIComponent(messageId)}/translate`, { method: "POST" });
     if (result.skipped) { toast("中文消息无需翻译"); return; }
-    await openWhatsAppThread(customerId, true);
+    await openWhatsAppThread(customerId, true, entityType);
     toast("翻译完成");
   } catch (error) {
     toast(error instanceof Error ? error.message : "翻译失败，请先配置 AI 模型", "error");

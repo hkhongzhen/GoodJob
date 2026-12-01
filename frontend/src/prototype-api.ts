@@ -214,6 +214,7 @@ export const state: AppState = {
   whatsappBinding: null,
   whatsappModes: null,
   selectedWaCustomerId: null,
+  selectedWaEntityType: "customer",
   waThreadSearch: "",
   todos: [],
   deals: [],
@@ -891,7 +892,7 @@ export function openBackgroundResearch(
         );
         if (backgroundResearchSubject?.entityType !== entityType || backgroundResearchSubject?.entityId !== entityId) return;
         if (saved.research) {
-          backgroundResearchResult = saved.research;
+          backgroundResearchResult = { ...saved.research, entityType, entityId };
           renderBackgroundResearch();
           return;
         }
@@ -4074,6 +4075,57 @@ function installEvents() {
     input.type = input.type === "password" ? "text" : "password";
     (event.currentTarget as HTMLButtonElement).textContent = input.type === "password" ? "显示" : "隐藏";
   });
+  // ---- 左侧菜单栏收起 / 展开（释放右侧工作区宽度，状态持久化） ----
+  const SIDEBAR_COLLAPSE_KEY = "gj-sidebar-collapsed";
+  const sidebarCollapseToggles = qsa<HTMLButtonElement>("[data-sidebar-toggle]");
+  const applySidebarCollapsed = (collapsed: boolean, persist = true) => {
+    document.body.classList.toggle("sidebar-collapsed", collapsed);
+    sidebarCollapseToggles.forEach((toggle) => {
+      toggle.setAttribute("aria-pressed", collapsed ? "true" : "false");
+      toggle.setAttribute("aria-label", collapsed ? "展开左侧菜单栏" : "收起左侧菜单栏");
+      toggle.title = collapsed ? "展开左侧菜单栏（⌘B）" : "收起左侧菜单栏（⌘B）";
+    });
+    const footerLabel = qs<HTMLElement>(".sidebar-toggle-label");
+    if (footerLabel) footerLabel.textContent = collapsed ? "展开菜单" : "收起菜单";
+    if (persist) {
+      try {
+        localStorage.setItem(SIDEBAR_COLLAPSE_KEY, collapsed ? "1" : "0");
+      } catch {
+        // Ignore storage quota or private mode restrictions.
+      }
+    }
+  };
+  try {
+    if (localStorage.getItem(SIDEBAR_COLLAPSE_KEY) === "1") {
+      applySidebarCollapsed(true, false);
+    }
+  } catch {
+    // Ignore storage read errors.
+  }
+  sidebarCollapseToggles.forEach((toggle) => toggle.addEventListener("click", () => {
+    applySidebarCollapsed(!document.body.classList.contains("sidebar-collapsed"));
+  }));
+  // 收起状态下给二级分组标题补齐悬停提示；点击分组图标时自动展开侧栏并打开该分组
+  qsa<HTMLElement>(".sidebar .nav-section").forEach((section) => {
+    const summary = qs<HTMLElement>(".nav-section-title", section);
+    const label = section.getAttribute("aria-label") || summary?.textContent?.trim() || "";
+    if (summary && label && !summary.title) summary.title = label;
+    summary?.addEventListener("click", (event) => {
+      if (!document.body.classList.contains("sidebar-collapsed")) return;
+      event.preventDefault();
+      applySidebarCollapsed(false);
+      (section as HTMLDetailsElement).open = true;
+    });
+  });
+  document.addEventListener("keydown", (event) => {
+    if ((event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "b") {
+      const target = event.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) return;
+      event.preventDefault();
+      applySidebarCollapsed(!document.body.classList.contains("sidebar-collapsed"));
+    }
+  });
+
   // ---- 顶栏全局搜索：平时只是一个图标，点开才展开，失焦就收起 ----
   // 展开/收起完全由 CSS `:focus-within` 驱动，JS 只负责「把焦点放进去 / 拿出来」。
   // 用 class 记状态会被视图重渲染打断（切页后收起动作失效），焦点不会。

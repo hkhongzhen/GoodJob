@@ -211,14 +211,17 @@ export class MetaProvider implements ChannelProvider {
         error instanceof DomainError
           ? error
           : new DomainError("META_GRAPH_UNAVAILABLE", 502, "Meta Graph API validation request failed");
-      await this.repository.updateMetaVerification({ accountId, enabled: false, error: domainError.message });
+      const isPermanentCredentialError =
+        domainError.code === "META_CREDENTIAL_INVALID"
+        || domainError.code === "META_PHONE_NUMBER_MISMATCH"
+        || domainError.code === "META_WABA_MISMATCH";
+      // Only disable sending/webhooks on deterministic credential failures; keep receiving webhooks across transient 5xx/network blips.
+      if (isPermanentCredentialError) {
+        await this.repository.updateMetaVerification({ accountId, enabled: false, error: domainError.message });
+      }
       const failed = await this.repository.updateAccountStatus(
         accountId,
-        domainError.code === "META_CREDENTIAL_INVALID" ||
-          domainError.code === "META_PHONE_NUMBER_MISMATCH" ||
-          domainError.code === "META_WABA_MISMATCH"
-          ? "credential_invalid"
-          : "degraded",
+        isPermanentCredentialError ? "credential_invalid" : "degraded",
         { error: domainError.message }
       );
       this.realtime.publish("account.connection.changed", accountId, failed);

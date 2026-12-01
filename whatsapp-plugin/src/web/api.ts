@@ -145,8 +145,53 @@ export interface CrmTodoSnapshot {
   dueAt: string;
   related?: string;
   customerId?: string;
+  leadId?: string;
   triggerKey?: string;
   done: boolean;
+}
+
+export interface CrmLeadSnapshot {
+  id: string;
+  company: string;
+  contact: string;
+  country?: string;
+  email?: string;
+  phone?: string;
+  whatsapp?: string;
+  sourceUrl?: string;
+  stage: string;
+  intent: "高" | "中" | "低";
+  status: string;
+  nextFollowAt?: string;
+  ownerName?: string;
+  remark?: string;
+  convertedCustomerId?: string;
+  conversion?: { mode: "lead" | "prospect" | "unresolved"; prospectId?: string };
+}
+
+export interface CrmContextResearch {
+  score: number;
+  verdict: string;
+  summary: string;
+  completedAt: string;
+}
+
+export interface CrmContextActivity {
+  id: string;
+  type: string;
+  content: string;
+  nextReminder?: string;
+  operatorName?: string;
+  createdAt: string;
+}
+
+export interface CrmContextResponse {
+  entityType: "customer" | "lead" | null;
+  customer: CrmCustomerSnapshot | null;
+  lead: CrmLeadSnapshot | null;
+  research: CrmContextResearch | null;
+  activities: CrmContextActivity[];
+  todos: CrmTodoSnapshot[];
 }
 
 export interface WhatsAppHistoryPreview {
@@ -264,8 +309,9 @@ class ApiClient {
       mimeType: input.file.type || "application/octet-stream",
       caption: input.caption
     });
-    const response = await fetch(`${pluginBasePath}/api/v1/conversations/${conversationId}/media?${query.toString()}`, {
+    const response = await fetch(`${pluginBasePath}/api/v1/conversations/${encodeURIComponent(conversationId)}/media?${query.toString()}`, {
       method: "POST",
+      credentials: "include",
       headers: { "content-type": input.file.type || "application/octet-stream" },
       body: input.file
     });
@@ -276,11 +322,11 @@ class ApiClient {
     return response.json() as Promise<ChatMessage>;
   };
   revokeMessage = (messageId: string, accountId: string) =>
-    this.request<ChatMessage>(`/v1/messages/${messageId}/revoke`, {
+    this.request<ChatMessage>(`/v1/messages/${encodeURIComponent(messageId)}/revoke`, {
       method: "POST",
       body: JSON.stringify({ accountId })
     });
-  mediaUrl = (messageId: string) => `${pluginBasePath}/api/v1/messages/${messageId}/media`;
+  mediaUrl = (messageId: string) => `${pluginBasePath}/api/v1/messages/${encodeURIComponent(messageId)}/media`;
   mediaRetention = () => this.request<MediaRetentionPolicy>("/v1/media-retention");
   updateMediaRetention = (input: Pick<MediaRetentionPolicy, "mode" | "days">) =>
     this.request<MediaRetentionPolicy>("/v1/media-retention", { method: "PUT", body: JSON.stringify(input) });
@@ -300,10 +346,12 @@ class ApiClient {
   aiProviders = () => this.request<AiProviderProfile[]>("/v1/ai/providers");
   createAiProvider = (input: object) =>
     this.request<AiProviderProfile>("/v1/ai/providers", { method: "POST", body: JSON.stringify(input) });
+  syncAiProviderFromCrm = () =>
+    this.request<{ profile: AiProviderProfile; preference: TranslationPreference; reused: boolean }>("/v1/ai/providers/sync-from-crm", { method: "POST" });
   testAiProvider = (id: string) =>
-    this.request<{ ok: boolean; text?: string; error?: string }>(`/v1/ai/providers/${id}/test`, { method: "POST" });
+    this.request<{ ok: boolean; text?: string; error?: string }>(`/v1/ai/providers/${encodeURIComponent(id)}/test`, { method: "POST" });
   deleteAiProvider = (id: string) =>
-    this.request<void>(`/v1/ai/providers/${id}`, { method: "DELETE" });
+    this.request<void>(`/v1/ai/providers/${encodeURIComponent(id)}`, { method: "DELETE" });
 
   integrationPreference = () => this.request<IntegrationPreference>("/v1/integration/preference");
   automationSettings = () => this.request<AutomationSettings>("/v1/automation/settings");
@@ -350,7 +398,18 @@ class ApiClient {
       if (response.ok) {
         const payload = (await response.json()) as { customers?: Array<{ id: string; company: string; contact?: string; whatsapp?: string; createdAt?: string }> };
         return (payload.customers ?? [])
-          .map((customer) => ({ id: customer.id, phone: customer.whatsapp ?? "", name: customer.contact || customer.company, source: "goodjob_crm", sourceContactId: customer.id, createdAt: customer.createdAt ?? new Date().toISOString() }))
+          .map((customer) => {
+            const rawDigits = (customer.whatsapp ?? "").replace(/[^\d+]/gu, "").replace(/^00+/u, "+");
+            const normalizedPhone = rawDigits ? (rawDigits.startsWith("+") ? rawDigits : `+${rawDigits}`) : "";
+            return {
+              id: customer.id,
+              phone: normalizedPhone,
+              name: customer.contact || customer.company,
+              source: "goodjob_crm",
+              sourceContactId: customer.id,
+              createdAt: customer.createdAt ?? new Date().toISOString()
+            };
+          })
           .filter((customer) => /^\+[1-9]\d{7,14}$/u.test(customer.phone));
       }
     } catch {
@@ -380,6 +439,100 @@ class ApiClient {
       if (!response.ok) throw new Error(((await response.json().catch(() => ({}))) as { message?: string }).message ?? `记录客户互动失败 (${response.status})`);
       return response.json() as Promise<{ activity: CrmCustomerActivitySnapshot }>;
     });
+  crmContext = async (phone?: string, crmContactId?: string | null): Promise<CrmContextResponse> => {
+    const empty: CrmContextResponse = { entityType: null, customer: null, lead: null, research: null, activities: [], todos: [] };
+    try {
+      const query = new URLSearchParams();
+      if (phone) query.set("phone", phone);
+      if (crmContactId) query.set("crmContactId", crmContactId);
+      const response = await fetch(`/api/whatsapp/crm-context${query.toString() ? `?${query.toString()}` : ""}`, {
+        credentials: "include"
+      });
+      if (!response.ok) return empty;
+      const payload = (await response.json()) as Partial<CrmContextResponse>;
+      return {
+        entityType: payload.entityType ?? null,
+        customer: payload.customer ?? null,
+        lead: payload.lead ?? null,
+        research: payload.research ?? null,
+        activities: Array.isArray(payload.activities) ? payload.activities : [],
+        todos: Array.isArray(payload.todos) ? payload.todos : []
+      };
+    } catch {
+      return empty;
+    }
+  };
+  updateLead = (leadId: string, patch: { stage?: string; intent?: "高" | "中" | "低"; nextFollowAt?: string }) =>
+    fetch(`/api/leads/${encodeURIComponent(leadId)}`, {
+      method: "PATCH",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(patch)
+    }).then(async (response) => {
+      if (!response.ok) throw new Error(((await response.json().catch(() => ({}))) as { message?: string }).message ?? `更新线索失败 (${response.status})`);
+      return response.json() as Promise<{ lead: CrmLeadSnapshot }>;
+    });
+  createLeadActivity = (leadId: string, input: { type: "call" | "wechat" | "whatsapp" | "linkedin" | "email" | "meeting" | "note"; content: string; nextFollowAt?: string }) =>
+    fetch(`/api/leads/${encodeURIComponent(leadId)}/activities`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input)
+    }).then(async (response) => {
+      if (!response.ok) throw new Error(((await response.json().catch(() => ({}))) as { message?: string }).message ?? `记录线索跟进失败 (${response.status})`);
+      return response.json() as Promise<{ activity: CrmContextActivity; lead: CrmLeadSnapshot }>;
+    });
+  createLead = (input: { company: string; contact?: string; whatsapp: string; country?: string; remark?: string }) =>
+    fetch("/api/leads", {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        company: input.company,
+        contact: input.contact || "",
+        whatsapp: input.whatsapp,
+        phone: input.whatsapp,
+        country: input.country || "",
+        remark: input.remark || "",
+        source: "WhatsApp",
+        sourceType: "inbound",
+        sourceChannel: "whatsapp"
+      })
+    }).then(async (response) => {
+      if (!response.ok) throw new Error(((await response.json().catch(() => ({}))) as { message?: string }).message ?? `新建线索失败 (${response.status})`);
+      return response.json() as Promise<{ lead: CrmLeadSnapshot }>;
+    });
+  convertLeadToCustomer = async (lead: CrmLeadSnapshot) => {
+    if (lead.conversion?.mode === "prospect" && lead.conversion.prospectId) {
+      const response = await fetch(`/api/prospects/${encodeURIComponent(lead.conversion.prospectId)}/convert-to-customer`, {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "content-type": "application/json",
+          "Idempotency-Key": `wa-convert-${lead.id}-${Date.now()}`
+        },
+        body: JSON.stringify({
+          operationCode: "convert_prospect_to_customer_v1",
+          leadId: lead.id,
+          mode: "create_new",
+          company: lead.company,
+          contact: lead.contact,
+          country: lead.country || "",
+          nextReminder: lead.nextFollowAt || ""
+        })
+      });
+      if (!response.ok) throw new Error(((await response.json().catch(() => ({}))) as { message?: string }).message ?? `转为客户失败 (${response.status})`);
+      return response.json() as Promise<{ customer: CrmCustomerSnapshot }>;
+    }
+    const response = await fetch(`/api/leads/${encodeURIComponent(lead.id)}/convert`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ customerMode: "create", createDeal: false })
+    });
+    if (!response.ok) throw new Error(((await response.json().catch(() => ({}))) as { message?: string }).message ?? `转为客户失败 (${response.status})`);
+    return response.json() as Promise<{ customer: CrmCustomerSnapshot }>;
+  };
   importCrmContact = ({ crmContactId, accountId, externalContact }: { crmContactId: string; accountId: string; externalContact?: { id: string; name: string; phone: string } }) =>
     this.request<{ contact: Contact; conversation: Conversation; crmContact: CrmSandboxContact }>(`/v1/crm/contacts/${crmContactId}/import`, {
       method: "POST",
@@ -434,7 +587,7 @@ class ApiClient {
     this.request<TrainingLibraryMatchResult>("/v1/training/library/match", { method: "POST", body: JSON.stringify(input) });
   /** Markdown 导出走 text 响应，不能用 JSON 请求器。 */
   exportTrainingLibraryMarkdown = async (): Promise<string> => {
-    const response = await fetch("/api/v1/training/library/export.md", { credentials: "include" });
+    const response = await fetch(`${pluginBasePath}/api/v1/training/library/export.md`, { credentials: "include" });
     if (!response.ok) throw new Error(`导出训练库失败 (${response.status})`);
     return response.text();
   };

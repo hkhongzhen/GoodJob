@@ -106,7 +106,7 @@ async function callPluginTrainingLibrary(
   path: string,
   init: { method: string; body?: unknown }
 ): Promise<{ ok: boolean; status: number; data: Record<string, unknown> }> {
-  const pluginBase = (process.env.WHATSAPP_PLUGIN_BASE_URL || "http://127.0.0.1:3100").replace(/\/+$/u, "");
+  const pluginBase = (process.env.WHATSAPP_PLUGIN_INTERNAL_URL || process.env.WHATSAPP_PLUGIN_BASE_URL || "http://127.0.0.1:3100").replace(/\/+$/u, "");
   const response = await fetch(`${pluginBase}${path}`, {
     method: init.method,
     headers: { authorization: `Bearer ${signToken(actor)}`, "content-type": "application/json" },
