@@ -24,21 +24,54 @@ export function installIntegrationCenterInteractions() {
   });
 }
 
-/** 登录页默认账号（静默内嵌用）：默认管理员 */
-const DEFAULT_LOGIN_EMAIL = "admin@goodjob.com";
-const DEFAULT_LOGIN_PASSWORD = "goodjob123";
+const LAST_LOGIN_ACCOUNT_KEY = "goodjob:last-login-account";
+
+/** 仅记住上次成功登录的账号（邮箱或手机号），绝不保存密码。 */
+export function rememberLastLoginAccount(account: string) {
+  const value = String(account || "").trim();
+  if (!value) return;
+  try {
+    localStorage.setItem(LAST_LOGIN_ACCOUNT_KEY, value);
+  } catch {
+    // 隐私模式写不了 localStorage 时静默忽略
+  }
+}
+
+/** 重置登录密码框的可见性开关（退出登录或登录成功后恢复隐藏状态）。 */
+export function resetLoginPasswordVisibility() {
+  const passwordInput = qs<HTMLInputElement>("#loginPassword");
+  const toggleButton = qs<HTMLButtonElement>("#loginPasswordToggle");
+  if (passwordInput && passwordInput.type !== "password") {
+    passwordInput.type = "password";
+  }
+  if (toggleButton) {
+    toggleButton.classList.remove("is-visible");
+    toggleButton.setAttribute("aria-pressed", "false");
+    toggleButton.setAttribute("aria-label", "显示密码");
+    toggleButton.title = "显示密码";
+  }
+}
 
 /**
- * 登录页默认账号静默内嵌：打开登录页时把默认管理员账号密码填进输入框。
- * 只在输入框为空时填充，不清空用户已输入内容；页面上不展示任何明文提示块。
+ * 登录页不再预填默认管理员账号密码，以消除公网暴露风险并配合浏览器密码保存与自动填充。
+ * 若上次登录过账号且当前输入框为空，仅回填上次账号（邮箱或手机号）。
  */
 export function prefillLoginCredentials() {
   if (document.body.classList.contains("is-authenticated")) return;
   const emailInput = qs<HTMLInputElement>("#loginEmail");
   const passwordInput = qs<HTMLInputElement>("#loginPassword");
   if (!emailInput || !passwordInput) return;
-  if (!emailInput.value.trim()) emailInput.value = DEFAULT_LOGIN_EMAIL;
-  if (!passwordInput.value) passwordInput.value = DEFAULT_LOGIN_PASSWORD;
+  if (emailInput.value === "admin@goodjob.com") emailInput.value = "";
+  if (emailInput.value === "" && passwordInput.value === "goodjob123") passwordInput.value = "";
+  resetLoginPasswordVisibility();
+  if (!emailInput.value.trim()) {
+    try {
+      const remembered = localStorage.getItem(LAST_LOGIN_ACCOUNT_KEY) || "";
+      if (remembered) emailInput.value = remembered;
+    } catch {
+      // 隐私模式读取失败时保持为空
+    }
+  }
 }
 
 /** 邮件中心的子视图在「最近打开」里共用一个页签，别把一节拆成四个标签 */

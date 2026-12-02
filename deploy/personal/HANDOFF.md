@@ -8,7 +8,7 @@
 | 项目 | 状态 |
 |---|---|
 | 部署位置 | 新加坡 VPS，Docker compose 项目名 `goodjobcrm`，网关只监听 `127.0.0.1:4188`，前面由 Caddy 反代到 `https://goodjob.360sanit.com`（**未安装**宝塔面板，`baota-update.sh` 仅为占位） |
-| 线上版本 / 分支 | `gateway` / `backend` `3.4.0-8e4d3b7-q20261202-025202`、`communication` `3.4.0-4b7a9c8-20261201-030736`；已合并同步至 `master`（本仓库 fork：`hkhongzhen/GoodJob`，上游 `huangguojia/GoodJob`） |
+| 线上版本 / 分支 | `gateway` / `backend` `3.4.0-c06844a-q20261202-072527`、`communication` `3.4.0-4b7a9c8-20261201-030736`；已合并同步至 `master`（本仓库 fork：`hkhongzhen/GoodJob`，上游 `huangguojia/GoodJob`） |
 | 镜像模式 | `GOODJOB_IMAGE_MODE=local`（在服务器上构建；官方 registry 镜像不含本 fork 的代码）；VPS 内存 3.6GB，完整升级需带 `GOODJOB_ALLOW_LOW_MEMORY=true`；日常纯前/后端改动走 `deploy/personal/quick-deploy.sh`（约 30–60 秒） |
 | 时区 | 所有容器统一 `America/Los_Angeles`（mysql 与 Node 容器必须同一时区，否则 `expires_at > NOW()` 类判断错位） |
 | 数据库规模 | MySQL 8.4.6，262 张表 / 3913 列（含 `leads.whatsapp`、`leads.extra_emails_json`、`customers.extra_emails_json`、`app_settings`） |
@@ -122,6 +122,10 @@
    - 新增 [provider-quota-guard.ts](backend/src/provider-quota-guard.ts)，为 Google Places（950/月）、Serper（2450/总量）、Brave（1950/月）、SerpApi（95/月）及 Hunter/Apollo/Clearout/PDL 预置默认限额，按 Key HMAC 指纹独立计数；
    - 修复 `provider-runtime.ts` 单 Key 也纳入限额守卫：单 Key 到额即止、多 Key 到额自动轮换，全部 Key 达限默认硬停止（`PROVIDER_QUOTA_EXHAUSTED`，零次上游调用），仅在开启「允许超出免费额度继续调用」开关后继续；
    - 复用现有 `provider_connections.quota_policy_json` 新增单行持久化 `persistProviderConnectionQuotaPolicy` 与 `PUT /api/lead-finder/source-config/:provider/quota-policy`，前端数据源中心可设置限额、周期、清零单 Key 计数与切换超额开关（测试见 `backend/src/provider-quota-guard-test.ts`）。
+4. **登录页安全与体验升级（参考上游 3.6.1 并增强浏览器密码保存）**：
+   - 将 [index.html](frontend/index.html) 登录面板升级为标准 `<form id="loginForm" method="post" action="/api/auth/login" autocomplete="on">`，补全 `name="username"`、`name="password"`、`type="submit"`，原生支持浏览器密码保存与回车提交；彻底移除默认超管账号密码静默预填（[events.ts](frontend/src/modules/events.ts)）；
+   - 新增密码可见性切换开关（`#loginPasswordToggle`）及仅记住上次登录账号（不存密码，兼容密码登录与 MFA 验证流程）；
+   - 后端 [routes/auth.ts](backend/src/routes/auth.ts) 与 [auth.ts](backend/src/auth.ts) 接入 `normalizePhone`、`findLoginUser`（支持邮箱或手机号登录，零数据库 DDL 改动）以及 `INVALID_CREDENTIALS` / `TEAM_EXPIRED` 规范错误码（测试见 `backend/src/auth-login-test.ts`）。
 
 ## 4. Baileys（非官方 WhatsApp 通道）
 

@@ -2199,4 +2199,15 @@ assert.match(
   assert.equal(evaluateEmailVerificationGate(null).passed, false);
 }
 
+// 登录表单语义化（支持浏览器保存密码）与禁用默认超管静默预填检查
+{
+  const eventsSource = readFileSync(new URL("./modules/events.ts", import.meta.url), "utf8");
+  assert.match(prototype, /<form id="loginForm" method="post" action="\/api\/auth\/login" autocomplete="on">/, "登录面板必须采用标准 form 标签以支持浏览器保存密码与回车提交");
+  assert.match(prototype, /id="loginEmail"[^>]*name="username"[^>]*autocomplete="username"/, "登录账号输入必须包含标准 username 字段名与自动填充属性");
+  assert.match(prototype, /id="loginPassword"[^>]*name="password"[^>]*autocomplete="current-password"/, "登录密码输入必须包含标准 password 字段名与自动填充属性");
+  assert.match(prototype, /id="loginButton"[^>]*type="submit"/, "登录按钮必须是 submit 类型");
+  assert.match(prototype, /id="loginPasswordToggle"/, "密码框必须包含显示/隐藏切换按钮");
+  assert.doesNotMatch(eventsSource, /DEFAULT_LOGIN_PASSWORD\b|emailInput\.value\s*=\s*"admin@goodjob\.com"|passwordInput\.value\s*=\s*"goodjob123"/, "不得在前端预填默认管理员账号密码");
+}
+
 console.log(JSON.stringify({ ok: true, checked: required.length }, null, 2));

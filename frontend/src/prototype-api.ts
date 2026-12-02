@@ -3038,14 +3038,66 @@ function installEvents() {
     state.openTodoMenuId = null;
     renderTodos(state.todos);
   }, true);
-  qs<HTMLButtonElement>("#loginButton")?.addEventListener("click", (event) => {
-    event.stopImmediatePropagation();
-    const email = qs<HTMLInputElement>("#loginEmail")?.value.trim() || "";
-    const password = qs<HTMLInputElement>("#loginPassword")?.value || "";
-    void loginWithPassword(email, password).catch((error) => toast(error instanceof Error ? error.message : "登录失败", "error"));
-  }, true);
-  // 默认账号静默内嵌：登录页输入框自动填好默认管理员账号密码，页面上不展示明文提示块。
-  // 实际填充见 prefillLoginCredentials()（启动与退出登录时触发）。
+  const submitLoginForm = async () => {
+    const emailInput = qs<HTMLInputElement>("#loginEmail");
+    const passwordInput = qs<HTMLInputElement>("#loginPassword");
+    const loginButton = qs<HTMLButtonElement>("#loginButton");
+    const email = emailInput?.value.trim() || "";
+    const password = passwordInput?.value || "";
+    if (!email) {
+      toast("请输入邮箱或手机号", "error");
+      emailInput?.focus();
+      return;
+    }
+    if (!password) {
+      toast("请输入密码", "error");
+      passwordInput?.focus();
+      return;
+    }
+    if (loginButton?.disabled) return;
+    const idleLabel = loginButton?.textContent || "Enter GoodJob";
+    if (loginButton) {
+      loginButton.disabled = true;
+      loginButton.textContent = "正在登录…";
+    }
+    try {
+      await loginWithPassword(email, password);
+    } catch (error) {
+      toast(error instanceof Error ? error.message : "登录失败", "error");
+    } finally {
+      if (loginButton) {
+        loginButton.disabled = false;
+        loginButton.textContent = idleLabel;
+      }
+    }
+  };
+  const loginForm = qs<HTMLFormElement>("#loginForm");
+  if (loginForm) {
+    loginForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      void submitLoginForm();
+    }, true);
+  } else {
+    qs<HTMLButtonElement>("#loginButton")?.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      void submitLoginForm();
+    }, true);
+  }
+  qs<HTMLButtonElement>("#loginPasswordToggle")?.addEventListener("click", () => {
+    const passwordInput = qs<HTMLInputElement>("#loginPassword");
+    const toggleButton = qs<HTMLButtonElement>("#loginPasswordToggle");
+    if (!passwordInput || !toggleButton) return;
+    const showing = passwordInput.type === "text";
+    passwordInput.type = showing ? "password" : "text";
+    const visible = !showing;
+    toggleButton.classList.toggle("is-visible", visible);
+    toggleButton.setAttribute("aria-pressed", visible ? "true" : "false");
+    toggleButton.setAttribute("aria-label", visible ? "隐藏密码" : "显示密码");
+    toggleButton.title = visible ? "隐藏密码" : "显示密码";
+    passwordInput.focus();
+  });
   qs<HTMLButtonElement>("#logoutButton")?.addEventListener("click", async () => {
     if (memoDirty && !await confirmAction({
       title: "退出并清除本机草稿",
@@ -3059,6 +3111,8 @@ function installEvents() {
     localStorage.removeItem(storage.user);
     state.user = null;
     document.body.classList.remove("is-authenticated");
+    const passwordInput = qs<HTMLInputElement>("#loginPassword");
+    if (passwordInput) passwordInput.value = "";
     prefillLoginCredentials();
     toast("已退出登录");
   });
@@ -4852,7 +4906,7 @@ renderTopbarForView(qs<HTMLElement>(".view.active")?.id || "dashboard");
 void restoreSession()
   .catch(() => {})
   .finally(() => {
-    // 未登录（需要展示登录页）时，静默内嵌默认账号密码
+    // 未登录时保持密码框为空并清理旧版静默预填残留，仅按需回填上次账号
     if (!document.body.classList.contains("is-authenticated")) prefillLoginCredentials();
   });
 

@@ -6540,6 +6540,7 @@ async function loadUsers(pool: mysql.Pool): Promise<User[]> {
     avatar: row.avatar,
     status: row.status,
     authVersion: Number(row.auth_version || 1),
+    phone: row.phone || undefined,
     expiresAt: row.expires_at instanceof Date ? row.expires_at.toISOString() : row.expires_at || "",
     outboundEmail: row.outbound_email || "",
     emailSenderName: row.email_sender_name ?? "",

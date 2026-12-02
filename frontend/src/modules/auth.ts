@@ -5,6 +5,7 @@
  * 加载期执行的代码（顶层语句与依赖其他变量的初始化）都留在入口 prototype-api.ts，按原顺序执行。
  */
 import { activateNavView, closeModal, openModal, state, syncWorkspaceAccess } from "../prototype-api";
+import { rememberLastLoginAccount, resetLoginPasswordVisibility } from "./events";
 import { type User } from "./models";
 import { refreshAll } from "./dashboard";
 import { escapeHtml, qs, qsa, roleLabel, storage } from "./shared";
@@ -53,6 +54,8 @@ function openMfaChallenge(email: string, challengeId: string) {
     const code = qs<HTMLInputElement>("#mfaLoginCode")?.value.trim() || "";
     const verified = await api<{ user: User }>("/api/auth/mfa/verify", { method: "POST", body: JSON.stringify({ email, challengeId, code }) });
     closeModal();
+    rememberLastLoginAccount(email);
+    resetLoginPasswordVisibility();
     await completeLogin(verified.user);
   })().catch((error) => toast(error instanceof Error ? error.message : "安全验证失败", "error")));
 }
@@ -65,6 +68,8 @@ export async function loginWithPassword(email: string, password: string) {
   if (result.mfaSetupRequired && result.setupToken) { await openMfaEnrollment(result.setupToken); return; }
   if (result.mfaRequired && result.challengeId) { openMfaChallenge(result.email || email, result.challengeId); return; }
   if (!result.user) throw new Error("登录响应缺少用户信息");
+  rememberLastLoginAccount(email);
+  resetLoginPasswordVisibility();
   await completeLogin(result.user);
 }
 
