@@ -85,7 +85,7 @@ export function renderLeadSourceChips() {
                 : "Web Search 待测试"
             : "未配置"
           : provider.enabled ? "官网联网已验证" : "已停用")
-      : !provider.ready ? "未配置" : !provider.enabled ? "已停用" : provider.requiresKey ? "已连接" : "内置";
+      : !provider.ready ? "未配置" : !provider.enabled ? "已停用" : provider.quotaGuard?.blockedByQuota ? "已达限额" : provider.requiresKey ? "已连接" : "内置";
     return `<button type="button" class="lead-source-chip ${cls}" data-lead-provider="${escapeHtml(provider.id)}"><span class="dot"></span><span class="ls-chip-name">${escapeHtml(provider.name)}</span><small>${stateText}</small></button>`;
   };
   const isFreeSource = (provider: LeadProviderStatus) => provider.tier === "free" || provider.tier === "byok_free";
@@ -190,7 +190,9 @@ function leadSourceCardsHtml(scope?: AiLeadSourceScope) {
   const cardHtml = (provider: LeadProviderStatus) => {
     const executable = isLeadSourceExecutable(provider);
     const assisted = provider.accessMode !== "api";
-    const statusCls = assisted ? "manual" : !provider.ready || !provider.enabled ? "warn" : provider.lastTestStatus === "failed" ? "fail" : "ok";
+    const quota = provider.quotaGuard;
+    const quotaBlocked = Boolean(quota?.blockedByQuota);
+    const statusCls = assisted ? "manual" : !provider.ready || !provider.enabled || quotaBlocked ? "warn" : provider.lastTestStatus === "failed" ? "fail" : "ok";
     const isAi = provider.id === "ai_search";
     const credentialLabel = leadSourceCredentialLabel(provider);
     const configurableApiKey = provider.requiresKey || provider.optionalKey;
@@ -206,6 +208,8 @@ function leadSourceCardsHtml(scope?: AiLeadSourceScope) {
         ? `未配置 ${credentialLabel}`
       : !provider.enabled
           ? (provider.requiresKey ? `已保存 ${credentialLabel}，当前停用` : "该来源当前已停用")
+          : quotaBlocked
+            ? "全部 Key 已达免费限额上限，已默认停止（可新增 Key 或开启下方超额开关）"
           : !configurableApiKey
             ? "内置免费源，无需配置"
             : provider.optionalKey && !provider.hasApiKey
@@ -216,11 +220,52 @@ function leadSourceCardsHtml(scope?: AiLeadSourceScope) {
     const caps = provider.capabilities.map((cap) => `<span class="ls-cap">${escapeHtml(cap)}</span>`).join("");
     const keys = provider.apiKeys || [];
     const keyLabel = provider.supportsMultipleKeys && keys.length ? "新增 API Key" : `填写 ${credentialLabel}`;
-    const savedKeys = keys.map((key, index) => `
-      <div class="ls-form-actions">
+    const savedKeys = keys.map((key, index) => {
+      const used = key.used ?? 0;
+      const limit = key.limit ?? quota?.maxCallsPerKey ?? 0;
+      const usageBadge = quota?.supported
+        ? (limit > 0
+            ? (key.exhausted ? `已达上限 ${used}/${limit}` : `已用 ${used}/${limit}`)
+            : `已用 ${used} 次`)
+        : "";
+      return `
+      <div class="ls-form-actions ls-key-row">
         <span class="ls-usage">${credentialLabel}${provider.supportsMultipleKeys ? ` ${index + 1}` : ""}${key.suffix ? ` · ••••${escapeHtml(key.suffix)}` : ""}</span>
+        ${usageBadge ? `<span class="ls-key-badge ${key.exhausted ? "is-exhausted" : ""}">${escapeHtml(usageBadge)}</span>` : ""}
+        ${quota?.supported && used > 0 ? `<button class="btn tiny" type="button" data-ls-reset-key="${escapeHtml(provider.id)}" data-ls-key-id="${escapeHtml(key.id)}" aria-label="清零 ${credentialLabel} ${index + 1} 计数">清零</button>` : ""}
         <button class="btn tiny" type="button" data-ls-delete="${escapeHtml(provider.id)}" data-ls-key-id="${escapeHtml(key.id)}" aria-label="移除 ${credentialLabel} ${index + 1}">移除</button>
-      </div>`).join("");
+      </div>`;
+    }).join("");
+    const periodLabel = quota?.period === "total" ? "累计总量" : `本月 (${quota?.periodKey || ""})`;
+    const quotaAvailabilityText = quota?.allKeysExhausted
+      ? (quota.allowOverQuota ? "全部已达上限 · 已允许超额继续" : "全部已达上限 · 已默认停止")
+      : `可用 ${quota?.availableKeyCount || 0}/${quota?.totalKeyCount || 0} 个 Key`;
+    const quotaBox = quota?.supported && keys.length ? `
+      <div class="ls-quota-box" data-ls-quota-box="${escapeHtml(provider.id)}">
+        <div class="ls-quota-head">
+          <strong>免费额度保护</strong>
+          <span class="ls-usage">${escapeHtml(periodLabel)} · ${escapeHtml(quotaAvailabilityText)}</span>
+        </div>
+        <div class="ls-quota-controls">
+          <label>
+            <span>每 Key 限额</span>
+            <input type="number" min="0" max="1000000" step="1" value="${quota.maxCallsPerKey}" data-ls-quota-limit="${escapeHtml(provider.id)}" aria-label="${escapeHtml(provider.name)} 每 Key 限额">
+          </label>
+          <label>
+            <span>计数周期</span>
+            <select data-ls-quota-period="${escapeHtml(provider.id)}" aria-label="${escapeHtml(provider.name)} 计数周期">
+              <option value="monthly"${quota.period === "monthly" ? " selected" : ""}>按月重置</option>
+              <option value="total"${quota.period === "total" ? " selected" : ""}>累计总量</option>
+            </select>
+          </label>
+          <button class="btn tiny" type="button" data-ls-quota-save="${escapeHtml(provider.id)}">保存限额</button>
+        </div>
+        <label class="ls-quota-toggle">
+          <input type="checkbox" data-ls-quota-override="${escapeHtml(provider.id)}"${quota.allowOverQuota ? " checked" : ""}>
+          <span>允许超出免费额度继续调用（默认关闭：所有 Key 到额后自动停止）</span>
+        </label>
+        ${quota.note ? `<div class="ls-usage">${escapeHtml(quota.note)}</div>` : ""}
+      </div>` : "";
     const form = assisted ? `
       <div class="ls-usage">${escapeHtml(provider.costNote)}</div>
       <div class="ls-form-actions">
@@ -231,11 +276,12 @@ function leadSourceCardsHtml(scope?: AiLeadSourceScope) {
       <div class="ls-form-actions"><button class="btn" type="button" data-ls-ai-config>去 AI 模型配置</button></div>` : configurableApiKey ? `
       <div class="ls-form">
         ${savedKeys}
+        ${quotaBox}
         <input type="${provider.id === "sec_edgar" ? "text" : "password"}" data-ls-key="${escapeHtml(provider.id)}" placeholder="${escapeHtml(keyLabel)}" aria-label="${escapeHtml(keyLabel)}" autocomplete="new-password">
         <div class="ls-form-actions">
           <button class="btn primary" type="button" data-ls-test="${escapeHtml(provider.id)}">${provider.hasApiKey || provider.optionalKey ? "测试连接" : "测试并启用"}</button>
         </div>
-        ${provider.supportsMultipleKeys ? '<div class="ls-usage">可添加多个 Key，按添加顺序使用。达到配额或频率限制时自动切换。</div>' : ""}
+        ${provider.supportsMultipleKeys ? '<div class="ls-usage">可添加多个 Key，按添加顺序使用。达到配额上限、限流或免费额度阈值时自动轮换下一个 Key。</div>' : ""}
         ${provider.usage ? `<div class="ls-usage">${escapeHtml(provider.usage)}</div>` : ""}
         <div class="ls-usage">${escapeHtml(provider.keyHint)}</div>
       </div>` : `<div class="ls-usage">${escapeHtml(provider.costNote)}</div>`;
@@ -283,6 +329,9 @@ function bindLeadSourceCards(container: HTMLElement) {
   });
   qsa<HTMLButtonElement>("[data-ls-test]", container).forEach((button) => button.addEventListener("click", () => void testLeadSourceConfig(button.dataset.lsTest || "", button)));
   qsa<HTMLButtonElement>("[data-ls-delete]", container).forEach((button) => button.addEventListener("click", () => void deleteLeadSourceConfig(button.dataset.lsDelete || "", button.dataset.lsKeyId || "")));
+  qsa<HTMLButtonElement>("[data-ls-reset-key]", container).forEach((button) => button.addEventListener("click", () => void resetLeadSourceKeyQuota(button.dataset.lsResetKey || "", button.dataset.lsKeyId || "", button)));
+  qsa<HTMLButtonElement>("[data-ls-quota-save]", container).forEach((button) => button.addEventListener("click", () => void saveLeadSourceQuotaPolicy(button.dataset.lsQuotaSave || "", button)));
+  qsa<HTMLInputElement>("[data-ls-quota-override]", container).forEach((checkbox) => checkbox.addEventListener("change", () => void toggleLeadSourceOverQuota(checkbox.dataset.lsQuotaOverride || "", checkbox)));
   qsa<HTMLButtonElement>("[data-ls-import]", container).forEach((button) => {
     button.addEventListener("click", () => {
       const provider = state.leadProviders.find((item) => item.id === button.dataset.lsImport);
@@ -435,6 +484,89 @@ async function deleteLeadSourceConfig(providerId: string, keyId: string) {
     toast("凭据已移除");
   } catch (error) {
     toast(error instanceof Error ? error.message : "移除失败", "error");
+  }
+}
+
+async function updateLeadSourceQuotaPolicy(
+  providerId: string,
+  payload: {
+    maxCallsPerKey?: number;
+    period?: "monthly" | "total";
+    allowOverQuota?: boolean;
+    resetKeyId?: string;
+    resetAllUsage?: boolean;
+  }
+) {
+  return api<{ providers: LeadProviderStatus[] }>(
+    `/api/lead-finder/source-config/${encodeURIComponent(providerId)}/quota-policy`,
+    {
+      method: "PUT",
+      body: JSON.stringify(payload)
+    }
+  );
+}
+
+async function saveLeadSourceQuotaPolicy(providerId: string, button: HTMLButtonElement) {
+  const limitInput = qs<HTMLInputElement>(`#aiLeadSourceCards [data-ls-quota-limit="${CSS.escape(providerId)}"]`);
+  const periodSelect = qs<HTMLSelectElement>(`#aiLeadSourceCards [data-ls-quota-period="${CSS.escape(providerId)}"]`);
+  const parsedLimit = Math.trunc(Number(limitInput?.value || "0"));
+  if (!Number.isFinite(parsedLimit) || parsedLimit < 0 || parsedLimit > 1_000_000) {
+    toast("每 Key 限额请输入 0 到 1000000 之间的整数", "error");
+    return;
+  }
+  const period = periodSelect?.value === "total" ? "total" : "monthly";
+  const original = button.textContent;
+  button.disabled = true;
+  button.textContent = "保存中";
+  try {
+    const result = await updateLeadSourceQuotaPolicy(providerId, { maxCallsPerKey: parsedLimit, period });
+    refreshLeadSourceCenter(result.providers, "");
+    renderSuperSearchPreview();
+    toast(parsedLimit > 0 ? `已保存免费限额：每 Key ${parsedLimit} 次` : "已设为不限制单 Key 调用次数", "ok");
+  } catch (error) {
+    toast(error instanceof Error ? error.message : "保存限额失败", "error");
+  } finally {
+    button.disabled = false;
+    button.textContent = original;
+  }
+}
+
+async function toggleLeadSourceOverQuota(providerId: string, checkbox: HTMLInputElement) {
+  const allowOverQuota = checkbox.checked;
+  checkbox.disabled = true;
+  try {
+    const result = await updateLeadSourceQuotaPolicy(providerId, { allowOverQuota });
+    refreshLeadSourceCenter(result.providers, "");
+    renderSuperSearchPreview();
+    toast(
+      allowOverQuota
+        ? "已开启「超出免费额度继续调用」，请注意对应平台账单费用"
+        : "已关闭超额继续开关：所有 Key 达到免费限额后将自动停止",
+      "ok"
+    );
+  } catch (error) {
+    checkbox.checked = !allowOverQuota;
+    toast(error instanceof Error ? error.message : "更新开关失败", "error");
+  } finally {
+    checkbox.disabled = false;
+  }
+}
+
+async function resetLeadSourceKeyQuota(providerId: string, keyId: string, button: HTMLButtonElement) {
+  if (!providerId || !keyId) return;
+  const original = button.textContent;
+  button.disabled = true;
+  button.textContent = "清零中";
+  try {
+    const result = await updateLeadSourceQuotaPolicy(providerId, { resetKeyId: keyId });
+    refreshLeadSourceCenter(result.providers, "");
+    renderSuperSearchPreview();
+    toast("该 Key 调用计数已清零", "ok");
+  } catch (error) {
+    toast(error instanceof Error ? error.message : "清零失败", "error");
+  } finally {
+    button.disabled = false;
+    button.textContent = original;
   }
 }
 

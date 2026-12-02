@@ -11,7 +11,7 @@ import { createHash, randomUUID } from "node:crypto";
 import QRCode from "qrcode";
 import { z } from "zod";
 import { canSeeOwner, hasIamPermission, publicUser, requireAuth, signToken } from "../auth.js";
-import { callAiModel } from "../ai-model-runtime.js";
+import { callAiModel, extractJsonObject } from "../ai-model-runtime.js";
 import { followupPreviewPayloadSchema, followupSyncPayloadSchema, previewWhatsappFollowupSync, runWhatsappFollowupSync } from "../whatsapp-followup-sync.js";
 import { createAgentPlan } from "../ai-agent.js";
 import { type Customer, type Lead, type SessionUser, type WecomCommandEndpoint, type WecomMemberBinding } from "../types.js";
@@ -1171,6 +1171,9 @@ export function registerCommunicationRoutes(app: Express) {
     if (!first || /^(?:general|enquir|inquir|info|sales|support|office|contact|admin|reception|unknown|待维护|未维护|未知)$/iu.test(first)) {
       return "Hi there,";
     }
+    if (!/^[A-Za-z][A-Za-z'’-]{1,24}$/u.test(first)) {
+      return "Hi there,";
+    }
     return `Hi ${first},`;
   };
   const compactProductSummary = (raw?: string) => {
@@ -1182,6 +1185,37 @@ export function registerCommunicationRoutes(app: Express) {
     const clause = cleaned.split(/[.;，。]|\bacross\b|\bwith\b|\bfor\b/iu)[0]?.trim() || cleaned;
     if (clause.length <= 55) return clause.replace(/[,;:\s]+$/u, "") || "industrial products";
     return `${clause.slice(0, 52).replace(/\s+\S*$/u, "").trim() || clause.slice(0, 52)}`.trim();
+  };
+  const ICEBREAKER_STYLES = [
+    {
+      name: "workshop_hook",
+      guidance: "Open with sender name + company, add a 3–6 word nod to what their plant/line actually produces, pair with 1 matching product line + 1 strength, and end with a casual question."
+    },
+    {
+      name: "direct_intro",
+      guidance: "Use a crisp conversational opener like 'Hi [Name], Bob Chen here from [Company].', give 1 concrete sentence on how your single best-fit product line suits their work, and offer a quick sample or color card."
+    },
+    {
+      name: "quality_angle",
+      guidance: "Introduce yourself briefly, highlight 1 practical performance edge relevant to their industry (e.g. outdoor UV/weather resistance for architectural aluminum, tough finish & color match for racking/cabinets, or ISO/CE/RoHS consistency), and ask if they handle coating suppliers."
+    },
+    {
+      name: "quick_check",
+      guidance: "Keep it ultra-friendly and natural: introduce yourself + company, casually check if they handle coating materials/suppliers while tying in 1 specific fit for their production line."
+    }
+  ] as const;
+  const inferEnglishIndustryNeed = (entity: { company?: string; remark?: string }, summary?: string) => {
+    const context = `${entity.company || ""} ${entity.remark || ""} ${summary || ""}`.toLowerCase();
+    if (/aluminum|aluminium|extrusion|profile|anodiz|铝型材|铝挤压/u.test(context)) {
+      return "architectural aluminum profiles";
+    }
+    if (/rack|shelv|storage|warehouse|cabinet|仓储|货架|铁柜/u.test(context)) {
+      return "metal racking and storage systems";
+    }
+    if (/coating|sheet metal|metal finishing|steel|铁件|钣金|粉末喷涂|涂装/u.test(context)) {
+      return "industrial metal finishing";
+    }
+    return "your production line";
   };
 
   app.post("/api/whatsapp/entities/:entityType/:entityId/icebreaker", requireAuth, asyncRoute(async (req, res) => {
@@ -1210,33 +1244,42 @@ export function registerCommunicationRoutes(app: Express) {
     const greeting = resolveWhatsAppGreeting(entity.contact);
 
     const buildFallbackIcebreaker = () => {
-      const rawHook = research?.opportunities?.[0]
-        || research?.talkTracks?.[0]
-        || (entity.lead?.remark ? entity.lead.remark : "");
-      const cleanHook = rawHook && !/[一-鿿]/u.test(rawHook)
-        ? rawHook.trim().replace(/[.。]+$/u, "").slice(0, 60).trim()
-        : "";
-      const line1 = `${greeting} I'm ${senderName} from ${companyName}.`;
-      const line2 = cleanHook && cleanHook.length <= 45
-        ? `We supply ${shortProduct} suited to ${cleanHook}.`
-        : `We supply ${shortProduct} tailored to ${entity.company ? `${entity.company}'s` : "your"} needs.`;
-      const line3 = "Could I share a quick spec sheet or sample?";
-      return `${line1} ${line2} ${line3}`.replace(/\s+/gu, " ").trim();
+      const industryNeed = inferEnglishIndustryNeed(
+        { company: entity.company, remark: entity.lead?.remark },
+        research?.summary
+      );
+      const isDecisionMaker = /\b(?:ceo|owner|founder|president|director|chairman|gm|general manager|manager|purchasing|procurement|supply chain|buyer|head)\b/iu.test(entity.contact || "");
+      const variants = [
+        `${greeting} I'm ${senderName} from ${companyName}. We supply ${shortProduct} suited for ${industryNeed}. ${isDecisionMaker ? "Would you like a quick color chart or spec sheet?" : "Do you handle coating supplier sourcing?"}`,
+        `${greeting} ${senderName} here from ${companyName}. We make ${shortProduct} with custom color matching for ${industryNeed}. Happy to send over a quick spec or sample?`,
+        `${greeting} I'm ${senderName} at ${companyName}. For ${industryNeed}, our weather-durable ${shortProduct} gives consistent batch color and finish. Are you the right contact for coating materials?`
+      ];
+      const seedText = `${entity.entityId}:${Date.now()}`;
+      let hash = 0;
+      for (let i = 0; i < seedText.length; i += 1) {
+        hash = (hash * 31 + seedText.charCodeAt(i)) >>> 0;
+      }
+      return variants[hash % variants.length]!.replace(/\s+/gu, " ").trim();
     };
 
     let message = "";
     let engine = researchUsed ? "通用破冰模板（含背调摘要）" : "通用破冰模板";
     const config = getAiConfig(req.user!, "emailDraft") || getAiConfig(req.user!);
     if (config?.enabled && config.apiKey) {
+      const style = ICEBREAKER_STYLES[Math.floor(Math.random() * ICEBREAKER_STYLES.length)]!;
       const prompt = [
-        "Write one short, natural B2B WhatsApp icebreaker message in English (2 to 3 very short conversational sentences, strictly 25 to 40 words total).",
+        "Write one short, natural B2B WhatsApp icebreaker message in English (2 to 3 very short conversational sentences, strictly 25 to 42 words total).",
+        `Return ONLY a valid JSON object: {"message": "<your English WhatsApp message>"}.`,
         "Rules:",
-        `- Sentence 1 MUST start naturally with the sender's personal name and company, e.g. "${greeting} I'm ${senderName} from ${companyName}." NEVER use the company name as the sender's personal name, and NEVER use stiff phrasing like "reaching out from".`,
-        "- Sentence 2 MUST combine one brief 3–6 word reference to the recipient's actual business/application (e.g. 'Saw your architectural aluminum coating work —') with ONLY the SINGLE most relevant product/resin system + 1 supporting strength (e.g. custom color matching or certification) from sender.products.",
-        "- Strictly FORBID mentioning a second unrelated resin/product line just to fill space, and strictly FORBID mentioning example applications from sender.products (such as aluminum wheels, furniture, home appliances, agricultural equipment) unless the recipient actually makes them. Avoid brochure ad-copy like 'gives high-end exterior finishes'.",
-        "- Sentence 3 MUST be one natural, idiomatic, low-friction WhatsApp question tailored to recipient.contact: if the contact title indicates purchasing/owner/GM/decision-maker, lightly offer a quick spec sheet or sample; otherwise ask if they handle coating suppliers (e.g. 'Are you the right person for powder coating suppliers?'). Never write awkward phrases like 'sourcing for coating specs'.",
-        "- Plain text only. NO email subject line, NO 'Dear', NO 'Best regards' sign-off, NO Chinese characters, NO placeholders like [Company].",
+        `- Style angle (${style.name}): ${style.guidance}`,
+        `- Sentence 1 MUST introduce the sender by personal name (${senderName}) and company (${companyName}) naturally starting with "${greeting}" (e.g. "${greeting} I'm ${senderName} from ${companyName}." or "${greeting} ${senderName} here from ${companyName}."). NEVER use the company name as the sender's personal name, and NEVER say "reaching out from".`,
+        "- Digest recipient.remark and research fields (even if written in Chinese or Arabic) to understand what the recipient actually manufactures, then write the output 100% in natural conversational English (ZERO Chinese or Arabic characters).",
+        "- Mention ONLY the SINGLE most relevant product/resin type + 1 supporting strength from sender.products for this recipient's actual work (e.g. outdoor weather-resistant polyester for architectural aluminum profiles; epoxy-polyester or durable industrial powder for racking/cabinets/sheet metal).",
+        "- Strictly FORBID listing multiple resin systems together just to fill space, and strictly FORBID mentioning unrelated example applications from sender.products (such as aluminum wheels, furniture, home appliances, agricultural equipment) unless this recipient actually makes them. Avoid brochure ad-copy like 'gives high-end exterior finishes'.",
+        "- Close with one natural, idiomatic, low-friction WhatsApp question matched to recipient.contact (if purchasing/owner/GM/decision-maker, lightly offer a spec sheet, color chart, or sample; otherwise ask if they handle coating materials/suppliers). Never write awkward phrases like 'sourcing for coating specs'.",
+        "- NO email subject line, NO 'Dear', NO 'Best regards' sign-off, NO placeholders like [Company].",
         JSON.stringify({
+          style: style.name,
           greeting,
           sender: { name: senderName, company: companyName, products: productSummary },
           recipient: {
@@ -1254,13 +1297,26 @@ export function registerCommunicationRoutes(app: Express) {
         })
       ].join("\n");
       try {
-        const aiText = (await callAiModel(config, prompt, 6000)).trim().replace(/^["'`]+|["'`]+$/gu, "");
-        if (aiText && !/[一-鿿]/u.test(aiText) && aiText.length >= 20) {
-          message = aiText.slice(0, 420);
+        const aiConfig = { ...config, temperature: Math.max(config.temperature ?? 0.1, 0.75) };
+        const rawAiText = await callAiModel(aiConfig, prompt, 6000);
+        let candidate = "";
+        try {
+          const parsed = extractJsonObject(rawAiText) as { message?: unknown };
+          if (typeof parsed?.message === "string") candidate = parsed.message.trim();
+        } catch {
+          candidate = rawAiText
+            .trim()
+            .replace(/^```(?:json|text)?\s*/iu, "")
+            .replace(/```$/iu, "")
+            .replace(/^["'`]+|["'`]+$/gu, "")
+            .trim();
+        }
+        if (candidate && !/[一-鿿\u0600-\u06FF]/u.test(candidate) && candidate.length >= 20) {
+          message = candidate.slice(0, 420);
           engine = researchUsed ? `${config.name || config.model}（含背调）` : (config.name || config.model || "AI");
         }
-      } catch {
-        // AI 失败自动降级到确定性模板
+      } catch (err) {
+        console.warn("[whatsapp-icebreaker] AI call failed, using fallback:", err instanceof Error ? err.message : String(err));
       }
     }
     if (!message) message = buildFallbackIcebreaker();

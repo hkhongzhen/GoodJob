@@ -137,6 +137,7 @@ import "./customer-maintenance.js"; // 保持模块加载顺序与拆分前一�
 import { controlCustomerMaintenanceWatch, createCustomerMaintenanceWatch, CustomerMaintenanceRunner, listCustomerMaintenanceWatches, previewCustomerMaintenance } from "./customer-maintenance.js";
 import "./credential-security.js"; // 保持模块加载顺序与拆分前一致
 import { providerApiKeys, providerKeyId, supportsProviderKeyPool } from "./provider-key-pool.js";
+import { summarizeProviderQuotaGuard } from "./provider-quota-guard.js";
 import { decryptProviderConfiguration, validateProviderCredentialSecurity } from "./credential-security.js";
 import "./market-analysis-runs.js"; // 保持模块加载顺序与拆分前一致
 import { createMysqlStore } from "./mysql-store.js";
@@ -2723,7 +2724,8 @@ async function runFallbackWebSearchForResearch(
         operation: "search",
         purpose: "background_research_web_fallback"
       }),
-      onLogs: (logs) => store.providerRequestLogs.unshift(...logs)
+      onLogs: (logs) => store.providerRequestLogs.unshift(...logs),
+      onQuotaUsageUpdated: (conn) => store.persistProviderConnectionQuotaPolicy?.(conn)
     });
     const records = execution.records.filter((record) => {
       const url = record.sourceUrl || record.website || "";
@@ -6880,7 +6882,8 @@ async function executeContactEnrichment(
         connection: item.connection,
         credential: item.connection ? undefined : { apiKey: "", baseUrl: "" },
         domain: websiteDomainKey(candidate.website || ""),
-        onLogs: (logs) => store.providerRequestLogs.unshift(...logs)
+        onLogs: (logs) => store.providerRequestLogs.unshift(...logs),
+        onQuotaUsageUpdated: (conn) => store.persistProviderConnectionQuotaPolicy?.(conn)
       });
       return { item, enriched, error: null };
     } catch (error) {
@@ -7530,14 +7533,26 @@ function providerStatusFor(user: SessionUser, provider: LeadProvider) {
     : meta.requiresKey
     ? Boolean(connectionRead.readable && connection?.status === "active" && configuration.apiKey)
     : connection ? connectionRead.readable && connection.status === "active" : true;
+  const keyPoolSupported = supportsProviderKeyPool(provider);
+  const configuredKeys = connection ? providerApiKeys(configuration) : [];
+  const quotaSummary = keyPoolSupported
+    ? summarizeProviderQuotaGuard(provider.id, connection, configuredKeys)
+    : null;
+  const statsByKeyId = new Map((quotaSummary?.keyStats || []).map((item) => [item.id, item]));
   return {
     ...meta,
     hasApiKey: Boolean(configuration.apiKey),
-    supportsMultipleKeys: supportsProviderKeyPool(provider),
-    apiKeys: connection ? providerApiKeys(configuration).map((key) => ({
-      id: providerKeyId(connection, key),
-      suffix: provider.id !== "sec_edgar" && key.length >= 8 ? key.slice(-4) : ""
-    })) : [],
+    supportsMultipleKeys: keyPoolSupported,
+    apiKeys: connection ? configuredKeys.map((key) => {
+      const id = providerKeyId(connection, key);
+      const stat = statsByKeyId.get(id);
+      return {
+        id,
+        suffix: provider.id !== "sec_edgar" && key.length >= 8 ? key.slice(-4) : "",
+        ...(stat ? { used: stat.used, limit: stat.limit, exhausted: stat.exhausted } : {})
+      };
+    }) : [],
+    ...(quotaSummary ? { quotaGuard: quotaSummary.quotaGuard } : {}),
     ready: automated ? hasKey : true,
     enabled: catalogEnabled && connectionEnabled,
     lastTestStatus: connection && !connectionRead.readable

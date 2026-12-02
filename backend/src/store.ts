@@ -365,6 +365,7 @@ export interface CrmStore {
   persistProducts(): Promise<void>;
   persistShipments(): Promise<void>;
   persistLogs(): Promise<void>;
+  persistProviderConnectionQuotaPolicy?(connection: ProviderConnection): Promise<void>;
   persistMutation?<T>(
     mutation: () => PersistedStoreMutation<T>
   ): Promise<T>;
@@ -608,6 +609,9 @@ export const memoryStore: CrmStore = {
     // Memory mode intentionally keeps current in-process state only.
   },
   async persistLogs() {
+    // Memory mode intentionally keeps current in-process state only.
+  },
+  async persistProviderConnectionQuotaPolicy() {
     // Memory mode intentionally keeps current in-process state only.
   },
   async mutateCustomerOwnership(input) {

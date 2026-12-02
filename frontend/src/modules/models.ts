@@ -2171,7 +2171,22 @@ export interface LeadProviderStatus {
   accessMode: "api" | "bulk_file" | "website_controlled" | "manual_assisted" | "disabled";
   recommended: boolean;
   supportsMultipleKeys?: boolean;
-  apiKeys?: Array<{ id: string; suffix: string }>;
+  apiKeys?: Array<{ id: string; suffix: string; used?: number; limit?: number; exhausted?: boolean }>;
+  quotaGuard?: {
+    supported: boolean;
+    maxCallsPerKey: number;
+    freeTierReference: number;
+    period: "monthly" | "total";
+    allowOverQuota: boolean;
+    allKeysExhausted: boolean;
+    blockedByQuota: boolean;
+    totalUsed: number;
+    totalLimit: number;
+    availableKeyCount: number;
+    totalKeyCount: number;
+    periodKey: string;
+    note: string;
+  };
   hasApiKey: boolean;
   ready: boolean;
   enabled: boolean;

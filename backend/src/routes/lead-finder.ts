@@ -25,6 +25,7 @@ import { createCredentialRef, encryptProviderConfiguration } from "../credential
 import { getLocalRunnerService } from "../integrations/integration-runtime.js";
 import { createSerializedTaskQueue } from "../mysql-store.js";
 import { MAX_PROVIDER_KEYS, providerApiKeys, providerKeyId, supportsProviderKeyPool } from "../provider-key-pool.js";
+import { pruneProviderQuotaKeyUsage, updateProviderQuotaGuardPolicy } from "../provider-quota-guard.js";
 import { getStore } from "../store.js";
 import { DEFAULT_LEAD_SEARCH_PROVIDER_IDS, getProvider, LEAD_PROVIDERS, type LeadQuery, type RawLead } from "../lead-providers.js";
 import { getTradeProvider } from "../trade-providers.js";
@@ -1562,7 +1563,42 @@ export function registerLeadFinderRoutes(app: Express) {
         }),
         updatedAt: new Date().toISOString()
       } : undefined;
+      if (next && keyId) pruneProviderQuotaKeyUsage(next, keyId);
       await persistSourceConnection(connection, next);
+      res.json({ providers: allProviderStatuses(req.user!) });
+    });
+  }));
+
+  app.put("/api/lead-finder/source-config/:provider/quota-policy", requireAuth, asyncRoute(async (req, res) => {
+    const providerId = String(req.params.provider || "").trim();
+    const provider = getConfigurableProvider(providerId);
+    if (!provider) {
+      res.status(404).json({ message: "未知数据源" });
+      return;
+    }
+    if (!supportsProviderKeyPool(provider)) {
+      res.status(400).json({ message: "该数据源不支持按 Key 配额限流保护" });
+      return;
+    }
+    const body = z.object({
+      maxCallsPerKey: z.number().int().min(0).max(1_000_000).optional(),
+      period: z.enum(["monthly", "total"]).optional(),
+      allowOverQuota: z.boolean().optional(),
+      resetKeyId: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+      resetAllUsage: z.boolean().optional()
+    }).parse(req.body || {});
+    await writeSourceConfig(async () => {
+      const existing = getProviderConnection(req.user!, provider.id);
+      if (!existing) {
+        res.status(400).json({ message: "请先添加并保存至少 1 个 API Key 后再设置限额" });
+        return;
+      }
+      const next: ProviderConnection = {
+        ...existing,
+        quotaPolicy: { ...(existing.quotaPolicy || {}) }
+      };
+      updateProviderQuotaGuardPolicy(next, provider.id, body);
+      await persistSourceConnection(existing, next);
       res.json({ providers: allProviderStatuses(req.user!) });
     });
   }));
@@ -1939,7 +1975,8 @@ export function registerLeadFinderRoutes(app: Express) {
           connection,
           credential: connection ? undefined : { apiKey: "", baseUrl: "" },
           query,
-          onLogs: (logs) => store.providerRequestLogs.unshift(...logs)
+          onLogs: (logs) => store.providerRequestLogs.unshift(...logs),
+          onQuotaUsageUpdated: (conn) => store.persistProviderConnectionQuotaPolicy?.(conn)
         });
         for (const lead of result.records) {
           if (!lead.company) continue;

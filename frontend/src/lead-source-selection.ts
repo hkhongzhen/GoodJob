@@ -10,6 +10,7 @@ export interface LeadSourceAvailability {
   hasApiKey?: boolean;
   requiresKey?: boolean;
   optionalKey?: boolean;
+  quotaGuard?: { blockedByQuota?: boolean };
 }
 
 export type LeadSourceBlockReason = "missing" | "not_ready" | "disabled" | "not_executable";
@@ -31,6 +32,7 @@ export function isLeadSourceExecutable(provider: LeadSourceAvailability | undefi
 
 export function isLeadSourceAutoSelected(provider: LeadSourceAvailability | undefined) {
   if (!provider || !isLeadSourceExecutable(provider)) return false;
+  if (provider.quotaGuard?.blockedByQuota) return false;
   if (provider.id === "ai_search") return true;
   const configuredApiSource = Boolean(
     provider.hasApiKey

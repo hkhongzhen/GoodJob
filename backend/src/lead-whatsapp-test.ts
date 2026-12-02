@@ -173,6 +173,42 @@ try {
   assert.ok(edgeMsg.length <= 320, `破冰话术应足够简短（<=320 字符），实际 ${edgeMsg.length}: ${edgeMsg}`);
   assert.ok(edgeMsg.split(/\s+/u).filter(Boolean).length <= 55, `破冰话术词数应 <= 55: ${edgeMsg}`);
 
+  // 3b-2. 阿拉伯语联系人姓名 + s 结尾公司名，避免非拉丁称呼或 profiles's 语法错
+  const arabicLead = createLeadFromSource(shirley, {
+    company: "Experts for the production of Aluminum profiles",
+    contact: "أمين اسحق ايليا · Chairman",
+    country: "Egypt",
+    email: "chairman@experts-alu.example",
+    phone: "",
+    whatsapp: "+201282829009",
+    wechat: "",
+    source: "官网探测",
+    intent: "高",
+    stage: "新线索",
+    estimatedAmount: 0,
+    nextFollowAt: "",
+    remark: "铝挤压、模具制造与表面处理",
+    inquiryContent: "",
+    sourceType: "outbound",
+    sourceChannel: "website",
+    sourceCampaign: "",
+    externalId: "",
+    sourceUrl: "https://experts-alu.example"
+  });
+  const arabicIceRes = await request(`/api/whatsapp/entities/lead/${encodeURIComponent(arabicLead.lead.id)}/icebreaker`, {
+    method: "POST",
+    headers: { authorization },
+    body: "{}"
+  });
+  assert.equal(arabicIceRes.response.ok, true);
+  const arabicMsg = String(arabicIceRes.json.message || "");
+  assert.ok(arabicMsg.startsWith("Hi there,"), `非拉丁联系人姓名应回落为 Hi there, 称呼: ${arabicMsg}`);
+  assert.equal(/[\u0600-\u06FF\u4e00-\u9fff]/u.test(arabicMsg), false, `英文破冰话术不应包含非拉丁字符: ${arabicMsg}`);
+  assert.equal(/profiles's/i.test(arabicMsg), false, `不应出现 profiles's 语法错误: ${arabicMsg}`);
+  assert.ok(arabicMsg.includes("Bob Chen"), `应包含个人名 Bob Chen: ${arabicMsg}`);
+  assert.equal(arabicMsg.match(/FeiHong PowderCoating/g)?.length ?? 0, 1, `公司名应出现且仅出现一次: ${arabicMsg}`);
+  assert.ok(arabicMsg.length <= 320 && arabicMsg.split(/\s+/u).filter(Boolean).length <= 55, `长度应保持简洁: ${arabicMsg}`);
+
   // 3c. 即刻沟通统一 CRM 上下文接口：严格匹配当前线索/客户，绝不串入无关待办
   store.todos.unshift({
     id: "todo_unrelated_prospect",

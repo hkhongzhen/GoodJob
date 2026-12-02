@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { decryptProviderConfiguration, type ProviderConfiguration } from "./credential-security.js";
 import { providerApiKeys, providerKeyId, supportsProviderKeyPool } from "./provider-key-pool.js";
+import {
+  buildQuotaExhaustedMessage,
+  recordProviderKeyQuotaUsage,
+  selectProviderKeysForExecution
+} from "./provider-quota-guard.js";
 import type { ProviderCatalogItem, ProviderConnection, ProviderRequestLog } from "./types.js";
 import {
   ProviderContractError,
@@ -43,6 +48,7 @@ interface RuntimeBase {
   credential?: ProviderCredential;
   allowDisabledConnectionForHealth?: boolean;
   onLogs: (logs: ProviderRequestLog[]) => void;
+  onQuotaUsageUpdated?: (connection: ProviderConnection) => void | Promise<void>;
 }
 
 interface LeadRuntimeBase extends Omit<RuntimeBase, "provider"> {
@@ -284,23 +290,73 @@ const providerKeyCooldowns = new Map<string, KeyCooldown>();
 
 async function runWithProviderKeys<T>(
   input: RuntimeBase,
-  operation: (credential: ProviderCredential) => Promise<T>
+  operation: (credential: ProviderCredential) => Promise<T>,
+  options: { chargeQuota?: boolean } = {}
 ) {
   const credential = validateRuntime(input);
   const { connection, context } = input;
-  if (!connection || !credential.backupApiKeys?.length || !supportsProviderKeyPool(input.provider)
-    || (context.operation !== "search" && context.operation !== "enrich" && context.operation !== "health")) {
+  const isSearchOrEnrich = context.operation === "search" || context.operation === "enrich";
+  const isKeyPooledOp = isSearchOrEnrich || context.operation === "health";
+  if (!connection || !supportsProviderKeyPool(input.provider) || !isKeyPooledOp) {
+    return operation(credential);
+  }
+
+  const apiKeys = providerApiKeys({ ...credential, baseUrl: credential.baseUrl || "" });
+  if (!apiKeys.length) {
+    return operation(credential);
+  }
+
+  const chargeQuota = Boolean(options.chargeQuota && isSearchOrEnrich);
+  const candidates = isSearchOrEnrich
+    ? (() => {
+        const selection = selectProviderKeysForExecution({
+          providerId: input.provider.id,
+          connection,
+          apiKeys
+        });
+        if (selection.blockedByQuota) {
+          throw new ProviderContractError({
+            code: "PROVIDER_QUOTA_EXHAUSTED",
+            retryable: false,
+            retryAfterAt: null,
+            publicMessage: buildQuotaExhaustedMessage(
+              input.provider.name,
+              apiKeys.length,
+              selection.policy
+            ),
+            httpStatus: null,
+            phase: context.operation
+          });
+        }
+        return selection.candidates;
+      })()
+    : apiKeys.map((apiKey) => ({ apiKey, keyId: providerKeyId(connection, apiKey) }));
+
+  if (!isSearchOrEnrich && apiKeys.length < 2) {
     return operation(credential);
   }
 
   let earliest: KeyCooldown | undefined;
-  for (const apiKey of providerApiKeys({ ...credential, baseUrl: credential.baseUrl || "" })) {
-    const id = providerKeyId(connection, apiKey);
+  for (const candidate of candidates) {
+    const id = candidate.keyId;
     let cooldown = providerKeyCooldowns.get(id);
     if (!cooldown || cooldown.until <= Date.now()) {
       providerKeyCooldowns.delete(id);
       try {
-        return await operation({ apiKey, baseUrl: credential.baseUrl });
+        const result = await operation({ apiKey: candidate.apiKey, baseUrl: credential.baseUrl });
+        if (chargeQuota) {
+          const requestCount = (result as { usage?: { requestCount?: number } } | null | undefined)?.usage?.requestCount;
+          const units = Number.isFinite(Number(requestCount)) && Number(requestCount) > 0
+            ? Math.trunc(Number(requestCount))
+            : 1;
+          recordProviderKeyQuotaUsage(connection, input.provider.id, id, units);
+          try {
+            await input.onQuotaUsageUpdated?.(connection);
+          } catch {
+            // Do not fail a completed provider call if quota counter persistence fails.
+          }
+        }
+        return result;
       } catch (error) {
         const failure = providerErrorFromUnknown(error, context.operation);
         const exhausted = failure.code === "PROVIDER_QUOTA_EXHAUSTED";
@@ -332,7 +388,8 @@ async function runLogged<T>(
   input: RuntimeBase,
   endpointCode: string,
   fingerprintValue: unknown,
-  operation: (credential: ProviderCredential) => Promise<T>
+  operation: (credential: ProviderCredential) => Promise<T>,
+  options: { chargeQuota?: boolean } = {}
 ) {
   const fingerprint = providerRequestFingerprint({
     providerId: input.provider.id,
@@ -353,7 +410,7 @@ async function runLogged<T>(
       endpointCode
     }, async () => {
       try {
-        return await runWithProviderKeys(input, operation);
+        return await runWithProviderKeys(input, operation, options);
       } catch (error) {
         const normalized = providerErrorFromUnknown(error, input.context.operation);
         recordProviderHttpResultIfEmpty({
@@ -426,7 +483,7 @@ export async function executeProviderSearch(input: SearchRuntimeInput): Promise<
       retentionPolicy: input.catalog.retentionPolicy,
       page
     });
-  });
+  }, { chargeQuota: true });
 }
 
 export async function executeProviderHealth(input: RuntimeBase): Promise<ProviderHealthResult> {
@@ -479,7 +536,8 @@ export async function executeProviderEnrich(input: EnrichRuntimeInput) {
       credential,
       { http: createProviderHttpClient(input.provider.networkPolicy) }
       )
-    })
+    }),
+    { chargeQuota: true }
   );
 }
 

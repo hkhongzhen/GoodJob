@@ -10161,16 +10161,31 @@
     .ls-status.manual .dot { background: #6f7f95; }
 
     .ls-form { display: flex; flex-direction: column; gap: 7px; border-top: 1px dashed #e2e8f4; padding-top: 8px; }
-    .ls-form input {
+    .ls-form input:not([type="checkbox"]),
+    .ls-form select {
       width: 100%;
       padding: 7px 9px;
       border: 1px solid #d7deec;
       border-radius: 6px;
       font-size: 12px;
       box-sizing: border-box;
+      background: #fff;
     }
-    .ls-form-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+    .ls-form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
     .ls-form-actions .btn { padding: 5px 10px; font-size: 11px; }
+    .ls-key-row { justify-content: space-between; background: #f8fafd; border: 1px solid #e6ecf5; border-radius: 7px; padding: 5px 8px; }
+    .ls-key-row .ls-usage { margin-right: auto; color: #334155; font-weight: 600; }
+    .ls-key-badge { font-size: 10px; padding: 2px 7px; border-radius: 999px; background: #e8f1ff; color: #2452b3; font-weight: 700; white-space: nowrap; }
+    .ls-key-badge.is-exhausted { background: #fef2f2; color: #b91c1c; }
+    .ls-quota-box { display: flex; flex-direction: column; gap: 6px; padding: 8px 9px; border-radius: 8px; background: #f8fafc; border: 1px solid #e2e8f0; }
+    .ls-quota-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 11px; color: #1e293b; }
+    .ls-quota-controls { display: grid; grid-template-columns: 1fr 1fr auto; gap: 6px; align-items: end; }
+    .ls-quota-controls label { display: flex; flex-direction: column; gap: 3px; font-size: 10px; color: #64748b; }
+    .ls-quota-controls input,
+    .ls-quota-controls select { padding: 5px 7px; font-size: 11px; }
+    .ls-quota-controls .btn { padding: 6px 9px; font-size: 11px; white-space: nowrap; }
+    .ls-quota-toggle { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #334155; cursor: pointer; user-select: none; }
+    .ls-quota-toggle input[type="checkbox"] { width: 14px; height: 14px; padding: 0; margin: 0; flex: 0 0 auto; accent-color: #2563eb; cursor: pointer; }
     .ls-usage { font-size: 10px; color: #7a8598; }
     .ls-docs { font-size: 10px; color: #0f766e; text-decoration: none; }
     .ls-docs:hover { text-decoration: underline; }

@@ -806,6 +806,14 @@ export async function createMysqlStore(
       connection.release();
     }
   });
+  const quotaPolicyPersistenceQueue = createSerializedTaskQueue();
+  const persistProviderConnectionQuotaPolicy = (item: ProviderConnection) =>
+    quotaPolicyPersistenceQueue(async () => {
+      await pool.query(
+        "UPDATE provider_connections SET quota_policy_json = ?, updated_at = ? WHERE id = ?",
+        [JSON.stringify(item.quotaPolicy || {}), mysqlDate(item.updatedAt), item.id]
+      );
+    });
   const persistMutation = <T>(
     mutation: () => PersistedStoreMutation<T>
   ) => enqueuePersistence(async () => {
@@ -1938,6 +1946,7 @@ export async function createMysqlStore(
         persistProducts,
         persistShipments,
         persistLogs,
+        persistProviderConnectionQuotaPolicy,
         persistMutation,
         persistProspectExecutionMutation,
         persistProspectCampaignMutation,
