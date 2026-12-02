@@ -45,7 +45,9 @@ import { EmptyState, Modal, Spinner, WhatsAppNumberLink } from "../components/ui
 interface Props {
   selectedAccountId?: string;
   requestedConversationId?: string;
+  requestedDraft?: { conversationId: string; text: string };
   onRequestedConversationHandled?(): void;
+  onRequestedDraftHandled?(): void;
   onSelectAccount(id: string): void;
   onManageAccounts(): void;
 }
@@ -95,7 +97,15 @@ function formatConversationTime(iso?: string | null): string {
   return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()}`;
 }
 
-export function WorkspacePage({ selectedAccountId, requestedConversationId, onRequestedConversationHandled, onSelectAccount, onManageAccounts }: Props) {
+export function WorkspacePage({
+  selectedAccountId,
+  requestedConversationId,
+  requestedDraft,
+  onRequestedConversationHandled,
+  onRequestedDraftHandled,
+  onSelectAccount,
+  onManageAccounts
+}: Props) {
   const queryClient = useQueryClient();
   const accountsQuery = useAccounts();
   const capabilitiesQuery = useCapabilities();
@@ -106,6 +116,7 @@ export function WorkspacePage({ selectedAccountId, requestedConversationId, onRe
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const requestedConversationIdRef = useRef(requestedConversationId);
   requestedConversationIdRef.current = requestedConversationId;
+  const refetchedConversationIdRef = useRef<string | undefined>(undefined);
 
   const conversationsQuery = useQuery({
     queryKey: queryKeys.conversations(selectedAccountId),
@@ -143,13 +154,20 @@ export function WorkspacePage({ selectedAccountId, requestedConversationId, onRe
     if (requestedConversation) {
       setSelectedConversationId(requestedConversation.id);
       setMobileListOpen(false);
+      refetchedConversationIdRef.current = undefined;
       onRequestedConversationHandled?.();
+      return;
+    }
+    if (requestedConversationId && selectedAccountId && refetchedConversationIdRef.current !== requestedConversationId) {
+      refetchedConversationIdRef.current = requestedConversationId;
+      void queryClient.invalidateQueries({ queryKey: queryKeys.conversations(selectedAccountId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.contacts(selectedAccountId) });
       return;
     }
     if (!selectedConversationId || !conversations.some((item) => item.id === selectedConversationId)) {
       setSelectedConversationId(conversations[0]?.id);
     }
-  }, [conversationsQuery.data, onRequestedConversationHandled, requestedConversationId, selectedConversationId]);
+  }, [conversationsQuery.data, onRequestedConversationHandled, queryClient, requestedConversationId, selectedAccountId, selectedConversationId]);
 
   useEffect(() => {
     if (!requestedConversationIdRef.current) setMobileListOpen(true);
@@ -296,6 +314,8 @@ export function WorkspacePage({ selectedAccountId, requestedConversationId, onRe
               account={selectedAccount}
               conversation={selectedConversation}
               providerEnabled={selectedAccount.provider !== "demo" || Boolean(capabilitiesQuery.data?.demoProviderEnabled)}
+              prefillText={requestedDraft?.conversationId === selectedConversation.id ? requestedDraft.text : undefined}
+              onPrefillApplied={onRequestedDraftHandled}
               onSent={(conversationId, accountId) => {
                 void queryClient.invalidateQueries({ queryKey: queryKeys.messages(conversationId) });
                 void queryClient.invalidateQueries({ queryKey: queryKeys.conversations(accountId) });
@@ -1218,18 +1238,29 @@ function Composer({
   account,
   conversation,
   providerEnabled,
+  prefillText,
+  onPrefillApplied,
   onSent
 }: {
   account: ChannelAccount;
   conversation: Conversation;
   providerEnabled: boolean;
+  prefillText?: string;
+  onPrefillApplied?(): void;
   onSent(conversationId: string, accountId: string): void;
 }) {
   const [body, setBody] = useState("");
   const [file, setFile] = useState<File | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [showTemplate, setShowTemplate] = useState(false);
+  useEffect(() => {
+    if (!prefillText) return;
+    setBody(prefillText);
+    textareaRef.current?.focus();
+    onPrefillApplied?.();
+  }, [onPrefillApplied, prefillText]);
   const mediaRetentionQuery = useQuery({ queryKey: queryKeys.mediaRetention, queryFn: api.mediaRetention });
   const filePreviewUrl = useMemo(() => file && (file.type.startsWith("image/") || file.type.startsWith("video/")) ? URL.createObjectURL(file) : null, [file]);
   useEffect(() => () => { if (filePreviewUrl) URL.revokeObjectURL(filePreviewUrl); }, [filePreviewUrl]);
@@ -1288,7 +1319,7 @@ function Composer({
         <div className="composer-account"><span className={`status-dot status-${account.status}`} /><span>{account.name}</span></div>
         <input ref={fileInputRef} className="composer-file-input" type="file" accept="image/*,video/*,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.csv,.txt,.zip" onChange={(event) => selectFile(event.target.files?.[0])} />
         <button type="button" className="attach-button" title={attachHint} aria-label={attachHint} disabled={!canAttach} onClick={() => fileInputRef.current?.click()}><Paperclip size={18} /></button>
-        <textarea value={body} onChange={(event) => setBody(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} placeholder={!providerEnabled ? "当前环境已停用此 Provider" : account.status === "connected" ? "输入消息" : "账号离线，连接后才能发送"} disabled={!canSend} rows={1} />
+        <textarea ref={textareaRef} value={body} onChange={(event) => setBody(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} placeholder={!providerEnabled ? "当前环境已停用此 Provider" : account.status === "connected" ? "输入消息" : "账号离线，连接后才能发送"} disabled={!canSend} rows={body.includes("\n") || body.length > 60 ? 3 : 1} />
         {account.provider === "meta" && <button type="button" className="template-button" title="发送已审核模板" disabled={!canSend} onClick={() => setShowTemplate(true)}><FileText size={17} /></button>}
         <button className="send-button" title="发送消息" disabled={(!body.trim() && !file) || send.isPending || !canSend || Boolean(file && !canAttach)}>{send.isPending ? <Spinner /> : <Send size={18} />}</button>
       </form>

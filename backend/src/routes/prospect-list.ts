@@ -723,7 +723,8 @@ export function registerProspectListRoutes(app: Express) {
           excludeKeywords: "",
           limit: 8
         },
-        onLogs: (logs) => store.providerRequestLogs.unshift(...logs)
+        onLogs: (logs) => store.providerRequestLogs.unshift(...logs),
+        onQuotaUsageUpdated: (conn) => store.persistProviderConnectionQuotaPolicy?.(conn)
       });
       const candidates = result.records.flatMap((record) => {
         try {

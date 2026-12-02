@@ -75,10 +75,15 @@ export function App() {
   const launchParams = new URLSearchParams(window.location.search);
   const embedded = launchParams.get("embedded") === "1";
   const requestedView = launchParams.get("view");
+  const initialConversationId = launchParams.get("conversationId") || undefined;
+  const initialDraft = launchParams.get("draft") || undefined;
   const accountsQuery = useAccounts();
   const [view, setView] = useState<View>(() => allViews.some((item) => item.id === requestedView) ? requestedView as View : "workspace");
   const [selectedAccountId, setSelectedAccountId] = useState<string | undefined>(launchParams.get("accountId") || undefined);
-  const [requestedConversationId, setRequestedConversationId] = useState<string | undefined>(launchParams.get("conversationId") || undefined);
+  const [requestedConversationId, setRequestedConversationId] = useState<string | undefined>(initialConversationId);
+  const [requestedDraft, setRequestedDraft] = useState<{ conversationId: string; text: string } | undefined>(() =>
+    initialConversationId && initialDraft ? { conversationId: initialConversationId, text: initialDraft } : undefined
+  );
   const [lastEvent, setLastEvent] = useState<RealtimeEvent | null>(null);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement>(null);
@@ -90,7 +95,31 @@ export function App() {
     setView("workspace");
   }, []);
   const clearConversationRequest = useCallback(() => setRequestedConversationId(undefined), []);
+  const clearDraftRequest = useCallback(() => setRequestedDraft(undefined), []);
   useRealtimeInvalidation(onEvent);
+
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      const data = event.data as { type?: string; accountId?: string; conversationId?: string; draftText?: string } | null;
+      if (!data || data.type !== "goodjob:open-conversation" || typeof data.conversationId !== "string" || !data.conversationId) {
+        return;
+      }
+      if (typeof data.accountId === "string" && data.accountId) {
+        setSelectedAccountId(data.accountId);
+      }
+      setRequestedConversationId(data.conversationId);
+      if (typeof data.draftText === "string" && data.draftText.trim()) {
+        setRequestedDraft({ conversationId: data.conversationId, text: data.draftText });
+      }
+      setView("workspace");
+    };
+    window.addEventListener("message", onMessage);
+    if (embedded && window.parent !== window) {
+      window.parent.postMessage({ type: "goodjob:wa-ready" }, window.location.origin);
+    }
+    return () => window.removeEventListener("message", onMessage);
+  }, [embedded]);
 
   useEffect(() => {
     if (!moreMenuOpen) return;
@@ -211,7 +240,9 @@ export function App() {
             <WorkspacePage
               selectedAccountId={selectedAccountId}
               requestedConversationId={requestedConversationId}
+              requestedDraft={requestedDraft}
               onRequestedConversationHandled={clearConversationRequest}
+              onRequestedDraftHandled={clearDraftRequest}
               onSelectAccount={setSelectedAccountId}
               onManageAccounts={() => setView("accounts")}
             />

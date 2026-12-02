@@ -193,7 +193,8 @@ export class ProspectWorkerService {
                 limit: 5
               },
               cursor: "",
-              onLogs: (logs) => this.store.providerRequestLogs.unshift(...logs)
+              onLogs: (logs) => this.store.providerRequestLogs.unshift(...logs),
+              onQuotaUsageUpdated: (conn) => this.store.persistProviderConnectionQuotaPolicy?.(conn)
             });
             lastSuccessfulProvider = provider.id;
             if (page.records.some((record) => record.officialWebsite || record.website)) {
@@ -233,7 +234,8 @@ export class ProspectWorkerService {
                 limit: 5
               },
               cursor: "",
-              onLogs: (logs) => this.store.providerRequestLogs.unshift(...logs)
+              onLogs: (logs) => this.store.providerRequestLogs.unshift(...logs),
+              onQuotaUsageUpdated: (conn) => this.store.persistProviderConnectionQuotaPolicy?.(conn)
             });
             if (page.records.some((record) => record.officialWebsite || record.website)) {
               return { providerId: wikidata.id, records: page.records };

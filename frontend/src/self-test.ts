@@ -447,6 +447,22 @@ assert.equal(
   isLeadSourceAutoSelected({ id: "paid", tier: "paid", ready: true, enabled: true, accessMode: "api", recommended: true }),
   true
 );
+assert.equal(
+  isLeadSourceAutoSelected({
+    id: "google_places",
+    tier: "paid",
+    category: "company",
+    capabilities: ["maps", "company"],
+    hasApiKey: true,
+    ready: true,
+    enabled: true,
+    accessMode: "api",
+    recommended: true,
+    quotaGuard: { blockedByQuota: true }
+  }),
+  false,
+  "全部 Key 达到免费限额上限且未开启超额开关时，不应自动勾选该数据源"
+);
 assert.deepEqual(
   resolveLeadSearchSources([
     { id: "ai_search", ready: true, enabled: true, accessMode: "api" },

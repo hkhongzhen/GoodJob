@@ -14,8 +14,14 @@ import { type AiEngineJob } from "../ai-engine-jobs.js";
 import { listEngineRunners, readEngineCliQueueStatus, waitForEngineCliTask, type EngineCliQueueView } from "../ai-engine-service.js";
 import { autoPrecheckEmails, emailVerificationPolicy, getEmailVerification, verifyEmail } from "../email-verifier.js";
 import { lookupDecisionMakerContacts, type DecisionMakerLookupContact } from "../lead-providers.js";
+import { providerApiKeys } from "../provider-key-pool.js";
+import {
+  buildQuotaExhaustedMessage,
+  recordProviderKeyQuotaUsage,
+  selectProviderKeysForExecution
+} from "../provider-quota-guard.js";
 import { companyNameFromWebsiteReference, normalizeWebsiteReference, withProspectVerificationReport } from "../prospect-verification.js";
-import { type Lead, type SessionUser, type WebsiteOpportunity } from "../types.js";
+import { type Lead, type ProviderConnection, type SessionUser, type WebsiteOpportunity } from "../types.js";
 import { getStore } from "../store.js";
 import { formatPhoneForStorage } from "../phone-normalization.js";
 import { queueWebsiteProbe, waitForWebsiteProbeAttempt, WebsiteProbeError } from "../website-probe.js";
@@ -1021,13 +1027,20 @@ export function registerAiEngineRoutes(app: Express) {
     clearout: { label: "Clearout.io", defaultBaseUrl: "https://api.clearout.io/v2" }
   };
 
-  function resolveEnrichProviderCredential(user: SessionUser, providerId: "hunter" | "apollo" | "clearout") {
+  function resolveEnrichProviderCredential(user: SessionUser, providerId: "hunter" | "apollo" | "clearout"): {
+    apiKey: string;
+    baseUrl: string;
+    connection?: ProviderConnection;
+    apiKeys?: string[];
+  } | null {
     const conn = getProviderConnection(user, providerId);
     const read = readProviderConnectionConfiguration(conn);
     if (read.readable && conn?.status === "active" && read.configuration.apiKey) {
       return {
         apiKey: read.configuration.apiKey,
-        baseUrl: read.configuration.baseUrl || ENRICH_PROVIDER_META[providerId].defaultBaseUrl
+        baseUrl: read.configuration.baseUrl || ENRICH_PROVIDER_META[providerId].defaultBaseUrl,
+        connection: conn,
+        apiKeys: providerApiKeys(read.configuration)
       };
     }
     // 兼容：若用户在「邮箱验证」里配了 Clearout / Hunter 的 Key，也自动复用
@@ -1139,11 +1152,49 @@ export function registerAiEngineRoutes(app: Express) {
         return;
       }
       try {
-        const hits = await lookupDecisionMakerContacts(providerId, cred, {
-          domain,
-          company,
-          contactName: body.contactName
-        });
+        let hits: DecisionMakerLookupContact[] = [];
+        if (cred.connection && cred.apiKeys?.length) {
+          const selection = selectProviderKeysForExecution({
+            providerId,
+            connection: cred.connection,
+            apiKeys: cred.apiKeys
+          });
+          if (selection.blockedByQuota) {
+            throw new Error(buildQuotaExhaustedMessage(label, cred.apiKeys.length, selection.policy));
+          }
+          let lastError: unknown = null;
+          let succeeded = false;
+          for (let idx = 0; idx < selection.candidates.length; idx += 1) {
+            const candidate = selection.candidates[idx]!;
+            try {
+              hits = await lookupDecisionMakerContacts(
+                providerId,
+                { apiKey: candidate.apiKey, baseUrl: cred.baseUrl },
+                { domain, company, contactName: body.contactName }
+              );
+              recordProviderKeyQuotaUsage(cred.connection, providerId, candidate.keyId, 1);
+              try {
+                await store.persistProviderConnectionQuotaPolicy?.(cred.connection);
+              } catch {
+                // Keep completed lookup result if persistence fails.
+              }
+              succeeded = true;
+              break;
+            } catch (candidateErr) {
+              lastError = candidateErr;
+              const msg = candidateErr instanceof Error ? candidateErr.message : "";
+              const looksQuotaOrRate = /429|402|403|quota|limit|credit|exhausted|rate/i.test(msg);
+              if (!looksQuotaOrRate || idx === selection.candidates.length - 1) throw candidateErr;
+            }
+          }
+          if (!succeeded && lastError) throw lastError;
+        } else {
+          hits = await lookupDecisionMakerContacts(providerId, cred, {
+            domain,
+            company,
+            contactName: body.contactName
+          });
+        }
         collected.push(...hits);
         providerStatuses.push({
           provider: providerId,

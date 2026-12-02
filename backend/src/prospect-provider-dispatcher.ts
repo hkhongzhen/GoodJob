@@ -329,7 +329,8 @@ implements ProspectExecutionProviderDispatcher {
           || (connection ? undefined : { apiKey: "", baseUrl: "" }),
         query,
         cursor: providerRequest?.cursor || "",
-        onLogs: (logs) => this.store.providerRequestLogs.unshift(...logs)
+        onLogs: (logs) => this.store.providerRequestLogs.unshift(...logs),
+        onQuotaUsageUpdated: (conn) => this.store.persistProviderConnectionQuotaPolicy?.(conn)
       });
       return responseFromStep(
         request,

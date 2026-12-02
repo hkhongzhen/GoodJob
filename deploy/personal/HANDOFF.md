@@ -1,6 +1,6 @@
 # GoodJob 个人部署交接文档
 
-更新：2026-12-01。给下一次对话（或下一位维护者）接着调试用。
+更新：2026-12-02。给下一次对话（或下一位维护者）接着调试用。
 本文刻意不含服务器 IP、SSH 密钥路径、邮箱账号和任何密码；这些在维护者本机的私有笔记里。
 
 ## 1. 现状一览
@@ -8,7 +8,7 @@
 | 项目 | 状态 |
 |---|---|
 | 部署位置 | 新加坡 VPS，Docker compose 项目名 `goodjobcrm`，网关只监听 `127.0.0.1:4188`，前面由 Caddy 反代到 `https://goodjob.360sanit.com`（**未安装**宝塔面板，`baota-update.sh` 仅为占位） |
-| 线上版本 / 分支 | `gateway` / `backend` `3.4.0-4b7a9c8-q20261201-041016`、`communication` `3.4.0-4b7a9c8-20261201-030736`；已合并同步至 `master`（本仓库 fork：`hkhongzhen/GoodJob`，上游 `huangguojia/GoodJob`） |
+| 线上版本 / 分支 | `gateway` / `backend` `3.4.0-8e4d3b7-q20261202-025202`、`communication` `3.4.0-4b7a9c8-20261201-030736`；已合并同步至 `master`（本仓库 fork：`hkhongzhen/GoodJob`，上游 `huangguojia/GoodJob`） |
 | 镜像模式 | `GOODJOB_IMAGE_MODE=local`（在服务器上构建；官方 registry 镜像不含本 fork 的代码）；VPS 内存 3.6GB，完整升级需带 `GOODJOB_ALLOW_LOW_MEMORY=true`；日常纯前/后端改动走 `deploy/personal/quick-deploy.sh`（约 30–60 秒） |
 | 时区 | 所有容器统一 `America/Los_Angeles`（mysql 与 Node 容器必须同一时区，否则 `expires_at > NOW()` 类判断错位） |
 | 数据库规模 | MySQL 8.4.6，262 张表 / 3913 列（含 `leads.whatsapp`、`leads.extra_emails_json`、`customers.extra_emails_json`、`app_settings`） |
@@ -109,6 +109,19 @@
    - 线索态支持内联切换跟进阶段/意向、写跟进与一键转为客户；未建档号码提供一键新建线索表单；移除冗余的「渠道身份」「翻译策略」并将「AI 会话分析」收起为默认折叠区块。
 7. **协作与热发布工具链完善**：
    - 仓库根目录新增 `AGENTS.md` 协作与发布规范；`deploy/personal/quick-deploy.sh` 支持在热更 `frontend` 时同步更新 `whatsapp-plugin/dist`。
+
+## 3.8 2026-12-02 本轮已完成并上线功能
+
+1. **线索 WhatsApp 弹窗直达「即刻沟通」对应会话并预填话术**：
+   - 线索弹窗新增「进入即刻沟通（并预填）」深链联动（[leads.ts](frontend/src/modules/leads.ts)、[development-email.ts](frontend/src/modules/development-email.ts)、[App.tsx](whatsapp-plugin/src/web/App.tsx)、[WorkspacePage.tsx](whatsapp-plugin/src/web/pages/WorkspacePage.tsx)）；
+   - 同时兼容官方 WhatsApp Cloud API 与 Baileys 通道，优先匹配 `crmContactId` / E.164 号码，未建聊时自动构造新会话草稿并把话术预填进输入框（不自动发送）。
+2. **WhatsApp AI 破冰话术防静默回退与风格轮换优化**：
+   - 对齐 `/api/whatsapp/entities/:entityType/:entityId/icebreaker` 的 `{"message": "..."}` JSON 契约，避免因 `extractJsonObject` 解析失败而静默落回静态模板；
+   - 新增 4 种随机开场风格轮换、提高生成多样性（`temperature >= 0.75`）、过滤非拉丁名导致的乱码称呼，并增强行业树脂体系适配的 3 变体兜底测试（`backend/src/lead-whatsapp-test.ts`）。
+3. **数据源 API Key 免费额度限额轮换、默认停用与超额继续开关**：
+   - 新增 [provider-quota-guard.ts](backend/src/provider-quota-guard.ts)，为 Google Places（950/月）、Serper（2450/总量）、Brave（1950/月）、SerpApi（95/月）及 Hunter/Apollo/Clearout/PDL 预置默认限额，按 Key HMAC 指纹独立计数；
+   - 修复 `provider-runtime.ts` 单 Key 也纳入限额守卫：单 Key 到额即止、多 Key 到额自动轮换，全部 Key 达限默认硬停止（`PROVIDER_QUOTA_EXHAUSTED`，零次上游调用），仅在开启「允许超出免费额度继续调用」开关后继续；
+   - 复用现有 `provider_connections.quota_policy_json` 新增单行持久化 `persistProviderConnectionQuotaPolicy` 与 `PUT /api/lead-finder/source-config/:provider/quota-policy`，前端数据源中心可设置限额、周期、清零单 Key 计数与切换超额开关（测试见 `backend/src/provider-quota-guard-test.ts`）。
 
 ## 4. Baileys（非官方 WhatsApp 通道）
 

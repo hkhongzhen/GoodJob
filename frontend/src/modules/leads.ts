@@ -21,9 +21,9 @@ import {
 } from "./prospecting";
 import { amount, badge, escapeHtml, qs, qsa } from "./shared";
 import { countryFlag, isContactDockRowAction, leadContactDockSubject, refreshContactDock, selectLeadForContact } from "./customer-detail";
-import { openDecisionMakerLookupModal, openDevelopmentEmail, openWebsiteInvestigateModal, openWhatsAppForContact, researchButtonIcon, setBackgroundResearchSourceOverride } from "./development-email";
+import { openDecisionMakerLookupModal, openDevelopmentEmail, openInstantCommunicationConversation, openWebsiteInvestigateModal, openWhatsAppForContact, researchButtonIcon, setBackgroundResearchSourceOverride } from "./development-email";
 import { bindEmailVerifyControls, emailVerifyControlHtml } from "./email-verification";
-import { openWhatsAppThreadForEntity, whatsAppEntryAttrs, whatsAppEntryClass, whatsAppWebLink } from "./whatsapp";
+import { whatsAppEntryAttrs, whatsAppEntryClass, whatsAppWebLink } from "./whatsapp";
 import { api, toast } from "./ui";
 import { defaultFutureDate, renderPipeline } from "./deals";
 
@@ -858,16 +858,16 @@ function openLeadWhatsAppModal(lead: Lead) {
         <input id="leadWaPhoneInput" type="tel" value="${escapeHtml(normalized || rawSource)}" placeholder="例如 +201220922228">
         ${inferred ? `<small style="color:#16866f">已根据国家「${escapeHtml(lead.country)}」自动补全国际区号（原号码：${escapeHtml(rawSource)}）</small>` : ""}
       </label>
-      <label class="form-field full">破冰 / 跟进话术（英文，可编辑后预填到网页版）
+      <label class="form-field full">破冰 / 跟进话术（英文，可编辑后预填到即刻沟通或网页版）
         <textarea id="leadWaMessageInput" rows="5" placeholder="点击下方「AI 生成破冰话术」，或直接输入英文消息…"></textarea>
-        <small id="leadWaIcebreakerMeta" style="color:var(--text-2,#666)">发送由你在网页版 WhatsApp 中点击确认；使用「预填打开并记录跟进」会自动写入线索跟进与「即刻沟通」。</small>
+        <small id="leadWaIcebreakerMeta" style="color:var(--text-2,#666)">点「预填到即刻沟通」会直接打开站内对话并填入发送框，由你确认后发送；若未连接站内账号，也可点「直接打开网页版」。</small>
       </label>
     </div>
   `, `
     <button class="btn" type="button" id="leadWaOpenWorkbenchBtn">进入即刻沟通</button>
     <button class="btn" type="button" id="leadWaOpenDirectBtn">直接打开网页版</button>
     <button class="btn" type="button" id="leadWaGenerateBtn">AI 生成破冰话术</button>
-    <button class="btn primary" type="button" id="leadWaSendAndLogBtn">预填打开并记录跟进</button>
+    <button class="btn primary" type="button" id="leadWaSendAndLogBtn">预填到即刻沟通</button>
   `);
 
   const resolvePhone = () => {
@@ -877,7 +877,7 @@ function openLeadWhatsAppModal(lead: Lead) {
 
   qs<HTMLButtonElement>("#leadWaOpenDirectBtn")?.addEventListener("click", () => {
     const phone = resolvePhone();
-    const url = phone ? whatsAppWebLink(phone) : "";
+    const url = phone ? whatsAppWebLink(phone, qs<HTMLTextAreaElement>("#leadWaMessageInput")?.value.trim() || "") : "";
     if (!phone || !url) {
       toast("请填写包含国家码的有效 WhatsApp 号码", "error");
       return;
@@ -886,16 +886,34 @@ function openLeadWhatsAppModal(lead: Lead) {
   });
 
   qs<HTMLButtonElement>("#leadWaOpenWorkbenchBtn")?.addEventListener("click", async () => {
+    const button = qs<HTMLButtonElement>("#leadWaOpenWorkbenchBtn");
     const phone = resolvePhone();
-    if (phone) {
+    if (!phone) {
+      toast("请填写包含国家码的有效 WhatsApp 号码", "error");
+      return;
+    }
+    const draftText = qs<HTMLTextAreaElement>("#leadWaMessageInput")?.value.trim() || "";
+    if (button) button.disabled = true;
+    try {
+      const result = await openInstantCommunicationConversation({
+        phone,
+        displayName: lead.contact || lead.company,
+        draftText
+      });
+      if (!result.ok) {
+        toast(result.message, "error");
+        return;
+      }
       await api(`/api/whatsapp/entities/lead/${encodeURIComponent(lead.id)}/binding`, {
         method: "POST",
         body: JSON.stringify({ phoneNumber: phone, waProfileName: lead.contact || "" })
       }).catch(() => null);
+      closeModal();
+      closeLeadDrawer();
+      toast("已在即刻沟通打开该联系人对话");
+    } finally {
+      if (button) button.disabled = false;
     }
-    closeModal();
-    closeLeadDrawer();
-    void openWhatsAppThreadForEntity("lead", lead.id);
   });
 
   qs<HTMLButtonElement>("#leadWaGenerateBtn")?.addEventListener("click", async () => {
@@ -933,33 +951,28 @@ function openLeadWhatsAppModal(lead: Lead) {
       toast("请先生成或输入要发送的 WhatsApp 消息", "error");
       return;
     }
-    const url = whatsAppWebLink(phone, text);
-    if (!url) {
-      toast("WhatsApp 号码格式无效", "error");
-      return;
-    }
     if (button) button.disabled = true;
     try {
-      window.open(url, "_blank", "noopener,noreferrer");
-      await Promise.all([
-        api(`/api/leads/${encodeURIComponent(lead.id)}/activities`, {
-          method: "POST",
-          body: JSON.stringify({ type: "whatsapp", content: `[WhatsApp] ${text.slice(0, 500)}` })
-        }),
-        api(`/api/whatsapp/entities/lead/${encodeURIComponent(lead.id)}/binding`, {
-          method: "POST",
-          body: JSON.stringify({ phoneNumber: phone, waProfileName: lead.contact || "" })
-        }).then(() => api(`/api/whatsapp/entities/lead/${encodeURIComponent(lead.id)}/messages`, {
-          method: "POST",
-          body: JSON.stringify({ direction: "outbound", content: text })
-        }))
-      ]);
+      const result = await openInstantCommunicationConversation({
+        phone,
+        displayName: lead.contact || lead.company,
+        draftText: text
+      });
+      if (!result.ok) {
+        toast(result.message, "error");
+        return;
+      }
+      await api(`/api/whatsapp/entities/lead/${encodeURIComponent(lead.id)}/binding`, {
+        method: "POST",
+        body: JSON.stringify({ phoneNumber: phone, waProfileName: lead.contact || "" })
+      }).catch(() => null);
       closeModal();
-      await reloadLeads();
-      if (state.selectedLeadId === lead.id && qs("#leadDrawer")?.classList.contains("open")) await openLead(lead.id);
-      toast("已在 WhatsApp 预填消息，并同步到线索跟进与即刻沟通");
-    } catch (error) {
-      toast(error instanceof Error ? error.message : "跟进记录写入失败（WhatsApp 页面已打开）", "error");
+      closeLeadDrawer();
+      toast(
+        result.provider === "meta"
+          ? "已在即刻沟通打开对话并预填（官方 API 首次触达请用右下角模板按钮发送）"
+          : "已在即刻沟通打开对话并预填话术，确认后点击发送即可"
+      );
     } finally {
       if (button) button.disabled = false;
     }
