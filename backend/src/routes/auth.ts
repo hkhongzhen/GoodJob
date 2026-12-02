@@ -13,8 +13,26 @@ import { type SessionUser } from "../types.js";
 import { getStore } from "../store.js";
 import { accountUser, asyncRoute, loginLimiter } from "../server-core.js";
 
+/**
+ * 手机号归一化：只保留 E.164 所需字符（`+` 与数字），中国大陆号码统一为 11 位。
+ * 登录允许「邮箱或手机号」，比对前统一走这一层。
+ */
+export function normalizePhone(raw: string): string {
+  const digits = String(raw || "").replace(/[^\d+]/gu, "");
+  if (digits.startsWith("+")) {
+    const body = digits.slice(1).replace(/\D/gu, "");
+    if (body.startsWith("86") && body.length === 13) return body.slice(2);
+    return `+${body}`;
+  }
+  if (digits.startsWith("0086")) return digits.slice(4).replace(/\D/gu, "");
+  const plain = digits.replace(/\D/gu, "");
+  if (plain.length === 13 && plain.startsWith("86")) return plain.slice(2);
+  return plain;
+}
+
 const loginSchema = z.object({
-  email: z.string().trim().email().max(180).transform((value) => value.toLowerCase()),
+  /** 登录标识：邮箱或手机号。 */
+  email: z.string().trim().min(3).max(180),
   password: z.string().min(1).max(128),
   /**
    * 谁在登录。`plugin` = WhatsApp 扩展 / 本机插件控制台（跨源、无 cookie、只读 body 里的 token）。
@@ -22,6 +40,19 @@ const loginSchema = z.object({
    */
   client: z.enum(["web", "plugin"]).optional()
 });
+
+/** 登录标识解析：先按邮箱（忽略大小写），再按手机号（归一化后比对）。 */
+function findLoginUser(account: string) {
+  const store = getStore();
+  const value = String(account || "").trim().toLowerCase();
+  if (!value) return undefined;
+  const byEmail = store.users.find((item) => item.status === "active" && item.email.toLowerCase() === value);
+  if (byEmail) return byEmail;
+  if (value.includes("@")) return undefined;
+  const phone = normalizePhone(value);
+  if (phone.length < 7) return undefined;
+  return store.users.find((item) => item.status === "active" && Boolean(item.phone) && normalizePhone(String(item.phone)) === phone);
+}
 
 function sendLoginSession(res: Response, sessionUser: SessionUser, mfaVerified = false, options: { client?: "web" | "plugin" } = {}) {
   const pluginClient = options.client === "plugin";
@@ -52,10 +83,10 @@ export function registerAuthRoutes(app: Express) {
   app.post("/api/auth/login", loginLimiter, asyncRoute(async (req, res) => {
     const body = loginSchema.parse(req.body);
     const store = getStore();
-    const user = store.users.find((item) => item.email.toLowerCase() === body.email && item.status === "active");
+    const user = findLoginUser(body.email);
     const passwordCheck = user ? await verifyPassword(user.password, body.password) : { valid: false, needsUpgrade: false };
     if (!user || !passwordCheck.valid) {
-      res.status(401).json({ message: "账号或密码错误" });
+      res.status(401).json({ message: "账号或密码错误", code: "INVALID_CREDENTIALS" });
       return;
     }
     if (passwordCheck.needsUpgrade) {
@@ -64,7 +95,7 @@ export function registerAuthRoutes(app: Express) {
       await store.persist();
     }
     if (userExpired(user)) {
-      res.status(403).json({ message: "账号已过有效期，请联系管理员续期" });
+      res.status(403).json({ message: "账号已过有效期，请联系管理员续期", code: "TEAM_EXPIRED" });
       return;
     }
     const sessionUser = publicUser(user);

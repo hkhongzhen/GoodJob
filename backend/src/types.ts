@@ -438,6 +438,8 @@ export interface User {
   avatar: string;
   status: "active" | "disabled";
   authVersion?: number;
+  /** 手机号（手机号注册时写入；邮箱注册的用户通常为空） */
+  phone?: string;
   /** 账号有效期截止时间（ISO 字符串；空 = 永久有效）。过期后登录与既有会话都会被拒。 */
   expiresAt?: string;
   outboundEmail?: string;

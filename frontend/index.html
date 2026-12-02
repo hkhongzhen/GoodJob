@@ -17506,6 +17506,54 @@
       box-shadow: 0 0 0 4px var(--brand-ring);
     }
 
+    .login-password-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+
+    .login-password-wrap input {
+      padding-right: 44px;
+    }
+
+    .login-password-toggle {
+      position: absolute;
+      right: 6px;
+      top: 50%;
+      transform: translateY(-50%);
+      width: 34px;
+      height: 34px;
+      border: 0;
+      border-radius: 8px;
+      padding: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: transparent;
+      color: #8b88a0;
+      cursor: pointer;
+      transition: color .18s ease, background .18s ease;
+    }
+
+    .login-password-toggle:hover,
+    .login-password-toggle:focus-visible {
+      color: var(--brand-strong);
+      background: rgba(79, 70, 229, .08);
+      outline: none;
+    }
+
+    .login-password-toggle .eye-off {
+      display: none;
+    }
+
+    .login-password-toggle.is-visible .eye-on {
+      display: none;
+    }
+
+    .login-password-toggle.is-visible .eye-off {
+      display: block;
+    }
+
     #loginButton {
       width: 100%;
       height: 49px;
@@ -26214,11 +26262,35 @@ body.platform-mode .workspace-tabs { display:none !important; }
         <h2>Welcome back.</h2>
         <span class="login-panel-status">安全工作区</span>
       </div>
-      <p>登录 GoodJob，继续推进你的客户增长。</p>
-      <div class="login-field"><label>账号</label><input id="loginEmail" placeholder="请输入登录邮箱" autocomplete="username"></div>
-      <div class="login-field"><label>密码</label><input id="loginPassword" type="password" placeholder="请输入密码" autocomplete="current-password"></div>
-      <button class="btn primary" id="loginButton">Enter GoodJob</button>
-      <div class="login-product-version" id="loginProductVersion" aria-label="产品版本">GoodJob CRM · 正在读取版本</div>
+      <div id="loginView">
+        <p>登录 GoodJob，继续推进你的客户增长。</p>
+        <form id="loginForm" method="post" action="/api/auth/login" autocomplete="on">
+          <div class="login-field">
+            <label for="loginEmail">账号</label>
+            <input id="loginEmail" name="username" type="text" placeholder="邮箱或手机号" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required>
+          </div>
+          <div class="login-field">
+            <label for="loginPassword">密码</label>
+            <div class="login-password-wrap">
+              <input id="loginPassword" name="password" type="password" placeholder="请输入密码" autocomplete="current-password" required>
+              <button type="button" class="login-password-toggle" id="loginPasswordToggle" aria-label="显示密码" aria-pressed="false" title="显示密码">
+                <svg class="eye-on" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12Z"/>
+                  <circle cx="12" cy="12" r="3"/>
+                </svg>
+                <svg class="eye-off" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M3 3l18 18"/>
+                  <path d="M10.6 5.7A9.8 9.8 0 0 1 12 5.5c6.2 0 10 6.5 10 6.5a18.2 18.2 0 0 1-3.3 4.1"/>
+                  <path d="M6.6 6.6A18.3 18.3 0 0 0 2 12s3.8 6.5 10 6.5c1.7 0 3.3-.4 4.7-1.1"/>
+                  <path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+          <button class="btn primary" id="loginButton" type="submit">Enter GoodJob</button>
+        </form>
+        <div class="login-product-version" id="loginProductVersion" aria-label="产品版本">GoodJob CRM · 正在读取版本</div>
+      </div>
     </div>
     <span class="login-signature" aria-hidden="true">kevin</span>
   </section>
