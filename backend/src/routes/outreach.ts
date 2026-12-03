@@ -743,6 +743,39 @@ export function registerOutreachRoutes(app: Express) {
     res.json({ ok: true, batchId, count: batchItems.length, failed: body.failed, convertedLeadCount: convertedLeadIds.length });
   }));
 
+  app.post("/api/auto-flow/convert-leads", requireAuth, asyncRoute(async (req, res) => {
+    const body = z.object({
+      prospectIds: z.array(z.string().trim().min(1).max(120)).min(1).max(200)
+    }).parse(req.body || {});
+    const store = getStore();
+    const owner = store.users.find((item) => item.id === req.user!.id);
+    if (!owner) {
+      res.status(401).json({ message: "当前账号不存在" });
+      return;
+    }
+    const isAdmin = req.user!.role === "admin" || req.user!.role === "super_admin";
+    const leadIds: string[] = [];
+    let skippedCount = 0;
+    for (const prospectId of [...new Set(body.prospectIds)]) {
+      const candidate = store.websiteOpportunities.find((row) =>
+        row.id === prospectId
+        && row.teamId === req.user!.teamId
+        && (isAdmin || row.ownerId === req.user!.id)
+      );
+      if (!candidate) {
+        skippedCount += 1;
+        continue;
+      }
+      try {
+        const leadId = await convertBatchCandidateToLead(store, owner, candidate, "auto-flow-whatsapp");
+        if (leadId) leadIds.push(leadId);
+      } catch {
+        skippedCount += 1;
+      }
+    }
+    res.json({ ok: true, convertedCount: leadIds.length, leadIds, skippedCount });
+  }));
+
   // -------------------------------------------------------------------------
   // 获客任务归档：每跑完一轮存一条，可切换不同任务看打开 / 回复
   // -------------------------------------------------------------------------

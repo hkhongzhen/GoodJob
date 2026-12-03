@@ -78,7 +78,8 @@ fi
 
 # 组装最小增量上传包（只传改动产物，体积通常仅 1–6 MB）
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/goodjob-quick-deploy.XXXXXX")"
-trap 'rm -rf "$TMP_DIR"' EXIT
+SSH_SOCK="$TMP_DIR/ssh.sock"
+trap 'ssh -o ControlPath="$SSH_SOCK" -O exit "$SSH_HOST" >/dev/null 2>&1 || true; rm -rf "$TMP_DIR"' EXIT
 
 STAGE="$TMP_DIR/payload"
 mkdir -p "$STAGE"
@@ -111,10 +112,21 @@ SIZE="$(du -h "$ARCHIVE" | cut -f1)"
 log "增量包已生成（${SIZE}，target=${TARGET}，release=${NEW_RELEASE}），正在上传至 ${SSH_HOST}..."
 
 REMOTE_DIR="/tmp/goodjob-quick-${TS}"
-scp -q "$ARCHIVE" "${SSH_HOST}:/tmp/goodjob-quick-${TS}.tar.gz"
+SSH_OPTS=(-o ControlMaster=auto -o "ControlPath=$SSH_SOCK" -o ControlPersist=60 -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
+SCP_OK=false
+for attempt in 1 2 3; do
+  rm -f "$SSH_SOCK"
+  if scp -q "${SSH_OPTS[@]}" "$ARCHIVE" "${SSH_HOST}:/tmp/goodjob-quick-${TS}.tar.gz"; then
+    SCP_OK=true
+    break
+  fi
+  log "上传第 ${attempt} 次中断，3 秒后重试..."
+  sleep 3
+done
+[[ "$SCP_OK" == "true" ]] || { echo "上传失败（已重试 3 次）" >&2; exit 1; }
 
 log "在远端基于现有镜像叠加新产物并滚动重启..."
-ssh "$SSH_HOST" sudo -n bash -s -- "$REMOTE_DIR" "$NEW_RELEASE" "$DEPLOY_BACKEND" "$DEPLOY_FRONTEND" <<'REMOTE_EOF'
+ssh "${SSH_OPTS[@]}" "$SSH_HOST" sudo -n bash -s -- "$REMOTE_DIR" "$NEW_RELEASE" "$DEPLOY_BACKEND" "$DEPLOY_FRONTEND" <<'REMOTE_EOF'
 set -Eeuo pipefail
 REMOTE_DIR="$1"
 NEW_RELEASE="$2"

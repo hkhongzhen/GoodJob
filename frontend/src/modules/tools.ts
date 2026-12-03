@@ -347,6 +347,14 @@ type AiConfigResponse = {
 
 let aiConfigBusy = false;
 
+function isTranslationModel(config?: { model?: string; translationOnly?: boolean; useTranslation?: boolean } | null) {
+  return Boolean(
+    config?.useTranslation
+    || config?.translationOnly
+    || /^qwen(?:\d+)?-mt(?:[-_]|$)/iu.test(String(config?.model || "").trim())
+  );
+}
+
 export function renderAiConfig(current: AiModelConfig | null) {
   const saved = state.aiConfigs.find((item) => item.id === state.selectedAiConfigId);
   const config = state.aiDraftMode ? null : saved || current || state.aiConfigs[0] || null;
@@ -354,11 +362,15 @@ export function renderAiConfig(current: AiModelConfig | null) {
   const list = qs<HTMLElement>("#aiConfigList");
   if (list) {
     list.innerHTML = state.aiConfigs.map((item) => {
-      const active = item.id === current?.id;
+      const translationOnly = isTranslationModel(item);
+      const active = !translationOnly && item.id === current?.id;
       const selected = item.id === config?.id;
+      const statusBadge = translationOnly
+        ? (item.enabled ? badge("专职翻译 · 启用中", "green") : badge("专职翻译", ""))
+        : (active ? badge("当前模型", "green") : "");
       return `<button class="ai-instance-row ${selected ? "active" : ""}" type="button" aria-pressed="${selected}" data-ai-config-id="${escapeHtml(item.id)}" ${aiConfigBusy ? "disabled" : ""}>
         <span><b>${escapeHtml(item.name)}</b><small>${escapeHtml(item.model)}</small></span>
-        <em>${active ? badge("当前模型", "green") : ""}${item.hasApiKey ? "" : badge("缺少 Key", "amber")}</em>
+        <em>${statusBadge}${item.hasApiKey ? "" : badge("缺少 Key", "amber")}</em>
       </button>`;
     }).join("") || '<div class="empty-cell">暂无配置</div>';
     qsa<HTMLButtonElement>("[data-ai-config-id]", list).forEach((button) => {
@@ -375,7 +387,13 @@ export function renderAiConfig(current: AiModelConfig | null) {
   const title = qs<HTMLElement>("#aiConfigModeAlert");
   if (title) title.textContent = deleting ? `确认删除「${config?.name}」` : config ? "编辑模型" : "新增模型";
   const toggle = qs<HTMLButtonElement>("#aiToggleEnabledButton");
-  if (toggle) toggle.textContent = config && config.id === current?.id ? "停用当前模型" : "设为当前";
+  if (toggle) {
+    if (config && isTranslationModel(config)) {
+      toggle.textContent = config.enabled ? "停用专职翻译" : "启用为专职翻译";
+    } else {
+      toggle.textContent = config && config.id === current?.id ? "停用当前模型" : "设为当前";
+    }
+  }
   const remove = qs<HTMLButtonElement>("#aiDeleteConfigButton");
   if (remove) remove.textContent = deleting ? "确认删除" : "删除配置";
   setAiConfigButtons();
@@ -399,7 +417,8 @@ export function renderAiConfig(current: AiModelConfig | null) {
       ["#aiUseLeadFinder", config?.useLeadFinder ?? true],
       ["#aiUseScoring", config?.useScoring ?? true],
       ["#aiUseEmailDraft", config?.useEmailDraft ?? true],
-      ["#aiUseExam", config?.useExam ?? false]
+      ["#aiUseExam", config?.useExam ?? false],
+      ["#aiUseTranslation", Boolean(config && isTranslationModel(config))]
     ] as const;
     for (const [selector, checked] of useFlags) {
       const input = qs<HTMLInputElement>(selector);
@@ -417,14 +436,19 @@ export function renderAiConfig(current: AiModelConfig | null) {
   }
   if (message) message.textContent = config?.lastTestMessage || "";
   if (webSearch) {
-    const webStatus = config?.webSearchStatus;
-    webSearch.className = `ai-web-search-status ${webStatus === "passed" ? "is-ready" : webStatus === "failed" ? "is-blocked" : "is-pending"}`;
-    webSearch.textContent = ({
-      passed: "官网联网测试通过",
-      failed: "官网联网测试失败",
-      unsupported: "官网发现需配置网页搜索或 Google Places",
-      untested: "尚未测试官网联网能力"
-    })[webStatus || "untested"];
+    if (config && isTranslationModel(config)) {
+      webSearch.className = "ai-web-search-status is-pending";
+      webSearch.textContent = "专职翻译模型（仅用于 WhatsApp 翻译，与通用主模型并行生效，无需官网联网）";
+    } else {
+      const webStatus = config?.webSearchStatus;
+      webSearch.className = `ai-web-search-status ${webStatus === "passed" ? "is-ready" : webStatus === "failed" ? "is-blocked" : "is-pending"}`;
+      webSearch.textContent = ({
+        passed: "官网联网测试通过",
+        failed: "官网联网测试失败",
+        unsupported: "官网发现需配置网页搜索或 Google Places",
+        untested: "尚未测试官网联网能力"
+      })[webStatus || "untested"];
+    }
   }
 }
 
@@ -435,10 +459,27 @@ export function bindAiBaseUrlSuggestions() {
     if (id !== "ollama" && id !== "custom") dropdown.add(new Option(`${preset.label} · ${preset.baseUrl}`, id));
   }
   dropdown.addEventListener("change", () => {
-    const preset = aiProviderPresets[dropdown.value];
+    const selectedId = dropdown.value;
+    const preset = aiProviderPresets[selectedId];
     if (!preset) return;
     setFieldValue("#gptBaseUrlInput", preset.baseUrl);
     setFieldValue("#gptProtocolSelect", preset.protocol);
+    if (selectedId === "qwen_mt") {
+      setFieldValue("#gptModelInput", preset.model);
+      const nameInput = qs<HTMLInputElement>("#gptConfigName");
+      if (nameInput && (state.aiDraftMode || !nameInput.value.trim())) {
+        setFieldValue("#gptConfigName", preset.name);
+      }
+      for (const selector of ["#aiUseLeadFinder", "#aiUseScoring", "#aiUseEmailDraft", "#aiUseExam"]) {
+        const checkbox = qs<HTMLInputElement>(selector);
+        if (checkbox) checkbox.checked = false;
+      }
+      const transCheckbox = qs<HTMLInputElement>("#aiUseTranslation");
+      if (transCheckbox) transCheckbox.checked = true;
+    } else if (state.aiDraftMode) {
+      const transCheckbox = qs<HTMLInputElement>("#aiUseTranslation");
+      if (transCheckbox) transCheckbox.checked = false;
+    }
     dropdown.value = "";
   });
 }
@@ -458,9 +499,9 @@ export function newAiConfigDraft() {
   }
   const reveal = qs<HTMLButtonElement>("#gptRevealKeyButton");
   if (reveal) reveal.textContent = "显示";
-  for (const selector of ["#aiUseLeadFinder", "#aiUseScoring", "#aiUseEmailDraft", "#aiUseExam"]) {
+  for (const selector of ["#aiUseLeadFinder", "#aiUseScoring", "#aiUseEmailDraft", "#aiUseExam", "#aiUseTranslation"]) {
     const input = qs<HTMLInputElement>(selector);
-    if (input) input.checked = selector !== "#aiUseExam";
+    if (input) input.checked = selector !== "#aiUseExam" && selector !== "#aiUseTranslation";
   }
   renderAiConfig(state.aiConfig);
   qs<HTMLInputElement>("#gptConfigName")?.focus();
@@ -487,7 +528,8 @@ function collectAiConfigPayload(config?: AiModelConfig) {
     useWebsiteParse: false,
     useScoring: checked("aiUseScoring"),
     useEmailDraft: checked("aiUseEmailDraft"),
-    useExam: checked("aiUseExam")
+    useExam: checked("aiUseExam"),
+    useTranslation: checked("aiUseTranslation")
   };
 }
 
@@ -553,14 +595,19 @@ export async function deleteAiConfig(button: HTMLButtonElement) {
 export async function toggleAiConfigEnabled(button: HTMLButtonElement) {
   const id = state.selectedAiConfigId;
   if (!id) return;
-  const enabled = id !== state.aiConfig?.id;
+  const selected = state.aiConfigs.find((item) => item.id === id);
+  const enabled = selected ? !selected.enabled : id !== state.aiConfig?.id;
   await updateAiConfig(button, "保存中…", async () => {
     const result = await api<AiConfigResponse>(`/api/tools/ai-config/${encodeURIComponent(id)}/current`, {
       method: "PUT", body: JSON.stringify({ enabled })
     });
     applyAiConfigResult(result.configs, result.currentConfig, id);
     await refreshLeadFinderModel();
-    toast(enabled ? `当前模型已切换为 ${result.config.name}` : "当前模型已停用");
+    toast(
+      isTranslationModel(result.config)
+        ? (enabled ? `专职翻译模型已启用：${result.config.name}（不影响通用主模型）` : "专职翻译模型已停用")
+        : (enabled ? `当前模型已切换为 ${result.config.name}` : "当前模型已停用")
+    );
   });
 }
 

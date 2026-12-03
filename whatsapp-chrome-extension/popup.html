@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>GoodJob WhatsApp 外贸助手</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 14px;
+      width: 300px;
+      font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      color: #0f172a;
+      background: #f8fafc;
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 14px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .badge {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: #e2e8f0;
+      color: #475569;
+    }
+    .badge.ok { background: #dcfce7; color: #166534; }
+    .card {
+      background: #fff;
+      border: 1px solid #e2e8f0;
+      border-radius: 10px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+      display: grid;
+      gap: 8px;
+    }
+    label { font-size: 11px; color: #64748b; display: grid; gap: 4px; }
+    input, select {
+      border: 1px solid #cbd5e1;
+      border-radius: 7px;
+      padding: 6px 8px;
+      font-size: 12px;
+      width: 100%;
+      box-sizing: border-box;
+    }
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: #1e293b;
+    }
+    .toggle-row input { width: auto; }
+    .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+    button {
+      border: 1px solid #cbd5e1;
+      background: #fff;
+      color: #0f172a;
+      border-radius: 7px;
+      padding: 6px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.primary {
+      background: #4f46e5;
+      border-color: #4f46e5;
+      color: #fff;
+      flex: 1;
+    }
+    .hint { font-size: 11px; color: #64748b; margin: 0; }
+  </style>
+</head>
+<body>
+  <h1>
+    <span>GoodJob WhatsApp 助手</span>
+    <span class="badge" id="authBadge">检查中…</span>
+  </h1>
+
+  <div class="card">
+    <div id="userLine" class="hint">正在检查登录状态…</div>
+    <label>
+      <span>GoodJob 系统地址</span>
+      <input id="crmOriginInput" type="url" placeholder="https://goodjob.360sanit.com">
+    </label>
+    <label class="toggle-row">
+      <span>打开会话自动 AI 翻译客户消息</span>
+      <input id="autoTranslateToggle" type="checkbox">
+    </label>
+    <div class="actions">
+      <button id="saveOriginBtn" type="button">保存地址</button>
+      <button id="openWaBtn" class="primary" type="button">打开/切到 WhatsApp Web</button>
+    </div>
+  </div>
+
+  <p class="hint">在 Chrome 中已登录 GoodJob 网页端时自动共享登录态，无需重复输密码；也可在 WhatsApp 页面右侧 CRM 栏单独登录 30 天。</p>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,7 +1,6 @@
 import { Component, type ErrorInfo, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
-  Bot,
   ChevronDown,
   CircleAlert,
   ContactRound,
@@ -34,7 +33,6 @@ const primaryViews: Array<{ id: View; label: string; icon: typeof Smartphone }> 
   { id: "workspace", label: "会话", icon: MessageSquareText },
   { id: "contacts", label: "联系人", icon: ContactRound },
   { id: "accounts", label: "账号与扫码", icon: Smartphone },
-  { id: "ai", label: "AI 翻译", icon: Bot },
   { id: "training", label: "训练与自动回复", icon: GraduationCap },
   { id: "automation", label: "自动化节奏", icon: TimerReset }
 ];

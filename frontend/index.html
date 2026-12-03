@@ -26774,6 +26774,13 @@ body.platform-mode .workspace-tabs { display:none !important; }
                     <option value="50">50 家</option>
                   </select>
                 </label>
+                <label class="af-count" title="邮件开发流：搜客 → 背调与验邮 → 写开发信 → 发邮件；WhatsApp 线索流：只跑搜客 → 背调（不因缺邮箱放弃）→ 自动转入线索管理，直接用 WhatsApp 开发">
+                  <span>开发方式</span>
+                  <select id="afChannelMode" aria-label="开发方式">
+                    <option value="email">邮件开发流</option>
+                    <option value="whatsapp">WhatsApp 线索流</option>
+                  </select>
+                </label>
                 <label class="af-count af-sender" title="本轮开发信用哪个邮箱发出：账号主邮箱，或发件邮箱池里的邮箱；也可以按封数轮换。邮箱池在个人设置里登记">
                   <span>发信用</span>
                   <select id="afSenderEmail" data-af-sender-select aria-label="发信邮箱"></select>
@@ -28502,6 +28509,7 @@ body.platform-mode .workspace-tabs { display:none !important; }
                   <label><input id="aiUseScoring" type="checkbox" checked> 线索评分</label>
                   <label><input id="aiUseEmailDraft" type="checkbox" checked> 开发信草稿</label>
                   <label><input id="aiUseExam" type="checkbox"> 资料/考试</label>
+                  <label><input id="aiUseTranslation" type="checkbox"> 专职翻译</label>
                 </div>
               </details>
               <div class="head-actions" style="margin-top:12px">

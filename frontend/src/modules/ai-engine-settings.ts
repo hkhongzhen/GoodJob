@@ -528,7 +528,7 @@ export function launchCustomerContact(customer: Customer, channel: "email" | "ph
       openCustomerModal(customer);
       return;
     }
-    void openWhatsAppForContact({ phone: contacts.whatsapp, displayName: customer.contact || customer.company });
+    void openWhatsAppForContact({ phone: contacts.whatsapp, displayName: customer.contact || customer.company, country: customer.country || "" });
     return;
   }
   if (channel === "wechat") {

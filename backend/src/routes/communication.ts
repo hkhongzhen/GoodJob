@@ -11,7 +11,7 @@ import { createHash, randomUUID } from "node:crypto";
 import QRCode from "qrcode";
 import { z } from "zod";
 import { canSeeOwner, hasIamPermission, publicUser, requireAuth, signToken } from "../auth.js";
-import { callAiModel, extractJsonObject } from "../ai-model-runtime.js";
+import { callAiModel, callDedicatedTranslationModel, extractJsonObject, isDedicatedTranslationModel } from "../ai-model-runtime.js";
 import { followupPreviewPayloadSchema, followupSyncPayloadSchema, previewWhatsappFollowupSync, runWhatsappFollowupSync } from "../whatsapp-followup-sync.js";
 import { createAgentPlan } from "../ai-agent.js";
 import { type Customer, type Lead, type SessionUser, type WecomCommandEndpoint, type WecomMemberBinding } from "../types.js";
@@ -25,7 +25,7 @@ import { assertCrmOutreachEligible } from "../prospect-outreach-eligibility.js";
 import { twilioManager, whatsappWebManager } from "../whatsapp-service.js";
 import { normalizeInternationalPhone } from "../phone-normalization.js";
 import { PROSPECT_LEAD_CONVERSION_CONTRACT, PROSPECT_LEAD_SOURCE_CHANNEL } from "../prospect-lead-conversion.js";
-import { asyncRoute, companyProfileForTeam, createLeadFromSource, customerWithPipeline, developmentEmailResearchInput, getAiConfig, latestBackgroundResearch, ownedCustomersFor, sendProspectQualificationError, twilioWebhookUrl } from "../server-core.js";
+import { asyncRoute, companyProfileForTeam, createLeadFromSource, customerWithPipeline, developmentEmailResearchInput, getAiConfig, getTranslationAiConfig, latestBackgroundResearch, ownedCustomersFor, sendProspectQualificationError, twilioWebhookUrl } from "../server-core.js";
 
 const weComCallbackLimiter = rateLimit({
   windowMs: 60_000,
@@ -300,16 +300,39 @@ function isChineseText(text: string) {
   return /[一-鿿]/.test(text);
 }
 
+/** 轻量级语种识别，用于专职翻译模型调用与 outbound auto 语种推断。 */
+function detectLightweightLang(text: string): string {
+  const sample = text.trim();
+  if (!sample) return "other";
+  if (/[\u0600-\u06FF]/u.test(sample)) return "ar";
+  if (/[\u0400-\u04FF]/u.test(sample)) return "ru";
+  if (/[\u3040-\u30FF]/u.test(sample)) return "ja";
+  if (/[\uAC00-\uD7AF]/u.test(sample)) return "ko";
+  if (isChineseText(sample)) return "zh-CN";
+  if (/[¿¡ñáéíóúü]/iu.test(sample) || /\b(hola|precio|gracias|cotización|cotizacion|buenos días)\b/iu.test(sample)) return "es";
+  if (/[àâçéèêëîïôùûüÿœ]/iu.test(sample) || /\b(bonjour|merci|prix|devis)\b/iu.test(sample)) return "fr";
+  if (/[äöüß]/iu.test(sample) || /\b(hallo|danke|preis|angebot)\b/iu.test(sample)) return "de";
+  if (/[ãõç]/iu.test(sample) || /\b(olá|obrigado|preço|cotação)\b/iu.test(sample)) return "pt";
+  if (/[A-Za-z]/u.test(sample)) return "en";
+  return "other";
+}
+
 async function translateToChinese(user: SessionUser, text: string): Promise<string> {
   const trimmed = text.trim();
   if (!trimmed || isChineseText(trimmed)) return "";
-  const config = getAiConfig(user);
+  const config = getTranslationAiConfig(user);
   if (!config?.enabled || !config.apiKey) {
     // 无可用模型时返回空，前端会提示“未配置翻译模型”，不阻断录入。
     return "";
   }
-  const prompt = `你是专业外贸翻译。请把下面这段客户消息翻译成简体中文，只返回译文本身，不要解释、不要引号：\n\n${trimmed}`;
   try {
+    if (isDedicatedTranslationModel(config.model)) {
+      return (await callDedicatedTranslationModel(config, trimmed, {
+        sourceLang: "auto",
+        targetLang: "Chinese"
+      })).trim();
+    }
+    const prompt = `你是专业外贸翻译。请把下面这段客户消息翻译成简体中文，只返回译文本身，不要解释、不要引号：\n\n${trimmed}`;
     const result = await callAiModel(config, prompt, 4000);
     return result.trim().replace(/^["']|["']$/g, "");
   } catch {
@@ -654,7 +677,7 @@ export function registerCommunicationRoutes(app: Express) {
       res.status(403).json({ message: "仅允许内部通信服务调用该接口" });
       return;
     }
-    const config = getAiConfig(req.user!);
+    const config = getTranslationAiConfig(req.user!);
     if (!config || !config.enabled || !config.apiKey || !config.baseUrl || !config.model) {
       res.status(404).json({ message: "CRM 中尚未配置并启用可用的 AI 模型，请先在系统设置中配置" });
       return;
@@ -907,6 +930,7 @@ export function registerCommunicationRoutes(app: Express) {
   app.get("/api/whatsapp/crm-context", requireAuth, asyncRoute(async (req, res) => {
     const store = getStore();
     const rawPhone = String(req.query.phone || "").trim();
+    const rawName = String(req.query.name || "").trim();
     const crmContactId = String(req.query.crmContactId || "").trim();
     const digitsOnly = (value?: string) => String(value || "").replace(/\D/gu, "").replace(/^0+/u, "");
     const targetNormalized = normalizeInternationalPhone(rawPhone);
@@ -1083,13 +1107,53 @@ export function registerCommunicationRoutes(app: Express) {
       return;
     }
 
+    const q = rawName.toLowerCase();
+    const candidates = q.length >= 2
+      ? [
+          ...visibleCustomers
+            .filter((item) =>
+              item.company.toLowerCase().includes(q)
+              || (item.contact || "").toLowerCase().includes(q)
+              || (item.phone || "").toLowerCase().includes(q)
+              || (item.whatsapp || "").toLowerCase().includes(q)
+            )
+            .map((item) => ({
+              entityType: "customer" as const,
+              id: item.id,
+              company: item.company,
+              contact: item.contact || "",
+              phone: item.phone || "",
+              whatsapp: item.whatsapp || ""
+            })),
+          ...visibleLeads
+            .filter((item) =>
+              !item.convertedCustomerId
+              && (
+                item.company.toLowerCase().includes(q)
+                || (item.contact || "").toLowerCase().includes(q)
+                || (item.phone || "").toLowerCase().includes(q)
+                || (item.whatsapp || "").toLowerCase().includes(q)
+              )
+            )
+            .map((item) => ({
+              entityType: "lead" as const,
+              id: item.id,
+              company: item.company,
+              contact: item.contact || "",
+              phone: item.phone || "",
+              whatsapp: item.whatsapp || ""
+            }))
+        ].slice(0, 5)
+      : [];
+
     res.json({
       entityType: null,
       customer: null,
       lead: null,
       research: null,
       activities: [],
-      todos: []
+      todos: [],
+      candidates
     });
   }));
 
@@ -1354,6 +1418,122 @@ export function registerCommunicationRoutes(app: Express) {
     message.contentTranslated = translated;
     await store.persist();
     res.json({ message });
+  }));
+
+  // 官方 WhatsApp 网页版双向 AI 翻译（支持客户来信译中文 & 发信中译外）
+  app.post("/api/whatsapp/translate-text", requireAuth, asyncRoute(async (req, res) => {
+    const body = z.object({
+      text: z.string().trim().min(1).max(4000),
+      direction: z.enum(["inbound", "outbound"]).optional().default("inbound"),
+      targetLang: z.string().trim().max(32).optional().default("zh-CN"),
+      contextHint: z.string().trim().max(500).optional().default("")
+    }).parse(req.body || {});
+
+    const config = getTranslationAiConfig(req.user!);
+    if (!config?.enabled || !config.apiKey) {
+      res.status(400).json({ message: "请先在 GoodJob「AI 模型配置」中启用一个可用模型（支持专职翻译模型 qwen-mt-lite 或通用模型）" });
+      return;
+    }
+
+    const dedicated = isDedicatedTranslationModel(config.model);
+
+    if (body.direction === "inbound") {
+      const latinCount = (body.text.match(/[A-Za-z]/g) || []).length;
+      const nonSpaceLen = body.text.replace(/\s+/g, "").length || 1;
+      if (isChineseText(body.text) && latinCount / nonSpaceLen < 0.25) {
+        res.json({ translated: "", skipped: true, sourceLang: "zh-CN", model: config.model });
+        return;
+      }
+      if (dedicated) {
+        const translated = await callDedicatedTranslationModel(config, body.text, {
+          sourceLang: "auto",
+          targetLang: "Chinese"
+        });
+        res.json({
+          translated,
+          skipped: false,
+          sourceLang: detectLightweightLang(body.text),
+          model: config.model
+        });
+        return;
+      }
+      const prompt = [
+        "你是专业外贸商务翻译。请将下面的 WhatsApp 客户消息准确、自然地翻译为简体中文。",
+        "严格输出一行 JSON，格式：{\"translated\":\"简体中文译文\",\"sourceLang\":\"en|es|ar|fr|de|pt|ru|ja|ko|other\"}。",
+        "不要解释，不要 markdown 代码块。",
+        "",
+        `原文：${body.text}`
+      ].join("\n");
+      const raw = await callAiModel(config, prompt, 8000);
+      const parsed = extractJsonObject(raw) as { translated?: string; sourceLang?: string } | null;
+      const translated = String(parsed?.translated || raw || "")
+        .trim()
+        .replace(/^["'“]|["'”]$/g, "");
+      if (!translated) {
+        res.status(502).json({ message: "AI 未返回有效译文，请稍后重试" });
+        return;
+      }
+      res.json({
+        translated,
+        skipped: false,
+        sourceLang: String(parsed?.sourceLang || "other").trim() || "other",
+        model: config.model
+      });
+      return;
+    }
+
+    const langLabels: Record<string, string> = {
+      en: "English",
+      es: "Spanish",
+      ar: "Arabic",
+      fr: "French",
+      de: "German",
+      pt: "Portuguese",
+      ru: "Russian",
+      ja: "Japanese",
+      ko: "Korean"
+    };
+    const requestedLang = body.targetLang.trim().toLowerCase();
+    if (dedicated) {
+      const detectedContextLang = body.contextHint ? detectLightweightLang(body.contextHint) : "";
+      const resolvedTarget = requestedLang === "auto"
+        ? (detectedContextLang && detectedContextLang !== "zh-CN" && detectedContextLang !== "other" ? detectedContextLang : "en")
+        : (requestedLang || "en");
+      const translated = await callDedicatedTranslationModel(config, body.text, {
+        sourceLang: "auto",
+        targetLang: resolvedTarget
+      });
+      res.json({
+        translated,
+        targetLang: resolvedTarget,
+        model: config.model
+      });
+      return;
+    }
+    const targetDescription = requestedLang === "auto"
+      ? (body.contextHint
+          ? `the same language as this customer's recent message (default to English if unsure): "${body.contextHint.slice(0, 240)}"`
+          : "natural B2B English")
+      : (langLabels[requestedLang] || body.targetLang.trim() || "English");
+
+    const prompt = [
+      `You are an experienced export sales specialist writing on WhatsApp.`,
+      `Translate and polish the message below into ${targetDescription}.`,
+      `Keep it polite, concise, clear, and natural for WhatsApp chat. Return ONLY the translated text without quotes or explanation.`,
+      "",
+      body.text
+    ].join("\n");
+    const raw = await callAiModel(config, prompt, 8000);
+    const translated = raw.trim().replace(/^```[\w]*\n?|\n?```$/g, "").replace(/^["'“]|["'”]$/g, "").trim();
+    if (!translated) {
+      res.status(502).json({ message: "AI 未返回有效译文，请稍后重试" });
+      return;
+    }
+    res.json({
+      translated,
+      targetLang: requestedLang || "en",
+      model: config.model
+    });
   }));
 
   // 删除一条对话记录

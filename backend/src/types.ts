@@ -4118,6 +4118,7 @@ export interface AiModelConfig {
   useScoring: boolean;
   useEmailDraft: boolean;
   useExam: boolean;
+  useTranslation?: boolean;
   lastTestAt?: string;
   lastTestStatus?: "untested" | "passed" | "failed";
   lastTestMessage?: string;

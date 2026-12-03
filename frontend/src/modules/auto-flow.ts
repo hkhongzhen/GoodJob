@@ -84,6 +84,8 @@ interface AutoFlowState {
   stepMode?: boolean;
   /** 第 1 步每次要找多少家候选（10 / 20 / 30 / 50） */
   targetCount?: number;
+  /** 开发方式：email = 完整邮件开发流；whatsapp = 仅搜客+背调后直转线索走 WhatsApp 开发 */
+  channelMode?: "email" | "whatsapp";
   /**
    * 本轮开发信用哪个邮箱发：
    * - ""（缺省）= 账号主发件邮箱
@@ -323,9 +325,14 @@ function autoFlowInitialState(): AutoFlowState {
     artifacts: autoFlowFreshArtifacts(),
     stepMode: false,
     targetCount: AUTO_FLOW_TARGET_DEFAULT,
+    channelMode: "email",
     senderEmail: "",
     senderRotateEvery: AUTO_FLOW_ROTATE_EVERY_DEFAULT
   };
+}
+
+function isWhatsAppAutoFlow(state = autoFlowEnsure()) {
+  return state.channelMode === "whatsapp";
 }
 
 function autoFlowEnsure(): AutoFlowState {
@@ -348,6 +355,7 @@ function autoFlowEnsure(): AutoFlowState {
           // 但日志里还写着"步进运行：…已完成并停下"，界面自相矛盾。
           stepMode: Boolean(parsed.stepMode),
           targetCount: AUTO_FLOW_TARGET_OPTIONS.includes(Number(parsed.targetCount)) ? Number(parsed.targetCount) : AUTO_FLOW_TARGET_DEFAULT,
+          channelMode: parsed.channelMode === "whatsapp" ? "whatsapp" : "email",
           senderEmail: typeof parsed.senderEmail === "string" ? parsed.senderEmail : "",
           senderRotateEvery: AUTO_FLOW_ROTATE_EVERY_OPTIONS.includes(Number(parsed.senderRotateEvery))
             ? Number(parsed.senderRotateEvery)
@@ -396,7 +404,7 @@ function autoFlowHealEmptyArtifacts(state: AutoFlowState) {
   const hasResearch = Object.values(artifacts.researched).some(Boolean);
   const hasCandidates = artifacts.opportunities.length > 0;
   const missing: string[] = [];
-  if (state.status.compose === "done" && !hasDrafts) missing.push("compose");
+  if (!isWhatsAppAutoFlow(state) && state.status.compose === "done" && !hasDrafts) missing.push("compose");
   if (state.status.research === "done" && !hasResearch && !hasDrafts) missing.push("research");
   if (state.status.prospect === "done" && !hasCandidates) missing.push("prospect");
   if (!missing.length) return;
@@ -484,6 +492,7 @@ function autoFlowCompactRemotePayload() {
     command: autoFlowState.command,
     stepMode: Boolean(autoFlowState.stepMode),
     targetCount: autoFlowState.targetCount,
+    channelMode: autoFlowState.channelMode || "email",
     senderEmail: autoFlowState.senderEmail,
     senderRotateEvery: autoFlowState.senderRotateEvery,
     // 归档标识：换设备/多标签页拉回快照后不能再归档一次；批次号决定打开/回复能不能对上
@@ -1074,10 +1083,14 @@ function autoFlowRenderResult(key: string, payload?: AutoFlowResultPayload, erro
     return;
   }
   if (key === "research" && !error && payload) {
+    const researchedIds = autoFlowSelectedCandidates()
+      .filter((item) => Boolean(autoFlowEnsure().artifacts!.researched[item.id]))
+      .map((item) => item.id);
     box.innerHTML = `
       <div class="af-result-h">
         <b>「背调」的产出 <span>${payload.total} 家，点任意一行看完整报告</span></b>
         <span class="af-result-tools">
+          ${researchedIds.length ? `<button class="link" type="button" data-af-convert-leads title="将已通过背调的企业连同电话/WhatsApp与背调报告直接转入线索管理，跳过写开发信">转入线索管理（去 WhatsApp 开发）</button>` : ""}
           <button class="link" type="button" data-open="${escapeHtml(step.view)}">打开${escapeHtml(step.viewLabel)}</button>
           <button class="af-result-close" type="button" data-af-close aria-label="收起结果">收起</button>
         </span>
@@ -2764,11 +2777,14 @@ async function autoFlowRunResearch(token: number) {
   // 与手动「CLI 背调」保持一致：只要未明确切到 CRM 本地分析，优先走本机/VPS CLI（带无头浏览器与实时联网搜索）
   const configuredSource = effectiveResearchSource();
   const source = configuredSource === "crm" ? "crm" : "cli";
+  const whatsappMode = isWhatsAppAutoFlow(state);
   // 本地 / VPS Runner 均已支持并发 2，CLI 背调按 2 路并发提速
   const concurrency = source === "cli" ? 2 : 1;
   autoFlowLog(
     "start",
-    `对勾选的 ${targets.length} 家候选做背调（${source === "cli" ? "CLI · 2 并发" : "CRM 本地"}；邮箱验证：${verifyProviderLabel}，未通过验证自动放弃${configuredEnrichProviders.length ? `；已启用 ${configuredEnrichProviders.join("/")} 补全决策者邮箱` : ""}）`
+    whatsappMode
+      ? `对勾选的 ${targets.length} 家候选做背调（WhatsApp 线索流 · ${source === "cli" ? "CLI 2 并发" : "CRM 本地"}，跳过严格验邮，背调完直接转入线索管理）`
+      : `对勾选的 ${targets.length} 家候选做背调（${source === "cli" ? "CLI · 2 并发" : "CRM 本地"}；邮箱验证：${verifyProviderLabel}，未通过验证自动放弃${configuredEnrichProviders.length ? `；已启用 ${configuredEnrichProviders.join("/")} 补全决策者邮箱` : ""}）`
   );
   let doneCount = targets.filter((target) => artifacts.researched[target.id] !== undefined).length;
   const pendingTargets = targets.filter((target) => artifacts.researched[target.id] === undefined);
@@ -2847,8 +2863,33 @@ async function autoFlowRunResearch(token: number) {
             } catch { /* 决策者补全失败不影响后续邮箱验证流程 */ }
           }
 
-          // 第 2 步核心关卡：按决策者优先级逐一验证邮箱；任一通过即采用，全部不通过则放弃该线索
-          if (!rankedEmails.length) {
+          // 第 2 步核心关卡：WhatsApp 线索模式下不因缺邮箱或验邮未过淘汰好客户；邮件开发流仍严格验邮
+          if (whatsappMode) {
+            const topContact = rankedEmails.find((item) => !item.isRole) || rankedEmails[0] || null;
+            if (topContact) {
+              candidate.email = topContact.email;
+              const contactLabel = [topContact.name, topContact.title].filter(Boolean).join(" · ");
+              if (contactLabel) candidate.contact = contactLabel;
+              if (topContact.email.toLowerCase() !== initialEmail || (contactLabel && contactLabel !== initialContact)) {
+                await api(`/api/ai-background-research/prospect/${encodeURIComponent(target.id)}/apply`, {
+                  method: "POST",
+                  body: JSON.stringify({
+                    email: topContact.email,
+                    ...(contactLabel ? { contact: contactLabel } : {}),
+                    recordNote: false
+                  })
+                }).catch(() => undefined);
+              }
+            }
+            candidate.emailVerify = undefined;
+            candidate.droppedReason = undefined;
+            artifacts.researched[target.id] = {
+              score: Number(research.score || 0),
+              verdict: String(research.verdict || ""),
+              summary: String(full.summary || "").slice(0, 400)
+            };
+            autoFlowLog("done", `${target.company} 背调完成（WhatsApp 线索模式）· 评分 ${research.score}${research.sources?.length ? ` · 证据 ${research.sources.length} 条` : ""}`);
+          } else if (!rankedEmails.length) {
             candidate.emailVerify = undefined;
             candidate.droppedReason = "背调未找到可用邮箱，已放弃";
             artifacts.researched[target.id] = null;
@@ -2966,8 +3007,32 @@ async function autoFlowRunResearch(token: number) {
         : "本轮背调全部失败，请检查引擎配置后重试"
     );
   }
-  autoFlowLog("done", `背调与邮箱验证完成：通过 ${okCount}/${targets.length} 家${droppedCount ? `（因邮箱未通过验证放弃 ${droppedCount} 家）` : ""}，够格进写信`);
+  autoFlowLog(
+    "done",
+    whatsappMode
+      ? `WhatsApp 线索背调完成：${okCount}/${targets.length} 家可转入「线索管理」走 WhatsApp 开发`
+      : `背调与邮箱验证完成：通过 ${okCount}/${targets.length} 家${droppedCount ? `（因邮箱未通过验证放弃 ${droppedCount} 家）` : ""}，够格进写信`
+  );
   await autoFlowShortlist(okTargets.map((target) => target.id), token);
+  if (whatsappMode) {
+    try {
+      const converted = await api<{ ok: boolean; convertedCount: number; leadIds: string[] }>("/api/auto-flow/convert-leads", {
+        method: "POST",
+        body: JSON.stringify({ prospectIds: okTargets.map((target) => target.id) })
+      });
+      autoFlowLog("done", `已自动将 ${converted.convertedCount} 家企业（含电话/WhatsApp 与完整 AI 背调）直接转入「线索管理」，跳过写信/群发邮件`);
+      toast(`已将 ${converted.convertedCount} 家企业转入「线索管理」，可直接点 WhatsApp 开发`, "ok");
+    } catch (error) {
+      autoFlowLog("warn", `自动转入线索失败：${error instanceof Error ? error.message : "未知错误"}（可点击结果栏「转入线索管理」重试）`);
+    }
+    for (const skippedStep of ["compose", "send", "monitor"]) {
+      state.status[skippedStep] = "done";
+      state.progress[skippedStep] = 100;
+    }
+    autoFlowResults = {};
+    autoFlowCompleteStep("research");
+    return;
+  }
   autoFlowResults = {};
   autoFlowCompleteStep("research");
 }
@@ -4637,6 +4702,7 @@ function autoFlowReset(withLog = true) {
   const previousCommand = previous.command;
   const previousStepMode = Boolean(previous.stepMode);
   const previousTarget = previous.targetCount || AUTO_FLOW_TARGET_DEFAULT;
+  const previousChannelMode = previous.channelMode === "whatsapp" ? "whatsapp" : "email";
   // 发信邮箱是偏好设置，不是本轮数据：重置后沿用，免得每轮都要重选
   const previousSender = previous.senderEmail || "";
   const previousSenderEvery = previous.senderRotateEvery || AUTO_FLOW_ROTATE_EVERY_DEFAULT;
@@ -4649,6 +4715,7 @@ function autoFlowReset(withLog = true) {
   // 重置只清本轮产物与进度，**目标条件保留**：想换一批客户的人直接改输入框即可，
   // 想重跑的人不用把需求再打一遍（以前清空输入框，重置后还得重新描述一次）。
   autoFlowState.targetCount = previousTarget;
+  autoFlowState.channelMode = previousChannelMode;
   autoFlowState.senderEmail = previousSender;
   autoFlowState.senderRotateEvery = previousSenderEvery;
   autoFlowState.command = previousCommand;
@@ -4692,10 +4759,18 @@ function autoFlowRenderCommand() {
   const count = qs<HTMLSelectElement>("#afTargetCount");
   if (count) count.value = String(state.targetCount || AUTO_FLOW_TARGET_DEFAULT);
   autoFlowRenderSenderControl();
-  if (document.activeElement === input) return;
-  // 状态为空时不要清空输入框：用户可能刚打完字还没回写，或另一个标签页重置过。
-  // 清空会让「界面有字、状态为空」这个 bug 更隐蔽，交给 autoFlowSyncCommandFromDom 在启动时回写。
-  if (state.command) input.value = state.command;
+  if (document.activeElement !== input) {
+    // 状态为空时不要清空输入框：用户可能刚打完字还没回写，或另一个标签页重置过。
+    if (state.command) input.value = state.command;
+  }
+  const channel = qs<HTMLSelectElement>("#afChannelMode");
+  if (channel) channel.value = state.channelMode === "whatsapp" ? "whatsapp" : "email";
+  const senderLabel = qs<HTMLElement>(".af-command-row .af-sender");
+  if (senderLabel) {
+    const hideSender = isWhatsAppAutoFlow(state);
+    senderLabel.hidden = hideSender;
+    senderLabel.style.display = hideSender ? "none" : "";
+  }
 }
 
 // ---------- 发信邮箱：本轮用账号主邮箱、池内某个邮箱，还是按封数轮换 ----------
@@ -4968,6 +5043,14 @@ export function renderAutoFlow() {
       autoFlowWrite();
       autoFlowRenderStage();
     });
+    qs<HTMLSelectElement>("#afChannelMode")?.addEventListener("change", (event) => {
+      const state = autoFlowEnsure();
+      state.channelMode = (event.currentTarget as HTMLSelectElement).value === "whatsapp" ? "whatsapp" : "email";
+      autoFlowWrite();
+      autoFlowSync();
+      autoFlowRenderCommand();
+      autoFlowRenderStage();
+    });
     // 发信邮箱：顶部命令栏与发送确认区两个选择器共用同一份状态（委托到 document，
     // 确认区每次重渲染都会换节点，绑在节点上会丢）
     document.addEventListener("change", (event) => {
@@ -5087,6 +5170,32 @@ export function renderAutoFlow() {
     qs<HTMLElement>("#afStage")?.addEventListener("click", (event) => { reportFromEvent(event); });
     qs<HTMLElement>("#afResult")?.addEventListener("click", (event) => {
       if (reportFromEvent(event)) return;
+      const convertBtn = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>("[data-af-convert-leads]");
+      if (convertBtn) {
+        const ids = autoFlowSelectedCandidates()
+          .filter((item) => Boolean(autoFlowEnsure().artifacts!.researched[item.id]))
+          .map((item) => item.id);
+        if (!ids.length) {
+          toast("没有已通过背调的候选可转入线索", "error");
+          return;
+        }
+        convertBtn.disabled = true;
+        const origLabel = convertBtn.textContent;
+        convertBtn.textContent = "转入中…";
+        void api<{ ok: boolean; convertedCount: number }>("/api/auto-flow/convert-leads", {
+          method: "POST",
+          body: JSON.stringify({ prospectIds: ids })
+        }).then((res) => {
+          toast(`已将 ${res.convertedCount} 家企业转入「线索管理」，即将跳转`, "ok");
+          activateNavView("leads");
+        }).catch((err) => {
+          toast(err instanceof Error ? err.message : "转入线索失败", "error");
+        }).finally(() => {
+          convertBtn.disabled = false;
+          convertBtn.textContent = origLabel;
+        });
+        return;
+      }
       if ((event.target as HTMLElement | null)?.closest("[data-af-excel-import]")) {
         autoFlowPickExcel();
         return;
