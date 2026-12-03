@@ -42,7 +42,17 @@ export const queryKeys = {
 };
 
 export function useAccounts() {
-  return useQuery({ queryKey: queryKeys.accounts, queryFn: api.accounts, refetchInterval: 15_000 });
+  return useQuery({
+    queryKey: queryKeys.accounts,
+    queryFn: api.accounts,
+    refetchInterval: (query) => {
+      const list = query.state.data;
+      const transitioning = Array.isArray(list) && list.some((item) =>
+        item.status === "connecting" || item.status === "waiting_qr" || item.status === "reconnecting"
+      );
+      return transitioning ? 2_000 : 15_000;
+    }
+  });
 }
 
 export function useCapabilities() {

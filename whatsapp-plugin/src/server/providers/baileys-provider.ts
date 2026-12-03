@@ -30,7 +30,8 @@ import type { ChannelProvider, SendMediaCommand, SendMessageCommand } from "./ty
 const INBOUND_MEDIA_MAX_BYTES = 15 * 1024 * 1024;
 const RECENT_MEDIA_DOWNLOAD_WINDOW_MS = 7 * 86_400_000;
 const VERSION_CACHE_TTL_MS = 6 * 3_600_000;
-const VERSION_FETCH_TIMEOUT_MS = 10_000;
+const VERSION_FETCH_TIMEOUT_MS = 3_500;
+const LOGOUT_TIMEOUT_MS = 2_500;
 const FALLBACK_WA_VERSION: [number, number, number] = [2, 3000, 1056670190];
 const MAX_RECONNECT_ATTEMPTS = 10;
 
@@ -40,7 +41,8 @@ const DISCONNECT_STATUS = {
   timedOut: DisconnectReason.timedOut ?? 408,
   multideviceMismatch: DisconnectReason.multideviceMismatch ?? 411,
   connectionReplaced: DisconnectReason.connectionReplaced ?? 440,
-  badSession: DisconnectReason.badSession ?? 500
+  badSession: DisconnectReason.badSession ?? 500,
+  restartRequired: DisconnectReason.restartRequired ?? 515
 };
 
 function detachSocketListeners(socket: WASocket): void {
@@ -240,6 +242,10 @@ export class BaileysProvider implements ChannelProvider {
   private readonly retryAttempts = new Map<string, number>();
   private readonly retryTimers = new Map<string, NodeJS.Timeout>();
   private readonly logger = pino({ level: "silent" });
+  private readonly lifecycleLogger = pino({
+    name: "baileys-provider",
+    level: process.env.NODE_ENV === "test" ? "silent" : "info"
+  });
   private readonly proxyAgent?: HttpsProxyAgent<string>;
   private readonly fetchDispatcher?: ProxyAgent;
   private cachedVersion?: { version: [number, number, number]; expiresAt: number };
@@ -309,7 +315,7 @@ export class BaileysProvider implements ChannelProvider {
         version,
         logger: this.logger,
         browser: Browsers.macOS("Chrome"),
-        syncFullHistory: true,
+        syncFullHistory: false,
         markOnlineOnConnect: false,
         generateHighQualityLinkPreview: false,
         shouldIgnoreJid,
@@ -397,6 +403,15 @@ export class BaileysProvider implements ChannelProvider {
     }
   }
 
+  /** Preload the latest WhatsApp Web protocol version in the background so QR generation starts immediately. */
+  warmVersionCache(): void {
+    if (process.env.NODE_ENV === "test") return;
+    const requestOptions = this.fetchDispatcher
+      ? ({ dispatcher: this.fetchDispatcher } as RequestInit)
+      : undefined;
+    void this.resolveBaileysVersion(requestOptions).catch(() => undefined);
+  }
+
   private async resolveBaileysVersion(requestOptions?: RequestInit): Promise<[number, number, number]> {
     const isTest = process.env.NODE_ENV === "test";
     if (!isTest && this.cachedVersion && this.cachedVersion.expiresAt > Date.now()) {
@@ -415,6 +430,7 @@ export class BaileysProvider implements ChannelProvider {
           if (!isTest) {
             this.cachedVersion = { version: result.version, expiresAt: Date.now() + VERSION_CACHE_TTL_MS };
           }
+          this.lifecycleLogger.info({ source: "wa_web", version: result.version }, "resolved whatsapp web version");
           return result.version;
         }
       } catch (error) {
@@ -432,6 +448,7 @@ export class BaileysProvider implements ChannelProvider {
         if (!isTest) {
           this.cachedVersion = { version: result.version, expiresAt: Date.now() + VERSION_CACHE_TTL_MS };
         }
+        this.lifecycleLogger.info({ source: "baileys", version: result.version }, "resolved whatsapp web version");
         return result.version;
       }
     } catch (error) {
@@ -439,7 +456,9 @@ export class BaileysProvider implements ChannelProvider {
     }
 
     if (isTest && lastError !== undefined) throw lastError;
-    return this.cachedVersion?.version ?? FALLBACK_WA_VERSION;
+    const fallback = this.cachedVersion?.version ?? FALLBACK_WA_VERSION;
+    this.lifecycleLogger.warn({ source: "fallback", version: fallback }, "using fallback whatsapp web version");
+    return fallback;
   }
 
   async disconnect(accountId: string, logout: boolean): Promise<void> {
@@ -457,7 +476,7 @@ export class BaileysProvider implements ChannelProvider {
     if (socket) {
       detachSocketListeners(socket);
       try {
-        if (logout) await socket.logout();
+        if (logout) await this.withTimeout(socket.logout(), LOGOUT_TIMEOUT_MS, "Remote logout timed out");
         else socket.end(new Error("Disconnected by operator"));
       } catch (error) {
         logoutError = error instanceof Error ? error.message : "Remote logout failed";
@@ -705,6 +724,7 @@ export class BaileysProvider implements ChannelProvider {
       const waiting = await this.repository.updateAccountStatus(accountId, "waiting_qr", { qrDataUrl });
       if (this.isConnectionCancelled(accountId) || this.sockets.get(accountId) !== socket) return;
       this.realtime.publish("account.qr.updated", accountId, waiting);
+      this.lifecycleLogger.info({ accountId }, "baileys qr generated");
     }
     if (update.connection === "open") {
       this.retryAttempts.delete(accountId);
@@ -729,6 +749,7 @@ export class BaileysProvider implements ChannelProvider {
           });
           if (this.isConnectionCancelled(accountId)) return;
           this.realtime.publish("account.connection.changed", accountId, blocked);
+          this.lifecycleLogger.warn({ accountId, action: "phone_conflict" }, "baileys connection blocked");
           return;
         }
       }
@@ -736,6 +757,7 @@ export class BaileysProvider implements ChannelProvider {
       const connected = await this.repository.updateAccountStatus(accountId, "connected", { phone, qrDataUrl: null });
       if (this.isConnectionCancelled(accountId) || this.sockets.get(accountId) !== socket) return;
       this.realtime.publish("account.connection.changed", accountId, connected);
+      this.lifecycleLogger.info({ accountId, hasPhone: Boolean(phone) }, "baileys connected");
       return;
     }
     if (update.connection !== "close") return;
@@ -759,6 +781,7 @@ export class BaileysProvider implements ChannelProvider {
           : "WhatsApp logged out this linked device"
       });
       this.realtime.publish("account.connection.changed", accountId, loggedOut);
+      this.lifecycleLogger.warn({ accountId, statusCode, wasWaitingQr, action: "logged_out" }, "baileys connection closed");
       return;
     }
     if (statusCode === DISCONNECT_STATUS.connectionReplaced) {
@@ -767,6 +790,7 @@ export class BaileysProvider implements ChannelProvider {
         error: "此 WhatsApp 账号已在其他实例/设备接管（440），已停止自动重连以避免冲突"
       });
       this.realtime.publish("account.connection.changed", accountId, degraded);
+      this.lifecycleLogger.warn({ accountId, statusCode, wasWaitingQr, action: "connection_replaced" }, "baileys connection closed");
       return;
     }
     if (statusCode === DISCONNECT_STATUS.forbidden || statusCode === DISCONNECT_STATUS.multideviceMismatch) {
@@ -775,6 +799,7 @@ export class BaileysProvider implements ChannelProvider {
         error: `WhatsApp 拒绝了本次连接（${statusCode}），已停止自动重连，请检查账号状态后手动重连`
       });
       this.realtime.publish("account.connection.changed", accountId, degraded);
+      this.lifecycleLogger.warn({ accountId, statusCode, wasWaitingQr, action: "forbidden_or_mismatch" }, "baileys connection closed");
       return;
     }
     if (wasWaitingQr && statusCode === DISCONNECT_STATUS.timedOut) {
@@ -783,6 +808,24 @@ export class BaileysProvider implements ChannelProvider {
         error: "扫码登录已超时（408），请点击重新生成二维码"
       });
       this.realtime.publish("account.connection.changed", accountId, timedOut);
+      this.lifecycleLogger.warn({ accountId, statusCode, wasWaitingQr, action: "qr_timeout" }, "baileys connection closed");
+      return;
+    }
+    if (statusCode === DISCONNECT_STATUS.restartRequired) {
+      this.retryAttempts.delete(accountId);
+      const reconnecting = await this.repository.updateAccountStatus(accountId, "reconnecting", {
+        qrDataUrl: null,
+        error: wasWaitingQr ? "扫码已确认，正在建立安全连接…" : "WhatsApp 要求重启连接流（515），正在立即重连"
+      });
+      this.realtime.publish("account.connection.changed", accountId, reconnecting);
+      this.lifecycleLogger.info({ accountId, statusCode, wasWaitingQr, action: "immediate_restart_515" }, "baileys connection closed");
+      const timer = setTimeout(() => {
+        this.retryTimers.delete(accountId);
+        if (this.isConnectionCancelled(accountId)) return;
+        void this.connect(accountId).catch(() => this.scheduleReconnect(accountId));
+      }, 150);
+      timer.unref();
+      this.retryTimers.set(accountId, timer);
       return;
     }
 
@@ -793,6 +836,7 @@ export class BaileysProvider implements ChannelProvider {
         error: `连续重连失败已达 ${MAX_RECONNECT_ATTEMPTS} 次，已暂停自动重连，请检查网络或重新扫码`
       });
       this.realtime.publish("account.connection.changed", accountId, degraded);
+      this.lifecycleLogger.warn({ accountId, statusCode, wasWaitingQr, attempts, action: "max_attempts_degraded" }, "baileys connection closed");
       return;
     }
 
@@ -800,6 +844,7 @@ export class BaileysProvider implements ChannelProvider {
       error: `Connection closed${statusCode ? ` (${statusCode})` : ""}`
     });
     this.realtime.publish("account.connection.changed", accountId, reconnecting);
+    this.lifecycleLogger.warn({ accountId, statusCode, wasWaitingQr, attempt: attempts + 1, action: "schedule_reconnect" }, "baileys connection closed");
     this.scheduleReconnect(accountId);
   }
 

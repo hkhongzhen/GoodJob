@@ -23,7 +23,8 @@ vi.mock("@whiskeysockets/baileys", () => ({
     timedOut: 408,
     multideviceMismatch: 411,
     connectionReplaced: 440,
-    badSession: 500
+    badSession: 500,
+    restartRequired: 515
   },
   downloadMediaMessage: mocks.downloadMediaMessage,
   fetchLatestBaileysVersion: mocks.fetchLatestBaileysVersion,
@@ -588,5 +589,63 @@ describe("BaileysProvider lifecycle", () => {
     expect(mocks.fetchLatestBaileysVersion).toHaveBeenCalledTimes(1);
     expect(mocks.makeWASocket).toHaveBeenLastCalledWith(expect.objectContaining({ version: [2, 3000, 999] }));
     await provider.shutdown();
+  });
+
+  it("disables full history sync and immediately reconnects on 515 restartRequired without backoff", async () => {
+    const { provider, repository } = createProvider();
+    const socket1 = createSocket();
+    const socket2 = createSocket();
+    socket2.user = { id: "8613800138000:1@s.whatsapp.net" } as never;
+    Object.assign(repository, { findActiveAccountByPhone: vi.fn().mockResolvedValue(null) });
+    mocks.makeWASocket.mockReturnValueOnce(socket1).mockReturnValueOnce(socket2);
+
+    await provider.connect("account-1");
+    expect(mocks.makeWASocket).toHaveBeenCalledWith(expect.objectContaining({ syncFullHistory: false }));
+
+    socket1.emit("connection.update", { qr: "scan-me" });
+    socket1.emit("connection.update", {
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: 515 } } }
+    });
+
+    await vi.waitFor(() => expect(mocks.makeWASocket).toHaveBeenCalledTimes(2), { timeout: 1_500 });
+    expect((provider as unknown as { retryAttempts: Map<string, number> }).retryAttempts.size).toBe(0);
+
+    socket2.emit("connection.update", { connection: "open" });
+    await vi.waitFor(() =>
+      expect(repository.updateAccountStatus).toHaveBeenCalledWith(
+        "account-1",
+        "connected",
+        expect.objectContaining({ phone: "+8613800138000", qrDataUrl: null })
+      )
+    );
+    await provider.shutdown();
+  });
+
+  it("does not hang disconnect(logout=true) when remote socket.logout never settles", async () => {
+    vi.useFakeTimers();
+    try {
+      const { provider, repository } = createProvider();
+      const deleteSessionValue = vi.fn().mockResolvedValue(undefined);
+      Object.assign(repository, { deleteSessionValue });
+
+      const socket = createSocket();
+      socket.logout.mockReturnValue(new Promise(() => {}));
+      mocks.makeWASocket.mockReturnValueOnce(socket);
+
+      await provider.connect("account-1");
+      const disconnectTask = provider.disconnect("account-1", true);
+      await vi.advanceTimersByTimeAsync(2_600);
+      await disconnectTask;
+
+      expect(deleteSessionValue).toHaveBeenCalledWith("account-1");
+      expect(repository.updateAccountStatus).toHaveBeenCalledWith(
+        "account-1",
+        "logged_out",
+        expect.objectContaining({ error: expect.stringContaining("timed out") })
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
