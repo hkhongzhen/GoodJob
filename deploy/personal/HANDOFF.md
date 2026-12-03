@@ -8,7 +8,7 @@
 | 项目 | 状态 |
 |---|---|
 | 部署位置 | 新加坡 VPS，Docker compose 项目名 `goodjobcrm`，网关只监听 `127.0.0.1:4188`，前面由 Caddy 反代到 `https://goodjob.360sanit.com`（**未安装**宝塔面板，`baota-update.sh` 仅为占位） |
-| 线上版本 / 分支 | `gateway` / `backend` `3.4.0-c06844a-q20261202-072527`、`communication` `3.4.0-4b7a9c8-20261201-030736`；已合并同步至 `master`（本仓库 fork：`hkhongzhen/GoodJob`，上游 `huangguojia/GoodJob`） |
+| 线上版本 / 分支 | `gateway` / `backend` / `communication` `3.4.0-d1ee01c-20261202-083656`；已合并同步至 `master`（本仓库 fork：`hkhongzhen/GoodJob`，上游 `huangguojia/GoodJob`） |
 | 镜像模式 | `GOODJOB_IMAGE_MODE=local`（在服务器上构建；官方 registry 镜像不含本 fork 的代码）；VPS 内存 3.6GB，完整升级需带 `GOODJOB_ALLOW_LOW_MEMORY=true`；日常纯前/后端改动走 `deploy/personal/quick-deploy.sh`（约 30–60 秒） |
 | 时区 | 所有容器统一 `America/Los_Angeles`（mysql 与 Node 容器必须同一时区，否则 `expires_at > NOW()` 类判断错位） |
 | 数据库规模 | MySQL 8.4.6，262 张表 / 3913 列（含 `leads.whatsapp`、`leads.extra_emails_json`、`customers.extra_emails_json`、`app_settings`） |
@@ -126,6 +126,9 @@
    - 将 [index.html](frontend/index.html) 登录面板升级为标准 `<form id="loginForm" method="post" action="/api/auth/login" autocomplete="on">`，补全 `name="username"`、`name="password"`、`type="submit"`，原生支持浏览器密码保存与回车提交；彻底移除默认超管账号密码静默预填（[events.ts](frontend/src/modules/events.ts)）；
    - 新增密码可见性切换开关（`#loginPasswordToggle`）及仅记住上次登录账号（不存密码，兼容密码登录与 MFA 验证流程）；
    - 后端 [routes/auth.ts](backend/src/routes/auth.ts) 与 [auth.ts](backend/src/auth.ts) 接入 `normalizePhone`、`findLoginUser`（支持邮箱或手机号登录，零数据库 DDL 改动）以及 `INVALID_CREDENTIALS` / `TEAM_EXPIRED` 规范错误码（测试见 `backend/src/auth-login-test.ts`）。
+5. **Baileys 出码、515 重连与状态刷新提速优化**：
+   - `baileys-provider.ts` 对扫码确认后触发的 `515 (restartRequired)` 改为 150ms 无退避立即重连、版本号获取超时缩至 3.5s 并于 `communication` 启动时异步预热缓存（`warmVersionCache()`）、远端 `logout()` 加 2.5s 超时兜底防止卡死重新扫码；
+   - 关闭全量历史同步（`syncFullHistory: false`）减轻 384MB 容器内存压力，新增结构化生命周期日志便于排查断连 `statusCode`；前端 `useAccounts()` 在过渡态动态加速轮询至 2 秒（测试见 `whatsapp-plugin/tests/baileys-provider.test.ts`，已通过 `pack.sh` 完整打包升级线上验证）。
 
 ## 4. Baileys（非官方 WhatsApp 通道）
 

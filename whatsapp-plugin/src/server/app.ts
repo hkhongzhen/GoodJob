@@ -2068,6 +2068,7 @@ export async function createAppRuntime(config: AppConfig): Promise<AppRuntime> {
 
   const accounts = await repository.listAccounts();
   for (const account of accounts) realtime.registerAccountOwner(account.id, account.ownerUserId);
+  if (!officialOnly) baileys.warmVersionCache();
   const recoveredMetaWebhooks = await meta.recoverPendingWebhookEvents();
   if (recoveredMetaWebhooks.failed > 0) {
     logger.warn({ recoveredMetaWebhooks }, "some Meta webhook events remain failed after startup recovery");
