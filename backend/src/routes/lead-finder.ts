@@ -32,6 +32,7 @@ import { getTradeProvider } from "../trade-providers.js";
 import { ProviderContractError, type ProviderErrorCode, providerErrorFromUnknown, type ProviderRecord } from "../provider-contract.js";
 import { assertProviderBaseUrlAllowed } from "../provider-http-client.js";
 import { providerRequestFingerprint } from "../provider-request-logging.js";
+import { normalizeInternationalPhone } from "../phone-normalization.js";
 import { launchLeadFinder, launchLeadFinderSchema } from "../lead-finder-launch.js";
 import { createProviderExecutionContext, executeProviderHealth, executeProviderPreflight, executeProviderSearch, providerRequiresKey } from "../provider-runtime.js";
 import { contactChannelsFromText } from "../prospect-contact-enrichment.js";
@@ -69,17 +70,75 @@ const leadFinderSearchSchema = z.object({
   limit: z.number().min(1).max(30).default(10)
 });
 
+const FREE_EMAIL_DOMAINS = new Set([
+  "gmail.com", "yahoo.com", "hotmail.com", "outlook.com", "live.com", "icloud.com",
+  "qq.com", "163.com", "126.com", "sina.com", "sohu.com", "foxmail.com",
+  "protonmail.com", "aol.com", "yandex.ru", "mail.ru", "gmx.com", "me.com", "msn.com"
+]);
+
 function emailsFromText(value: string) {
   return [...new Set((value.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/giu) || [])
     .map((item) => item.toLocaleLowerCase("en-US")))];
 }
 
-function crmCandidateEmails(candidate: Pick<WebsiteOpportunity, "contactInfo" | "contact" | "description">) {
+function businessEmailDomains(emails: Iterable<string>): Set<string> {
+  const domains = new Set<string>();
+  for (const email of emails) {
+    const domain = String(email || "").trim().toLocaleLowerCase("en-US").split("@")[1] || "";
+    if (!domain || !domain.includes(".") || FREE_EMAIL_DOMAINS.has(domain)) continue;
+    domains.add(domain);
+  }
+  return domains;
+}
+
+function phoneKeysFromValues(values: Array<string | undefined | null>, country = ""): Set<string> {
+  const keys = new Set<string>();
+  for (const rawValue of values) {
+    const text = String(rawValue || "").trim();
+    if (!text) continue;
+    const matches = [text, ...(text.match(/\+?\d[\d\s().-]{6,18}\d/gu) || [])];
+    for (const candidate of matches) {
+      const normalized = normalizeInternationalPhone(candidate, country);
+      const digitSets = [
+        normalized.replace(/\D/gu, ""),
+        candidate.replace(/\D/gu, "").replace(/^0+/u, "")
+      ];
+      for (const digits of digitSets) {
+        if (digits.length < 8 || digits.length > 15) continue;
+        keys.add(digits);
+        if (digits.length >= 9) keys.add(digits.slice(-9));
+      }
+    }
+  }
+  return keys;
+}
+
+function setsIntersect(left: Set<string>, right: Set<string>): boolean {
+  for (const item of left) {
+    if (right.has(item)) return true;
+  }
+  return false;
+}
+
+function crmCandidateEmails(
+  candidate: Pick<WebsiteOpportunity, "contactInfo" | "contact" | "description" | "extractedContacts">
+) {
   return new Set(emailsFromText([
     candidate.contactInfo,
     candidate.contact,
-    candidate.description
+    candidate.description,
+    ...(candidate.extractedContacts || []).flatMap((item) => item.emails || [])
   ].filter(Boolean).join(" ")));
+}
+
+function crmCandidatePhones(
+  candidate: Pick<WebsiteOpportunity, "contactInfo" | "description" | "country" | "extractedContacts">
+) {
+  return phoneKeysFromValues([
+    candidate.contactInfo,
+    candidate.description,
+    ...(candidate.extractedContacts || []).flatMap((item) => [...(item.whatsapp || []), ...(item.phones || [])])
+  ], candidate.country || "");
 }
 
 function crmWebsiteDomains(values: string[]) {
@@ -88,19 +147,28 @@ function crmWebsiteDomains(values: string[]) {
     .filter((value) => value && value.includes(".")));
 }
 
+function companyNameAliases(name: string): string[] {
+  const variants = [
+    normalizeCrmCompanyName(name),
+    normalizeCrmCompanyName(String(name || "").replace(/\([^)]*\)|（[^）]*）/gu, " "))
+  ];
+  return [...new Set(variants.filter(Boolean))];
+}
+
 function sameKnownCompany(
   candidateName: string,
   candidateCountry: string,
   existingName: string,
   existingCountry: string
 ) {
-  const leftName = normalizeCrmCompanyName(candidateName);
-  const rightName = normalizeCrmCompanyName(existingName);
-  if (!leftName || !rightName || leftName !== rightName) return false;
+  const leftAliases = companyNameAliases(candidateName);
+  const rightAliases = new Set(companyNameAliases(existingName));
+  const matchedAlias = leftAliases.find((alias) => rightAliases.has(alias));
+  if (!matchedAlias) return false;
   const leftCountry = normalizeProviderCountry(candidateCountry);
   const rightCountry = normalizeProviderCountry(existingCountry);
   if (leftCountry && rightCountry) return leftCountry === rightCountry;
-  return leftName.length >= 8;
+  return matchedAlias.length >= 8;
 }
 
 function existingCrmCustomerMatch(
@@ -108,27 +176,41 @@ function existingCrmCustomerMatch(
   customer: Customer
 ) {
   if (candidate.teamId !== customer.teamId) return "";
-  const candidateDomains = crmWebsiteDomains([
-    candidate.website,
-    ...(candidate.sourceEvidence || []).flatMap((item) => [
-      item.officialWebsite,
-      item.sourceUrl
-    ])
-  ]);
-  const customerDomains = crmWebsiteDomains([
-    customer.website || ""
-  ]);
-  if ([...candidateDomains].some((domain) => customerDomains.has(domain))) {
-    return "官网域名已在客户库";
-  }
   const candidateEmails = crmCandidateEmails(candidate);
   const customerEmails = new Set(emailsFromText([
     customer.email || "",
     customer.contactRemark || "",
     customer.documentContact || ""
   ].join(" ")));
-  if ([...candidateEmails].some((email) => customerEmails.has(email))) {
+  const candidateDomains = new Set([
+    ...crmWebsiteDomains([
+      candidate.website,
+      ...(candidate.sourceEvidence || []).flatMap((item) => [
+        item.officialWebsite,
+        item.sourceUrl
+      ])
+    ]),
+    ...businessEmailDomains(candidateEmails)
+  ]);
+  const customerDomains = new Set([
+    ...crmWebsiteDomains([customer.website || ""]),
+    ...businessEmailDomains(customerEmails)
+  ]);
+  if (setsIntersect(candidateDomains, customerDomains)) {
+    return "官网/企业域名已在客户库";
+  }
+  if (setsIntersect(candidateEmails, customerEmails)) {
     return "联系邮箱已在客户库";
+  }
+  const candidatePhones = crmCandidatePhones(candidate);
+  const customerPhones = phoneKeysFromValues([
+    customer.whatsapp,
+    customer.phone,
+    customer.contactRemark,
+    customer.documentContact
+  ], customer.country || candidate.country || "");
+  if (setsIntersect(candidatePhones, customerPhones)) {
+    return "电话/WhatsApp 已在客户库";
   }
   const customerNames = [
     customer.company,
@@ -148,25 +230,41 @@ function existingCrmLeadMatch(
   lead: Lead
 ) {
   if (candidate.teamId !== lead.teamId || lead.deletedAt || lead.status === "invalid") return "";
-  const candidateDomains = crmWebsiteDomains([
-    candidate.website,
-    ...(candidate.sourceEvidence || []).flatMap((item) => [
-      item.officialWebsite,
-      item.sourceUrl
-    ])
-  ]);
-  const leadDomains = crmWebsiteDomains([lead.sourceUrl || ""]);
-  if ([...candidateDomains].some((domain) => leadDomains.has(domain))) {
-    return "官网域名已在线索库";
-  }
   const candidateEmails = crmCandidateEmails(candidate);
   const leadEmails = new Set(emailsFromText([
     lead.email,
+    ...(lead.extraEmails || []).map((item) => item.email || ""),
     lead.remark,
     lead.inquiryContent || ""
   ].join(" ")));
-  if ([...candidateEmails].some((email) => leadEmails.has(email))) {
+  const candidateDomains = new Set([
+    ...crmWebsiteDomains([
+      candidate.website,
+      ...(candidate.sourceEvidence || []).flatMap((item) => [
+        item.officialWebsite,
+        item.sourceUrl
+      ])
+    ]),
+    ...businessEmailDomains(candidateEmails)
+  ]);
+  const leadDomains = new Set([
+    ...crmWebsiteDomains([lead.sourceUrl || ""]),
+    ...businessEmailDomains(leadEmails)
+  ]);
+  if (setsIntersect(candidateDomains, leadDomains)) {
+    return "官网/企业域名已在线索库";
+  }
+  if (setsIntersect(candidateEmails, leadEmails)) {
     return "联系邮箱已在线索库";
+  }
+  const candidatePhones = crmCandidatePhones(candidate);
+  const leadPhones = phoneKeysFromValues([
+    lead.whatsapp,
+    lead.phone,
+    lead.remark
+  ], lead.country || candidate.country || "");
+  if (setsIntersect(candidatePhones, leadPhones)) {
+    return "电话/WhatsApp 已在线索库";
   }
   if (sameKnownCompany(candidate.company, candidate.country, lead.company, lead.country)) {
     return "公司名称与国家已在线索库";
@@ -174,7 +272,7 @@ function existingCrmLeadMatch(
   return "";
 }
 
-function filterExistingCrmOpportunities(
+export function filterExistingCrmOpportunities(
   opportunities: WebsiteOpportunity[],
   store: ReturnType<typeof getStore>,
   teamId: string
@@ -183,6 +281,45 @@ function filterExistingCrmOpportunities(
   const skipped: Array<{ company: string; reason: string }> = [];
   const customers = store.customers.filter((item) => item.teamId === teamId);
   const leads = store.leads.filter((item) => item.teamId === teamId);
+
+  const contactedEmails = new Set<string>();
+  const contactedDomains = new Set<string>();
+  const contactedPhones = new Set<string>();
+  const contactedCompanies: Array<{ company: string; country: string }> = [];
+
+  for (const log of store.outboundEmailLogs || []) {
+    if (log.teamId !== teamId || (log.dispatchStatus || "sent") !== "sent") continue;
+    for (const email of emailsFromText(log.to || "")) {
+      contactedEmails.add(email);
+    }
+  }
+  for (const tp of store.prospectTouchpoints || []) {
+    if (tp.teamId !== teamId) continue;
+    for (const email of emailsFromText(tp.contactValue || "")) {
+      contactedEmails.add(email);
+    }
+    if (tp.channel === "whatsapp" || tp.channel === "call") {
+      for (const phone of phoneKeysFromValues([tp.contactValue])) {
+        contactedPhones.add(phone);
+      }
+    }
+  }
+  for (const hist of store.websiteOpportunities || []) {
+    if (hist.teamId !== teamId) continue;
+    const isContactedHistory = hist.status === "synced" || Boolean(hist.leadId) || Boolean(hist.lastDevelopmentEmailAt);
+    if (!isContactedHistory) continue;
+    for (const email of crmCandidateEmails(hist)) contactedEmails.add(email);
+    if (hist.lastDevelopmentEmailTo) {
+      for (const email of emailsFromText(hist.lastDevelopmentEmailTo)) contactedEmails.add(email);
+    }
+    for (const domain of crmWebsiteDomains([hist.website || ""])) contactedDomains.add(domain);
+    for (const phone of crmCandidatePhones(hist)) contactedPhones.add(phone);
+    contactedCompanies.push({ company: hist.company, country: hist.country || "" });
+  }
+  for (const domain of businessEmailDomains(contactedEmails)) {
+    contactedDomains.add(domain);
+  }
+
   for (const opportunity of opportunities) {
     const customerReason = customers
       .map((customer) => existingCrmCustomerMatch(opportunity, customer))
@@ -196,6 +333,31 @@ function filterExistingCrmOpportunities(
       .find(Boolean);
     if (leadReason) {
       skipped.push({ company: opportunity.company, reason: leadReason });
+      continue;
+    }
+    const candEmails = crmCandidateEmails(opportunity);
+    if (setsIntersect(candEmails, contactedEmails)) {
+      skipped.push({ company: opportunity.company, reason: "邮箱历史已联系" });
+      continue;
+    }
+    const candDomains = new Set([
+      ...crmWebsiteDomains([
+        opportunity.website,
+        ...(opportunity.sourceEvidence || []).flatMap((item) => [item.officialWebsite, item.sourceUrl])
+      ]),
+      ...businessEmailDomains(candEmails)
+    ]);
+    if (setsIntersect(candDomains, contactedDomains)) {
+      skipped.push({ company: opportunity.company, reason: "企业域名历史已联系" });
+      continue;
+    }
+    const candPhones = crmCandidatePhones(opportunity);
+    if (setsIntersect(candPhones, contactedPhones)) {
+      skipped.push({ company: opportunity.company, reason: "电话/WhatsApp 历史已联系" });
+      continue;
+    }
+    if (contactedCompanies.some((hist) => sameKnownCompany(opportunity.company, opportunity.country, hist.company, hist.country))) {
+      skipped.push({ company: opportunity.company, reason: "历史候选已联系/已转线索" });
       continue;
     }
     filtered.push(opportunity);

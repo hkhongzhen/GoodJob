@@ -14,7 +14,8 @@ import { z } from "zod";
 import { canSeeOwner, canSeePersonalData, hasIamPermission, isPlatformIdentity, requireAuth } from "../auth.js";
 import { assertAiBaseUrlAllowed } from "../ai-http-security.js";
 import { buildTrackingUpdate, getTrackingProvider, isSyncable } from "../tracking-provider.js";
-import { callAiModel, callAiModelWithWebSearch } from "../ai-model-runtime.js";
+import { callAiModel, callAiModelWithWebSearch, callDedicatedTranslationModel, isDedicatedTranslationModel } from "../ai-model-runtime.js";
+import { isTranslationSlotConfig } from "../ai-model-selection.js";
 import { aiWebSearchPolicy } from "../ai-web-search-policy.js";
 import { type AiModelConfig, type LogEntry, type OcrJob, type Order, type Product, type SessionUser, type Shipment, type ShipmentItem, type TeamSystemSettings } from "../types.js";
 import { getStore } from "../store.js";
@@ -29,6 +30,7 @@ import {
   documentAssetUrlForLocalFile,
   getAiConfig,
   getAiConfigs,
+  getDedicatedTranslationAiConfig,
   teamSystemSettingsForTeam,
   uploadsDir
 } from "../server-core.js";
@@ -240,12 +242,14 @@ function publicAiConfig(config: AiModelConfig) {
     apiKey: config.apiKey ? `****${config.apiKey.slice(-4)}` : "",
     hasApiKey: Boolean(config.apiKey),
     enabled: config.enabled,
+    translationOnly: isDedicatedTranslationModel(config.model),
     temperature: config.temperature ?? 0.1,
     useLeadFinder: config.useLeadFinder ?? true,
     useWebsiteParse: config.useWebsiteParse ?? true,
     useScoring: config.useScoring ?? true,
     useEmailDraft: config.useEmailDraft ?? true,
     useExam: config.useExam ?? false,
+    useTranslation: isTranslationSlotConfig(config),
     lastTestAt: config.lastTestAt || "",
     lastTestStatus: config.lastTestStatus || "untested",
     lastTestMessage: config.lastTestMessage || "",
@@ -263,16 +267,24 @@ const writeAiConfig = createSerializedTaskQueue();
 
 function aiConfigListView(user: SessionUser) {
   const current = getAiConfig(user);
+  const translation = getDedicatedTranslationAiConfig(user);
   return {
     currentConfig: current ? publicAiConfig(current) : null,
-    configs: getAiConfigs(user).map((item) => publicAiConfig({ ...item, enabled: item.id === current?.id }))
+    translationConfig: translation ? publicAiConfig(translation) : null,
+    configs: getAiConfigs(user).map((item) => {
+      const enabled = isTranslationSlotConfig(item)
+        ? item.id === translation?.id
+        : item.id === current?.id;
+      return publicAiConfig({ ...item, enabled });
+    })
   };
 }
 
-function setCurrentAiConfig(user: SessionUser, id: string | null) {
+function setCurrentAiConfig(user: SessionUser, id: string | null, slot: "general" | "translation" = "general") {
   const store = getStore();
   store.aiModelConfigs = store.aiModelConfigs.map((item) => {
     if (item.ownerId !== user.id || item.teamId !== user.teamId) return item;
+    if (isTranslationSlotConfig(item) !== (slot === "translation")) return item;
     const enabled = item.id === id;
     return item.enabled === enabled ? item : { ...item, enabled };
   });
@@ -291,6 +303,33 @@ async function persistAiConfigChanges(change: () => void) {
 }
 
 async function testAiConfig(config: AiModelConfig) {
+  if (isDedicatedTranslationModel(config.model)) {
+    try {
+      const translated = await callDedicatedTranslationModel(
+        config,
+        "Hello, please send us your latest quotation.",
+        { sourceLang: "auto", targetLang: "Chinese" },
+        undefined,
+        25_000
+      );
+      return {
+        ok: true,
+        message: `专职翻译模型连接通过（示例译文：${translated.trim().slice(0, 60)}）；已与通用主模型分离，将优先用于 WhatsApp 实时翻译。`,
+        webSearchStatus: "unsupported" as const,
+        webSearchMessage: "专职翻译模型仅负责多语种翻译，不参与官网联网搜客（无需通过此项）。",
+        webSearchCitationCount: 0
+      };
+    } catch (error) {
+      const failure = providerErrorFromUnknown(error, "search");
+      return {
+        ok: false,
+        message: `专职翻译模型连接失败：${failure.publicMessage}`,
+        webSearchStatus: "unsupported" as const,
+        webSearchMessage: "专职翻译模型仅负责多语种翻译，不参与官网联网搜客。",
+        webSearchCitationCount: 0
+      };
+    }
+  }
   let ordinaryMessage = "";
   try {
     const content = await callAiModel(config, "只返回 JSON：{\"ok\":true}", 1200);
@@ -652,7 +691,8 @@ export function registerToolsRoutes(app: Express) {
       useWebsiteParse: z.boolean().default(true),
       useScoring: z.boolean().default(true),
       useEmailDraft: z.boolean().default(true),
-      useExam: z.boolean().default(false)
+      useExam: z.boolean().default(false),
+      useTranslation: z.boolean().default(false)
     });
     const body = schema.parse(req.body);
     let baseUrl = "";
@@ -670,9 +710,13 @@ export function registerToolsRoutes(app: Express) {
         res.status(404).json({ message: "配置不存在或无权修改" });
         return;
       }
-      const current = getAiConfig(user);
-      const enabled = body.enabled ?? Boolean(existing && existing.id === current?.id);
+      const useTranslation = isDedicatedTranslationModel(body.model) ? true : body.useTranslation;
+      const slot = useTranslation ? "translation" : "general";
+      const currentInSlot = slot === "translation" ? getDedicatedTranslationAiConfig(user) : getAiConfig(user);
       const apiKey = body.apiKey && !body.apiKey.includes("****") ? body.apiKey : existing?.apiKey || "";
+      const switchedToTranslation = slot === "translation" && (!existing || !isTranslationSlotConfig(existing));
+      const autoEnableTranslation = switchedToTranslation && !currentInSlot && Boolean(apiKey);
+      const enabled = body.enabled ?? (autoEnableTranslation ? true : Boolean(existing && existing.id === currentInSlot?.id));
       if (enabled && !apiKey) {
         res.status(400).json({ message: "启用配置前必须填写 API Key" });
         return;
@@ -687,6 +731,7 @@ export function registerToolsRoutes(app: Express) {
       const webSearchUnchanged = connectionUnchanged && existing.useLeadFinder === body.useLeadFinder;
       const config: AiModelConfig = {
         ...body,
+        useTranslation,
         enabled,
         id: existing?.id || `ai_${randomUUID()}`,
         baseUrl,
@@ -705,8 +750,8 @@ export function registerToolsRoutes(app: Express) {
       await persistAiConfigChanges(() => {
         if (existing) store.aiModelConfigs = store.aiModelConfigs.map((item) => item === existing ? config : item);
         else store.aiModelConfigs = [config, ...store.aiModelConfigs];
-        const currentId = enabled ? config.id : current?.id !== config.id ? current?.id : undefined;
-        setCurrentAiConfig(user, currentId || null);
+        const nextSlotId = enabled ? config.id : currentInSlot?.id !== config.id ? currentInSlot?.id : undefined;
+        setCurrentAiConfig(user, nextSlotId || null, slot);
       });
       res.json({ config: publicAiConfig(config), ...aiConfigListView(user) });
     });
@@ -725,9 +770,10 @@ export function registerToolsRoutes(app: Express) {
         res.status(400).json({ message: "请先填写并保存 API Key" });
         return;
       }
-      const current = getAiConfig(user);
-      const nextId = enabled ? config.id : current?.id !== config.id ? current?.id : undefined;
-      await persistAiConfigChanges(() => setCurrentAiConfig(user, nextId || null));
+      const slot = isTranslationSlotConfig(config) ? "translation" : "general";
+      const currentInSlot = slot === "translation" ? getDedicatedTranslationAiConfig(user) : getAiConfig(user);
+      const nextId = enabled ? config.id : currentInSlot?.id !== config.id ? currentInSlot?.id : undefined;
+      await persistAiConfigChanges(() => setCurrentAiConfig(user, nextId || null, slot));
       res.json({ config: publicAiConfig({ ...config, enabled: config.id === nextId }), ...aiConfigListView(user) });
     });
   }));
@@ -741,10 +787,11 @@ export function registerToolsRoutes(app: Express) {
         res.status(404).json({ message: "配置不存在或无权删除" });
         return;
       }
-      const current = getAiConfig(user);
+      const slot = isTranslationSlotConfig(config) ? "translation" : "general";
+      const currentInSlot = slot === "translation" ? getDedicatedTranslationAiConfig(user) : getAiConfig(user);
       await persistAiConfigChanges(() => {
         store.aiModelConfigs = store.aiModelConfigs.filter((item) => item !== config);
-        setCurrentAiConfig(user, current?.id !== config.id ? current?.id || null : null);
+        setCurrentAiConfig(user, currentInSlot?.id !== config.id ? currentInSlot?.id || null : null, slot);
       });
       const { currentConfig, configs } = aiConfigListView(user);
       res.json({ config: currentConfig, configs });

@@ -52,6 +52,165 @@ function reasoningModelWithoutTemperature(model: string) {
   return /^(?:o1|o3|o4|gpt-5)(?:$|[-_.])/iu.test(model.trim());
 }
 
+/**
+ * 识别只支持单条 user 消息 + translation_options 的专职翻译模型（如千问 qwen-mt-lite / qwen-mt-plus / qwen3-mt）。
+ */
+export function isDedicatedTranslationModel(model?: string): boolean {
+  return /^qwen(?:\d+)?-mt(?:[-_]|$)/iu.test(String(model || "").trim());
+}
+
+const QWEN_MT_LANG_MAP: Record<string, string> = {
+  zh: "Chinese",
+  "zh-cn": "Chinese",
+  "zh-hans": "Chinese",
+  chinese: "Chinese",
+  中文: "Chinese",
+  简体中文: "Chinese",
+  "zh-tw": "Traditional Chinese",
+  "zh-hk": "Traditional Chinese",
+  "zh-hant": "Traditional Chinese",
+  "traditional chinese": "Traditional Chinese",
+  en: "English",
+  "en-us": "English",
+  "en-gb": "English",
+  english: "English",
+  es: "Spanish",
+  spanish: "Spanish",
+  ar: "Arabic",
+  arabic: "Arabic",
+  fr: "French",
+  french: "French",
+  de: "German",
+  german: "German",
+  pt: "Portuguese",
+  "pt-br": "Portuguese",
+  portuguese: "Portuguese",
+  ru: "Russian",
+  russian: "Russian",
+  ja: "Japanese",
+  jp: "Japanese",
+  japanese: "Japanese",
+  ko: "Korean",
+  kr: "Korean",
+  korean: "Korean",
+  it: "Italian",
+  italian: "Italian",
+  nl: "Dutch",
+  dutch: "Dutch",
+  tr: "Turkish",
+  turkish: "Turkish",
+  vi: "Vietnamese",
+  vietnamese: "Vietnamese",
+  th: "Thai",
+  thai: "Thai",
+  id: "Indonesian",
+  indonesian: "Indonesian",
+  hi: "Hindi",
+  hindi: "Hindi",
+  pl: "Polish",
+  polish: "Polish"
+};
+
+function resolveQwenMtTargetLang(lang?: string): string {
+  const raw = String(lang || "").trim();
+  if (!raw || raw.toLowerCase() === "auto") return "English";
+  return QWEN_MT_LANG_MAP[raw.toLowerCase()] || raw;
+}
+
+function resolveQwenMtSourceLang(lang?: string): string {
+  const raw = String(lang || "").trim();
+  if (!raw || raw.toLowerCase() === "auto") return "auto";
+  return QWEN_MT_LANG_MAP[raw.toLowerCase()] || raw;
+}
+
+type CompatibleContentPart = { text?: string; value?: string; content?: unknown };
+type CompatibleToolCall = { function?: { arguments?: string } };
+type CompatibleMessage = {
+  content?: string | CompatibleContentPart[] | CompatibleContentPart;
+  reasoning_content?: string | CompatibleContentPart[];
+  reasoning?: string | CompatibleContentPart[];
+  analysis?: string | CompatibleContentPart[];
+  tool_calls?: CompatibleToolCall[];
+  refusal?: string;
+};
+type CompatibleCompletion = {
+  choices?: Array<{
+    message?: CompatibleMessage;
+    delta?: CompatibleMessage;
+    text?: string;
+    finish_reason?: string;
+  }>;
+  output_text?: string;
+  response?: string | CompatibleContentPart[] | CompatibleContentPart;
+};
+
+function extractCompatibleContentText(value: unknown): string {
+  if (Array.isArray(value)) return value.map((item) => extractCompatibleContentText(item)).filter(Boolean).join("\n");
+  if (typeof value === "string") return value;
+  if (!value || typeof value !== "object") return "";
+  const item = value as Record<string, unknown>;
+  return extractCompatibleContentText(item.text)
+    || extractCompatibleContentText(item.value)
+    || extractCompatibleContentText(item.content);
+}
+
+/**
+ * 调用专职翻译模型（DashScope qwen-mt-*）：仅发送单条 user 原文 + translation_options，
+ * 不允许 system/assistant 角色，也不附带 temperature 等通用对话参数。
+ */
+export async function callDedicatedTranslationModel(
+  config: AiModelConfig,
+  text: string,
+  options: { sourceLang?: string; targetLang: string },
+  fetcher?: (url: string, init?: RequestInit) => Promise<globalThis.Response>,
+  timeoutMs = 30_000
+): Promise<string> {
+  const endpointBase = config.baseUrl.replace(/\/+$/, "");
+  const secureClient = fetcher ? null : createAiHttpClient(endpointBase);
+  const request = fetcher
+    || ((url: string, init?: RequestInit) => secureClient!.fetch(url, init));
+  const endpoint = modelEndpoint(endpointBase, "/chat/completions");
+  const controller = new AbortController();
+  const effectiveTimeoutMs = Math.max(1_000, Math.min(AI_MODEL_TIMEOUT_MS, timeoutMs));
+  const timeout = setTimeout(() => controller.abort(), effectiveTimeoutMs);
+  try {
+    const response = await request(endpoint, {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        authorization: `Bearer ${config.apiKey}`,
+        "content-type": "application/json"
+      },
+      body: JSON.stringify({
+        model: config.model,
+        messages: [{ role: "user", content: text.trim().slice(0, 4000) }],
+        translation_options: {
+          source_lang: resolveQwenMtSourceLang(options.sourceLang),
+          target_lang: resolveQwenMtTargetLang(options.targetLang)
+        }
+      })
+    });
+    const data = await readAiJson<CompatibleCompletion>(response);
+    const choice = data.choices?.[0];
+    const raw = (
+      extractCompatibleContentText(choice?.message?.content)
+      || extractCompatibleContentText(choice?.delta?.content)
+      || extractCompatibleContentText(choice?.text)
+      || extractCompatibleContentText(data.output_text)
+      || extractCompatibleContentText(data.response)
+    ).trim();
+    const cleaned = raw.replace(/^"(.*)"$/su, "$1").trim();
+    if (!cleaned) {
+      throw aiResponseInvalid("专职翻译模型返回为空，请检查模型名称与 API Key");
+    }
+    return cleaned;
+  } catch (error) {
+    throw withFriendlyAiTimeout(error, effectiveTimeoutMs);
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 function compatibilityRetryReason(error: unknown) {
   if (!(error instanceof Error)
     || !("httpStatus" in error)
@@ -185,48 +344,21 @@ export async function callAiModel(
       + "不得声称访问过企业网页。"
       + "输出必须可被 JSON.parse 解析。";
     const endpoint = modelEndpoint(endpointBase, "/chat/completions");
-    type CompatibleContentPart = { text?: string; value?: string; content?: unknown };
-    type CompatibleToolCall = { function?: { arguments?: string } };
-    type CompatibleMessage = {
-      content?: string | CompatibleContentPart[] | CompatibleContentPart;
-      reasoning_content?: string | CompatibleContentPart[];
-      reasoning?: string | CompatibleContentPart[];
-      analysis?: string | CompatibleContentPart[];
-      tool_calls?: CompatibleToolCall[];
-      refusal?: string;
-    };
-    type CompatibleCompletion = {
-      choices?: Array<{
-        message?: CompatibleMessage;
-        delta?: CompatibleMessage;
-        text?: string;
-        finish_reason?: string;
-      }>;
-      output_text?: string;
-      response?: string | CompatibleContentPart[] | CompatibleContentPart;
-    };
-    const contentText = (value: unknown): string => {
-      if (Array.isArray(value)) return value.map((item) => contentText(item)).filter(Boolean).join("\n");
-      if (typeof value === "string") return value;
-      if (!value || typeof value !== "object") return "";
-      const item = value as Record<string, unknown>;
-      return contentText(item.text) || contentText(item.value) || contentText(item.content);
-    };
     const completionText = (data: CompatibleCompletion) => {
       const choice = data.choices?.[0];
-      const primary = contentText(choice?.message?.content)
-        || contentText(choice?.delta?.content)
-        || contentText(choice?.text)
-        || contentText(data.output_text)
-        || contentText(data.response)
-        || contentText(choice?.message?.tool_calls?.[0]?.function?.arguments);
+      const primary = extractCompatibleContentText(choice?.message?.content)
+        || extractCompatibleContentText(choice?.delta?.content)
+        || extractCompatibleContentText(choice?.text)
+        || extractCompatibleContentText(data.output_text)
+        || extractCompatibleContentText(data.response)
+        || extractCompatibleContentText(choice?.message?.tool_calls?.[0]?.function?.arguments);
       if (primary.trim()) return primary;
-      const reasoning = contentText(choice?.message?.reasoning_content)
-        || contentText(choice?.message?.reasoning)
-        || contentText(choice?.message?.analysis)
-        || contentText(choice?.delta?.reasoning_content)
-        || contentText(choice?.delta?.reasoning)
-        || contentText(choice?.delta?.analysis);
+      const reasoning = extractCompatibleContentText(choice?.message?.reasoning_content)
+        || extractCompatibleContentText(choice?.message?.reasoning)
+        || extractCompatibleContentText(choice?.message?.analysis)
+        || extractCompatibleContentText(choice?.delta?.reasoning_content)
+        || extractCompatibleContentText(choice?.delta?.reasoning)
+        || extractCompatibleContentText(choice?.delta?.analysis);
       return reasoning.includes("{") && reasoning.includes("}") ? reasoning : "";
     };
     const requestCompletion = async (compatibilityMode: boolean, repairMode = false) => {

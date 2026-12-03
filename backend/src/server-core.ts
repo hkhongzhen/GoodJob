@@ -1,4 +1,9 @@
-import { currentAiModelConfig, listAiModelConfigs } from "./ai-model-selection.js";
+import {
+  currentAiModelConfig,
+  dedicatedTranslationAiModelConfig,
+  listAiModelConfigs,
+  translationAiModelConfig
+} from "./ai-model-selection.js";
 import { formatPhoneForStorage, normalizeInternationalPhone } from "./phone-normalization.js";
 /**
  * GoodJob CRM API 共享内核：应用实例、全局中间件与权限闸、跨模块共享的辅助函数与运行时状态。
@@ -317,12 +322,11 @@ const allowedOrigins = new Set((process.env.CORS_ORIGINS || "")
   .filter(Boolean));
 function originAllowed(origin?: string) {
   if (!origin || allowedOrigins.has(origin)) return true;
+  // 浏览器扩展（MV3 service worker 的 fetch 固定带 chrome-extension://<32位id>）属于本机安装的扩展来源，
+  // 普通网页无法伪造该 Origin，且所有业务接口仍强制校验 Bearer JWT 或 Cookie+CSRF；id 只可能是 a-p 的小写字母。
+  if (/^chrome-extension:\/\/[a-p]{32}$/.test(origin)) return true;
   if (process.env.NODE_ENV === "production") return false;
-  // 本机工具来源：网页页面走 http://127.0.0.1|localhost:<port>；
-  // 浏览器扩展（MV3 service worker 的 fetch 固定带 chrome-extension://<32位id>）同属本机工具，
-  // 不放行的话扩展侧「登录 CRM」会被 403「不允许的请求来源」卡死。id 只可能是 a-p 的小写字母。
-  return /^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(origin)
-    || /^chrome-extension:\/\/[a-p]{32}$/.test(origin);
+  return /^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(origin);
 }
 app.use(helmet({
   contentSecurityPolicy: false,
@@ -1701,6 +1705,58 @@ function collectCandidateEmailList(store: ReturnType<typeof getStore>, candidate
   return ordered;
 }
 
+function collectCandidatePhones(
+  candidate: WebsiteOpportunity,
+  researchContacts: Array<{ type?: string; value?: string }> = []
+) {
+  const whatsapps: string[] = [];
+  const phones: string[] = [];
+  const seenWa = new Set<string>();
+  const seenPhone = new Set<string>();
+  const norm = (raw: string) => {
+    const cleaned = String(raw || "").trim();
+    if (!cleaned || /@/.test(cleaned)) return "";
+    const formatted = normalizeInternationalPhone(cleaned, candidate.country || "");
+    if (formatted) return formatted;
+    const digits = cleaned.replace(/\D/gu, "");
+    return digits.length >= 7 && digits.length <= 15 ? cleaned : "";
+  };
+  const pushWa = (raw?: string) => {
+    const value = raw ? norm(raw) : "";
+    const digits = value.replace(/\D/gu, "");
+    if (!digits || seenWa.has(digits)) return;
+    seenWa.add(digits);
+    whatsapps.push(value);
+  };
+  const pushPhone = (raw?: string) => {
+    const value = raw ? norm(raw) : "";
+    const digits = value.replace(/\D/gu, "");
+    if (!digits || seenPhone.has(digits)) return;
+    seenPhone.add(digits);
+    phones.push(value);
+  };
+
+  for (const contact of candidate.extractedContacts || []) {
+    for (const wa of contact.whatsapp || []) pushWa(wa);
+    for (const phone of contact.phones || []) pushPhone(phone);
+  }
+  for (const item of researchContacts) {
+    if (!item?.value) continue;
+    if (item.type === "whatsapp") pushWa(item.value);
+    else if (item.type === "phone") pushPhone(item.value);
+  }
+  if (candidate.contactInfo) {
+    for (const match of candidate.contactInfo.match(/\+?\d[\d\s().-]{6,18}\d/gu) || []) {
+      pushPhone(match);
+    }
+  }
+  return {
+    whatsapp: whatsapps[0] || "",
+    phone: phones[0] || whatsapps[0] || "",
+    allPhoneDigits: new Set([...whatsapps, ...phones].map((item) => item.replace(/\D/gu, "")).filter((d) => d.length >= 7))
+  };
+}
+
 /**
  * 候选转为正式线索后的统一资产继承（手动转 / 批次自动转 / 自动流自动转共用一套）：
  * 1. 邮箱无损迁移：优先采用实际发过信的邮箱为主邮箱，其余公开邮箱补进 extraEmails；
@@ -1823,10 +1879,24 @@ export async function hydrateConvertedLeadFromCandidate(
       .catch(() => undefined);
   }
 
+  // 补齐 WhatsApp / 电话（优先采用 extractedContacts 与背调联系渠道中的电话/WhatsApp）
+  let researchContacts: Array<{ type?: string; value?: string }> = [];
+  try {
+    const records = await getBackgroundResearchRepository()?.list(candidate.teamId, "prospect", candidate.id, 1);
+    const payloadJson = records?.[0]?.payloadJson;
+    if (payloadJson) {
+      const parsed = JSON.parse(payloadJson) as { contacts?: Array<{ type?: string; value?: string }> };
+      if (Array.isArray(parsed.contacts)) researchContacts = parsed.contacts;
+    }
+  } catch { /* ignore */ }
+  const { whatsapp: foundWa, phone: foundPhone } = collectCandidatePhones(candidate, researchContacts);
+  if (!lead.whatsapp && foundWa) lead.whatsapp = foundWa;
+  if (!lead.phone && foundPhone) lead.phone = foundPhone;
+
   return { migratedEmails, migratedActivities, contacted };
 }
 
-/** 批次/自动流发送成功的候选自动转线索（幂等，若同邮箱/同来源线索已存在则直接复用并同步最新状态与历史） */
+/** 批次/自动流发送成功的候选自动转线索（幂等，若同邮箱/同来源/同官网/同电话线索已存在则直接复用并同步最新状态与历史） */
 export async function convertBatchCandidateToLead(
   store: ReturnType<typeof getStore>,
   owner: ReturnType<typeof getStore>["users"][number],
@@ -1844,7 +1914,9 @@ export async function convertBatchCandidateToLead(
   const convertedAt = new Date().toISOString();
   const candidateEmails = collectCandidateEmailList(store, candidate);
   const candidateEmail = candidateEmails[0] || "";
-  // 若同团队下已存在相同邮箱的活跃线索，直接关联复用而不是新建重复线索
+  const candidateDomain = websiteDomainKey(candidate.website || "");
+  const candidatePhoneInfo = collectCandidatePhones(candidate);
+  // 若同团队下已存在相同邮箱/官网域名/电话WhatsApp的活跃线索，直接关联复用而不是新建重复线索
   const existingByEmail = candidateEmail
     ? store.leads.find((item) =>
         !item.deletedAt
@@ -1855,10 +1927,18 @@ export async function convertBatchCandidateToLead(
         )
       )
     : undefined;
+  const existingMatchedLead = existingByEmail || store.leads.find((item) => {
+    if (item.deletedAt || item.status === "invalid" || item.teamId !== candidate.teamId) return false;
+    if (candidateDomain && websiteDomainKey(item.sourceUrl || "") === candidateDomain) return true;
+    const itemPhones = [item.whatsapp, item.phone]
+      .map((val) => normalizeInternationalPhone(val || "", item.country || candidate.country || "").replace(/\D/gu, "") || String(val || "").replace(/\D/gu, ""))
+      .filter((d) => d.length >= 7);
+    return itemPhones.some((d) => candidatePhoneInfo.allPhoneDigits.has(d));
+  });
 
   let lead: ReturnType<typeof getStore>["leads"][number];
-  if (existingByEmail) {
-    lead = existingByEmail;
+  if (existingMatchedLead) {
+    lead = existingMatchedLead;
   } else {
     const hasSentEmail = Boolean(candidate.lastDevelopmentEmailAt);
     const conversion = createLeadFromSource({
@@ -1869,7 +1949,8 @@ export async function convertBatchCandidateToLead(
       contact: candidate.contact,
       country: candidate.country,
       email: candidateEmail,
-      phone: "",
+      phone: candidatePhoneInfo.phone,
+      whatsapp: candidatePhoneInfo.whatsapp,
       wechat: "",
       source: "智能获客人工确认",
       intent: "中",
@@ -8032,6 +8113,14 @@ export function configSupportsUseCase(config: AiModelConfig, useCase?: AiUseCase
 export function getAiConfig(user: SessionUser, useCase?: AiUseCase) {
   const current = currentAiModelConfig(getStore(), user.id, user.teamId);
   return current && configSupportsUseCase(current, useCase) ? current : null;
+}
+
+export function getDedicatedTranslationAiConfig(user: SessionUser) {
+  return dedicatedTranslationAiModelConfig(getStore(), user.id, user.teamId) || null;
+}
+
+export function getTranslationAiConfig(user: SessionUser) {
+  return translationAiModelConfig(getStore(), user.id, user.teamId) || null;
 }
 
 export function websiteContactAiExtractor(user: SessionUser): WebsiteContactAiExtractor | undefined {

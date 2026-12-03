@@ -511,7 +511,7 @@ export function applyAgentUiAction(step: AgentStep) {
   }
   if (action.type === "open_communication" && action.customerId) {
     const customer = state.customers.find((item) => item.id === action.customerId);
-    if (customer) void openWhatsAppForContact({ phone: customerContactDetails(customer).whatsapp, displayName: customer.contact || customer.company });
+    if (customer) void openWhatsAppForContact({ phone: customerContactDetails(customer).whatsapp, displayName: customer.contact || customer.company, country: customer.country || "" });
     return;
   }
   if (action.type === "open_research" && action.entityType && action.entityId && step.result?.research) {

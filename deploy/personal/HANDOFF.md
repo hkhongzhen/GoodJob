@@ -8,12 +8,12 @@
 | 项目 | 状态 |
 |---|---|
 | 部署位置 | 新加坡 VPS，Docker compose 项目名 `goodjobcrm`，网关只监听 `127.0.0.1:4188`，前面由 Caddy 反代到 `https://goodjob.360sanit.com`（**未安装**宝塔面板，`baota-update.sh` 仅为占位） |
-| 线上版本 / 分支 | `gateway` / `backend` / `communication` `3.4.0-d1ee01c-20261202-083656`；已合并同步至 `master`（本仓库 fork：`hkhongzhen/GoodJob`，上游 `huangguojia/GoodJob`） |
+| 线上版本 / 分支 | `gateway` / `backend` 热更版 `3.4.0-6200165-q20261202-204710`，`communication` `3.4.0-d1ee01c-20261202-083656`；已合并同步至 `master`（本仓库 fork：`hkhongzhen/GoodJob`，上游 `huangguojia/GoodJob`） |
 | 镜像模式 | `GOODJOB_IMAGE_MODE=local`（在服务器上构建；官方 registry 镜像不含本 fork 的代码）；VPS 内存 3.6GB，完整升级需带 `GOODJOB_ALLOW_LOW_MEMORY=true`；日常纯前/后端改动走 `deploy/personal/quick-deploy.sh`（约 30–60 秒） |
 | 时区 | 所有容器统一 `America/Los_Angeles`（mysql 与 Node 容器必须同一时区，否则 `expires_at > NOW()` 类判断错位） |
-| 数据库规模 | MySQL 8.4.6，262 张表 / 3913 列（含 `leads.whatsapp`、`leads.extra_emails_json`、`customers.extra_emails_json`、`app_settings`） |
+| 数据库规模 | MySQL 8.4.6，262 张表 / 3914 列（含 `leads.whatsapp`、`leads.extra_emails_json`、`customers.extra_emails_json`、`ai_model_configs.use_translation`、`app_settings`） |
 | Runner（双端并发） | ① **新加坡 VPS · Codex CLI**（systemd `goodjob-vps-codex-runner.service`，`arlo` 用户，`/home/arlo/.local/bin/codex` `0.171.0`，模型 `gpt-6.2-sol`，并发 `2`，已开 `GOODJOB_CODEX_WEB_SEARCH=live` + **无头 Chromium 152 + Playwright MCP `goodjob_browser`** `127.0.0.1:8931/mcp` / CDP `8933` + Ubuntu 24.04 AppArmor 配置 `/etc/apparmor.d/goodjob-playwright-chrome`，直连 `127.0.0.1:4188`）<br>② **Mac 本机 Runner**（`com.goodjob.local-runner.prod` LaunchAgent，指向本仓库 `goodjob-runner/dist/cli.js`，WorkBuddy CLI `2.185.0`，并发 `2`） |
-| WhatsApp | 已允许 Baileys（非官方通道）并修复 405 握手/二维码问题，已验证扫码登录与线索/客户联通 |
+| WhatsApp | 除站内 Baileys 通道外，已新增官方 WhatsApp Web Chrome 插件（`whatsapp-chrome-extension/` v1.0.3），支持从线索/客户直接唤起并复用 `web.whatsapp.com` 单页签、AI 破冰预填及来信自动/手动翻译 |
 
 ## 2. 目录与命令（在服务器上）
 
@@ -129,6 +129,18 @@
 5. **Baileys 出码、515 重连与状态刷新提速优化**：
    - `baileys-provider.ts` 对扫码确认后触发的 `515 (restartRequired)` 改为 150ms 无退避立即重连、版本号获取超时缩至 3.5s 并于 `communication` 启动时异步预热缓存（`warmVersionCache()`）、远端 `logout()` 加 2.5s 超时兜底防止卡死重新扫码；
    - 关闭全量历史同步（`syncFullHistory: false`）减轻 384MB 容器内存压力，新增结构化生命周期日志便于排查断连 `statusCode`；前端 `useAccounts()` 在过渡态动态加速轮询至 2 秒（测试见 `whatsapp-plugin/tests/baileys-provider.test.ts`，已通过 `pack.sh` 完整打包升级线上验证）。
+6. **官方 WhatsApp Web Chrome 插件（`whatsapp-chrome-extension/` v1.0.3）与直接唤起**：
+   - 后端 [server-core.ts](backend/src/server-core.ts) 在生产环境放行 `chrome-extension://[a-p]{32}` CORS 请求来源，打通扩展侧栏与 CRM API 鉴权及翻译/破冰调用；
+   - 清理线索管理 WhatsApp 冗余中间弹窗（`openLeadWhatsAppModal`）及即刻沟通预填死代码，点击「WhatsApp」直接通过 CRM Bridge 复用单个 `web.whatsapp.com` 页签（新增 `scripting` 权限重注入与 `2500ms` Ack 超时兜底）；
+   - 修复 WhatsApp Web Lexical 编辑器下 AI 破冰话术重复插入两次的问题（异步清空 + 单次 `ClipboardEvent("paste")` + `icebreakerInFlight` 并发锁），并完善客户来信 DOM 识别、深色模式 / RTL 适配与手动/自动翻译（`译为中文` / `重译` / `译本页`）。
+7. **专职翻译模型双槽位（`qwen-mt-*` + `use_translation`）**：
+   - AI 配置页新增「专职翻译」勾选与 `通义千问 · 专职翻译 (qwen-mt-lite)` 预设，[ai-model-runtime.ts](backend/src/ai-model-runtime.ts) 与 [ai-model-selection.ts](backend/src/ai-model-selection.ts) 实现通用主模型与专职翻译模型双槽位并行生效，针对 `qwen-mt-*` 走单 `user` 消息 + `translation_options` 协议；
+   - MySQL `ai_model_configs` 新增 `use_translation` 列（线上已同步）；移除 `whatsapp-plugin` 冗余的「AI 翻译」页签，统一由 `/api/whatsapp/internal/ai-config` 读取 CRM 专职翻译配置（测试见 `backend/src/whatsapp-translate-test.ts`）。
+8. **自动获客流严格去重 +「WhatsApp 线索流」模式**：
+   - 强化 `filterExistingCrmOpportunities`（[lead-finder.ts](backend/src/routes/lead-finder.ts)）：按规范化电话/WhatsApp 号码及 9 位尾号、客户/线索 `extraEmails` 与业务域名、中英括号公司别名、`outboundEmailLogs`、`prospectTouchpoints` 及历史已同步/联系候选执行跨实体去重；
+   - 新增 `POST /api/auto-flow/convert-leads`（[outreach.ts](backend/src/routes/outreach.ts)）与「开发方式」选择（`邮件开发流` vs `WhatsApp 线索流`，[auto-flow.ts](frontend/src/modules/auto-flow.ts)）：WhatsApp 模式下放宽邮箱淘汰门禁，背调完成后直接转入「线索管理」并自动从背调与官网探测联系人提取/保留 `whatsapp` 与电话字段，跳过第 3–5 步开发信流程（测试见 `backend/src/auto-flow-whatsapp-dedupe-test.ts`）。
+9. **热发布脚本加固**：
+   - `deploy/personal/quick-deploy.sh` 增加临时 SSH ControlMaster 复用（`$TMP_DIR/ssh.sock`）与 `scp` 3 次重试，降低跨境 SSH 短时高频连接抖动失败率。
 
 ## 4. Baileys（非官方 WhatsApp 通道）
 

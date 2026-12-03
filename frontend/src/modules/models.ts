@@ -2804,12 +2804,14 @@ export interface AiModelConfig {
   apiKey: string;
   hasApiKey: boolean;
   enabled: boolean;
+  translationOnly?: boolean;
   temperature: number;
   useLeadFinder: boolean;
   useWebsiteParse: boolean;
   useScoring: boolean;
   useEmailDraft: boolean;
   useExam: boolean;
+  useTranslation?: boolean;
   lastTestAt?: string;
   lastTestStatus?: "untested" | "passed" | "failed";
   lastTestMessage?: string;

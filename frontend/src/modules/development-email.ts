@@ -65,22 +65,6 @@ export function setBackgroundResearchSourceOverride(source: ResearchEngineSource
 }
 
 let instantCommUnreadBound = false;
-let pendingInstantCommOpen: { accountId: string; conversationId: string; draftText?: string } | null = null;
-
-function flushPendingInstantCommOpen(frame?: HTMLIFrameElement | null) {
-  const targetFrame = frame ?? qs<HTMLIFrameElement>("#whatsapp .whatsapp-plugin-frame");
-  if (!targetFrame?.contentWindow || !pendingInstantCommOpen) return;
-  targetFrame.contentWindow.postMessage(
-    {
-      type: "goodjob:open-conversation",
-      accountId: pendingInstantCommOpen.accountId,
-      conversationId: pendingInstantCommOpen.conversationId,
-      draftText: pendingInstantCommOpen.draftText || ""
-    },
-    window.location.origin
-  );
-  pendingInstantCommOpen = null;
-}
 
 function installInstantCommunicationFrame() {
   const frame = qs<HTMLIFrameElement>("#whatsapp .whatsapp-plugin-frame");
@@ -91,10 +75,6 @@ function installInstantCommunicationFrame() {
       if (event.origin !== window.location.origin) return;
       const data = event.data as { type?: string; count?: number; customerId?: string } | null;
       if (!data) return;
-      if (data.type === "goodjob:wa-ready") {
-        flushPendingInstantCommOpen(qs<HTMLIFrameElement>("#whatsapp .whatsapp-plugin-frame"));
-        return;
-      }
       if (data.type === "goodjob:wa-unread" && typeof data.count === "number") {
         const navUnread = qs<HTMLElement>("#waNavUnread");
         if (!navUnread) return;
@@ -121,7 +101,6 @@ function installInstantCommunicationFrame() {
     frame.addEventListener("load", () => {
       if (frame.src !== "about:blank") {
         markInstantCommunicationReady();
-        flushPendingInstantCommOpen(frame);
       }
     });
   }
@@ -131,24 +110,11 @@ function installInstantCommunicationFrame() {
   }
 }
 
-export async function ensureInstantCommunicationLoaded(
-  force = false,
-  launchTarget?: { accountId?: string; conversationId?: string; draftText?: string }
-) {
+export async function ensureInstantCommunicationLoaded(force = false) {
   const frame = qs<HTMLIFrameElement>("#whatsapp .whatsapp-plugin-frame");
   if (!frame) return;
   installInstantCommunicationFrame();
-  if (!force && frame.dataset.ready === "true") {
-    if (launchTarget?.conversationId) {
-      pendingInstantCommOpen = {
-        accountId: launchTarget.accountId || "",
-        conversationId: launchTarget.conversationId,
-        draftText: launchTarget.draftText
-      };
-      flushPendingInstantCommOpen(frame);
-    }
-    return;
-  }
+  if (!force && frame.dataset.ready === "true") return;
   frame.hidden = true;
   frame.dataset.ready = "false";
   setInstantCommunicationState("loading", "正在连接即刻沟通", "正在检查 WhatsApp 会话服务与客户分析引擎。", false);
@@ -162,16 +128,6 @@ export async function ensureInstantCommunicationLoaded(
       throw new Error(payload.message || payload.error || `服务返回 ${response.status}`);
     }
     const launch = new URLSearchParams({ embedded: "1", launch: String(Date.now()) });
-    if (launchTarget?.accountId) launch.set("accountId", launchTarget.accountId);
-    if (launchTarget?.conversationId) {
-      launch.set("conversationId", launchTarget.conversationId);
-      pendingInstantCommOpen = {
-        accountId: launchTarget.accountId || "",
-        conversationId: launchTarget.conversationId,
-        draftText: launchTarget.draftText
-      };
-    }
-    if (launchTarget?.draftText) launch.set("draft", launchTarget.draftText);
     appendHostThemeParams(launch);
     frame.src = `/whatsapp-plugin/?${launch.toString()}`;
   } catch (error) {
@@ -183,75 +139,6 @@ export async function ensureInstantCommunicationLoaded(
         : "会话服务没有响应，请检查服务状态后重试。",
       true
     );
-  }
-}
-
-export async function openInstantCommunicationConversation(input: {
-  phone: string;
-  displayName: string;
-  draftText?: string;
-}): Promise<
-  | { ok: true; provider: string }
-  | { ok: false; code: "NO_CONNECTED_ACCOUNT" | "NOT_REGISTERED" | "SERVICE_ERROR"; message: string }
-> {
-  try {
-    const accountsRes = await fetch("/whatsapp-plugin/api/v1/accounts", {
-      credentials: "include",
-      cache: "no-store"
-    });
-    if (!accountsRes.ok) {
-      return { ok: false, code: "SERVICE_ERROR", message: `即刻沟通账号列表读取失败 (${accountsRes.status})` };
-    }
-    const accounts = (await accountsRes.json()) as Array<{ id: string; provider: string; status: string }>;
-    const connected = accounts.filter((item) => item.status === "connected");
-    const account = connected.find((item) => item.provider !== "demo") || connected[0];
-    if (!account) {
-      return {
-        ok: false,
-        code: "NO_CONNECTED_ACCOUNT",
-        message: "即刻沟通暂无在线 WhatsApp 账号，请先扫码/连接账号，或改用「直接打开网页版」"
-      };
-    }
-
-    const contactRes = await fetch("/whatsapp-plugin/api/v1/contacts", {
-      method: "POST",
-      credentials: "include",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        accountId: account.id,
-        displayName: input.displayName || input.phone,
-        phone: input.phone
-      })
-    });
-    if (!contactRes.ok) {
-      const payload = await contactRes.json().catch(() => ({})) as { error?: string; message?: string };
-      const errMsg = payload.message || payload.error || `打开即刻沟通会话失败 (${contactRes.status})`;
-      if (/not registered on whatsapp/i.test(errMsg)) {
-        return {
-          ok: false,
-          code: "NOT_REGISTERED",
-          message: "该号码未注册 WhatsApp，请核对号码或改用其他联系方式"
-        };
-      }
-      return { ok: false, code: "SERVICE_ERROR", message: errMsg };
-    }
-
-    const created = (await contactRes.json()) as { conversation?: { id?: string } };
-    const conversationId = String(created.conversation?.id || "");
-    const target = {
-      accountId: account.id,
-      conversationId,
-      draftText: input.draftText
-    };
-    activateNavView("whatsapp", () => void ensureInstantCommunicationLoaded(false, target));
-    await ensureInstantCommunicationLoaded(false, target);
-    return { ok: true, provider: account.provider };
-  } catch (error) {
-    return {
-      ok: false,
-      code: "SERVICE_ERROR",
-      message: error instanceof Error ? error.message : "即刻沟通服务暂不可用"
-    };
   }
 }
 
@@ -269,18 +156,52 @@ export async function openInstantCommunicationConversation(input: {
  * 注：旧实现在这里查插件的 /v1/accounts + /v1/conversations 再切到「即刻沟通」的
  * 插件会话，没有 connected 账号时只会提示「WhatsApp 账号当前离线」，点了打不开。
  */
+export async function openWhatsAppWebSmart(phoneInput: string, text = "", country = ""): Promise<boolean> {
+  const phone = normalizeWhatsAppPhone(phoneInput, country);
+  const url = phone ? whatsAppWebLink(phone, text) : "";
+  if (!phone || !url) {
+    toast("WhatsApp 号码位数不足，无法打开", "error");
+    return false;
+  }
+  if (document.documentElement.dataset.goodjobWaExt === "1") {
+    const requestId = `gjwa_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const result = await new Promise<{ ok: boolean; error?: string }>((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean, error = "") => {
+        if (settled) return;
+        settled = true;
+        window.removeEventListener("message", onMessage);
+        window.clearTimeout(timer);
+        resolve({ ok, error });
+      };
+      const onMessage = (event: MessageEvent) => {
+        if (event.origin !== window.location.origin) return;
+        const data = event.data as { type?: string; requestId?: string; ok?: boolean; error?: string } | null;
+        if (!data || data.type !== "goodjob:ext-open-whatsapp-ack" || data.requestId !== requestId) return;
+        finish(Boolean(data.ok), String(data.error || ""));
+      };
+      const timer = window.setTimeout(() => finish(false, "TIMEOUT"), 2500);
+      window.addEventListener("message", onMessage);
+      window.postMessage({ type: "goodjob:ext-open-whatsapp", requestId, phone, text }, window.location.origin);
+    });
+    if (result.ok) return true;
+    if (result.error === "EXTENSION_INVALIDATED") {
+      toast("Chrome 扩展刚更新，请先按 Cmd+R 刷新当前 GoodJob 页面再点击 WhatsApp", "error");
+      return false;
+    }
+  }
+  // 未安装 Chrome 扩展时复用固定窗口名，尽量减少重复打开多个官方标签页
+  window.open(url, "goodjob-whatsapp-web");
+  return true;
+}
+
 export async function openWhatsAppForContact(input: { phone: string; displayName: string; country?: string }) {
   const phone = normalizeWhatsAppPhone(input.phone, input.country);
   if (!phone) {
     toast("该联系人没有 WhatsApp 号码", "error");
     return;
   }
-  const url = whatsAppWebLink(phone);
-  if (!url) {
-    toast("WhatsApp 号码位数不足，无法打开", "error");
-    return;
-  }
-  window.open(url, "_blank", "noopener,noreferrer");
+  await openWhatsAppWebSmart(phone, "", input.country || "");
 }
 
 /* 联系通道图标。通用通道（邮箱 / 电话）走 24 网格描边，与全站线性图标同密度。
@@ -1534,7 +1455,7 @@ async function sendDevelopmentWhatsAppFromStudio() {
   developmentEmailSending = true;
   renderDevelopmentEmailPage();
   try {
-    window.open(link, "_blank", "noopener,noreferrer");
+    await openWhatsAppWebSmart(phone, body, subject.country || "");
     const content = `[WhatsApp] ${body.slice(0, 500)}`;
     if (subject.entityType === "lead") {
       await api(`/api/leads/${subject.entityId}/activities`, { method: "POST", body: JSON.stringify({ type: "whatsapp", content }) });

@@ -223,7 +223,7 @@ export function renderCustomers(customers: Customer[]) {
     button.addEventListener("click", (event) => {
       event.stopPropagation();
       const customer = state.customers.find((item) => item.id === button.closest<HTMLElement>("tr")?.dataset.customerId);
-      if (customer) void openWhatsAppForContact({ phone: customerContactDetails(customer).whatsapp, displayName: customer.contact || customer.company });
+      if (customer) void openWhatsAppForContact({ phone: customerContactDetails(customer).whatsapp, displayName: customer.contact || customer.company, country: customer.country || "" });
     });
   });
   qsa<HTMLButtonElement>("[data-release-customer]", tbody).forEach((button) => {
@@ -241,7 +241,7 @@ export function renderCustomers(customers: Customer[]) {
       selectCustomerForContact(customer);
     });
     qs<HTMLButtonElement>("[data-customer-mobile-whatsapp]", card)?.addEventListener("click", () => {
-      void openWhatsAppForContact({ phone: customerContactDetails(customer).whatsapp, displayName: customer.contact || customer.company });
+      void openWhatsAppForContact({ phone: customerContactDetails(customer).whatsapp, displayName: customer.contact || customer.company, country: customer.country || "" });
     });
     qs<HTMLButtonElement>("[data-customer-mobile-pool]", card)?.addEventListener("click", () => openCustomerReleaseModal(customer));
   });
@@ -304,7 +304,7 @@ export function renderCustomerPool() {
       selectPoolCustomerForContact(customer);
     });
     qs<HTMLButtonElement>("[data-pool-whatsapp]", row)?.addEventListener("click", () => {
-      void openWhatsAppForContact({ phone: customerContactDetails(customer).whatsapp, displayName: customer.contact || customer.company });
+      void openWhatsAppForContact({ phone: customerContactDetails(customer).whatsapp, displayName: customer.contact || customer.company, country: customer.country || "" });
     });
     qs<HTMLButtonElement>("[data-pool-claim]", row)?.addEventListener("click", (event) => {
       void claimCustomerFromPool(customer.id, event.currentTarget as HTMLButtonElement);
