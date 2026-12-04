@@ -12,7 +12,7 @@ import { canSeeOwner, requireAuth } from "../auth.js";
 import { aggregateReplyStats } from "../development-email-reply-stats.js";
 import { callAiModel, extractJsonObject } from "../ai-model-runtime.js";
 import { buildOutreachJourney, getBackgroundResearchRepository, type OutreachJourneyEntityType } from "../outreach-journey.js";
-import { assembleDevelopmentEmailBrief, buildDevelopmentEmailFallback, buildDevelopmentEmailPrompt, checkDevelopmentEmailDraft, developmentEmailMarketName, developmentEmailSignature, developmentEmailStagePlan, ensureDevelopmentEmailSignature, finalizePersonalization } from "../development-email-skill.js";
+import { assembleDevelopmentEmailBrief, buildDevelopmentEmailFallback, buildDevelopmentEmailPrompt, checkDevelopmentEmailDraft, developmentEmailMarketName, developmentEmailSignature, developmentEmailStagePlan, ensureDevelopmentEmailSignature, finalizePersonalization, resolveDevelopmentEmailWritingStage } from "../development-email-skill.js";
 import { EMAIL_ENGINE_SOURCES, readTeamAiEngineSettings, resolveEngineSource } from "../ai-engine-settings.js";
 import { buildEmailCliPrompt } from "../ai-engine-prompts.js";
 import { getSenderMailboxRepository, senderMailboxOverrides, toSenderMailboxView } from "../sender-mailbox.js";
@@ -43,6 +43,7 @@ import {
   engineRequestWaitMs,
   getAiConfig,
   latestBackgroundResearch,
+  outreachWritingSenderForTarget,
   OUTBOUND_BOUNCE_GUARD_KEY,
   filterLogsForSenderMailbox,
   markLeadContactedByEmail,
@@ -2042,17 +2043,32 @@ export function registerMailRoutes(app: Express) {
 
     const journeyEntityType = developmentEmailJourneyEntityType(body.entityType);
     const journey = stageDriven ? await buildOutreachJourney(store, journeyEntityType, body.entityId) : null;
-    const stageKey = body.stage || journey?.stage.key || "not_contacted";
+    const effectiveOutboundCount = (journey?.emails || []).filter((item) => !item.bouncedAt).length;
+    const hasReply = Boolean(journey?.stage.lastReplyAt);
+    const stageKey = resolveDevelopmentEmailWritingStage(journey?.stage.key, {
+      requestedStage: body.stage,
+      scenario: body.scenario,
+      effectiveOutboundCount,
+      hasReply
+    });
     const stagePlan = developmentEmailStagePlan(stageKey);
     const researchRecord = body.useResearch
       ? await latestBackgroundResearch(req.user!, body.entityType, body.entityId)
       : null;
+    const researchInput = developmentEmailResearchInput(researchRecord);
+    const routedSender = await outreachWritingSenderForTarget(req.user!, {
+      company: entity.company,
+      country: entity.country,
+      business: entity.context,
+      researchSummary: researchInput?.summary || ""
+    });
+    const effectiveProducts = routedSender.products || companyProfile.productSummary;
     const brief = assembleDevelopmentEmailBrief({
       stageKey,
       sender: {
         name: senderName,
         company: companyProfile.companyName,
-        products: companyProfile.productSummary,
+        products: effectiveProducts,
         website: companyProfile.website,
         signature
       },
@@ -2064,7 +2080,7 @@ export function registerMailRoutes(app: Express) {
         market: developmentEmailMarket(entity.country),
         context: entity.context
       },
-      research: developmentEmailResearchInput(researchRecord)
+      research: researchInput
     });
 
     if (stageDriven && !stagePlan.maxWords) {
@@ -2090,7 +2106,7 @@ export function registerMailRoutes(app: Express) {
         recipientName: entity.contactName,
         senderName,
         senderCompany: companyProfile.companyName || "[Company name]",
-        productSummary: companyProfile.productSummary || "[Products and services]",
+        productSummary: effectiveProducts || "[Products and services]",
         outreachContext: developmentEmailEnglishContext(entity.context),
         outreachMarket: developmentEmailMarket(entity.country),
         signature,
@@ -2116,7 +2132,7 @@ export function registerMailRoutes(app: Express) {
             scenario: body.scenario,
             goal: body.goal,
             recipient: { company: entity.company, contact: entity.contactName, country: entity.country, context: entity.context },
-            sender: { name: senderName, company: companyProfile.companyName, products: companyProfile.productSummary, website: companyProfile.website },
+            sender: { name: senderName, company: companyProfile.companyName, products: effectiveProducts, website: companyProfile.website },
             signature
           })
         ].join("\n");

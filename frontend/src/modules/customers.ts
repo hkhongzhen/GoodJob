@@ -130,6 +130,11 @@ export function renderCustomers(customers: Customer[]) {
   if (!tbody) return;
   const pageTitle = qs<HTMLElement>("#customerPageTitle");
   if (pageTitle) pageTitle.textContent = customerOutcomeLabel();
+  qsa<HTMLButtonElement>("[data-customer-outcome-tab]").forEach((btn) => {
+    const active = btn.dataset.customerOutcomeTab === state.customerOutcomeFilter;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+  });
   const mode = state.customerViewMode;
   const listActive = mode === "list";
   const mapActive = mode === "map";

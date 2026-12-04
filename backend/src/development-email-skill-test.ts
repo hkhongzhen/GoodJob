@@ -19,6 +19,7 @@ import {
   englishOnly,
   ensureDevelopmentEmailSignature,
   finalizePersonalization,
+  resolveDevelopmentEmailWritingStage,
   sanitizeRecipientSalutationName
 } from "./development-email-skill.js";
 import { normalizeEmailPatch } from "./ai-engine-prompts.js";
@@ -772,6 +773,33 @@ function main() {
       body: "Dear Sherif Zakaria · Export Manager,\n\nWe supply polyurethane powder coatings.\n\nBob Chen"
     });
     check(patched.body.startsWith("Dear Sherif Zakaria,"), `normalizeEmailPatch 应兜底去掉称呼里的 · 职位，实际：${patched.body.slice(0, 40)}`);
+  }
+
+  // ── 14. 线索/已转化候选写信阶段解耦（未曾联系过不能误套 converted「已在正式流程里」） ──
+  {
+    check(
+      resolveDevelopmentEmailWritingStage("converted", { scenario: "first_touch", effectiveOutboundCount: 0, hasReply: false }) === "not_contacted",
+      "已转线索但未发过信时，首触必须映射为 not_contacted（完整冷开发信），不能套用 converted"
+    );
+    check(
+      resolveDevelopmentEmailWritingStage("converted", { scenario: "daily_contact", effectiveOutboundCount: 1, hasReply: false }) === "first_touch_sent",
+      "已转线索、已发 1 封且未回复时，应映射为 first_touch_sent"
+    );
+    check(
+      resolveDevelopmentEmailWritingStage("converted", { scenario: "daily_contact", effectiveOutboundCount: 2, hasReply: false }) === "following_up",
+      "已转线索、已发 2+ 封且未回复时，应映射为 following_up"
+    );
+    check(
+      resolveDevelopmentEmailWritingStage("converted", { scenario: "daily_contact", effectiveOutboundCount: 0, hasReply: true }) === "converted",
+      "已有明确回复的转化对象保持 converted"
+    );
+    check(
+      resolveDevelopmentEmailWritingStage("converted", { requestedStage: "following_up", scenario: "daily_contact", effectiveOutboundCount: 0 }) === "following_up",
+      "人工显式指定 stage 时应优先遵循"
+    );
+    const convPrompt = buildDevelopmentEmailPrompt(assembleDevelopmentEmailBrief({ ...baseInput("converted") }));
+    check(!convPrompt.includes("说明这已在正式流程里"), "converted 提示词不得再要求编造'已在正式流程里'");
+    check(convPrompt.includes("Never fabricate a prior inquiry"), "开发信提示词必须包含禁止编造询盘约束");
   }
 
   console.log(JSON.stringify({ ok: true, checked }, null, 2));

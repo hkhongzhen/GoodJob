@@ -48,8 +48,9 @@ const required = [
   "id=\"exam\"",
   "id=\"tools\"",
   "id=\"settings\"",
+  "id=\"business-hub\"",
+  "data-view=\"business-hub\"",
   "id=\"database-maintenance\"",
-  "data-view=\"database-maintenance\"",
   "MYSQL_LOCAL_BACKUP_ENABLED=true",
   "/api/system/database-maintenance/status",
   "/api/system/database-backups/jobs",
@@ -397,8 +398,12 @@ assert.match(apiLayer, /Next step: \$\{escapeHtml\(source\.suggestion\)\}/, "联
 assert.match(apiLayer, /waitedMs >= 130_000[\s\S]*响应超时[\s\S]*调整建议/, "自动搜索长时间无返回时必须展示超时原因和调整建议");
 assert.match(prototype, /data-view="settings" data-scope="manager"/, "业务员导航中必须隐藏系统设置");
 assert.match(prototype, /id="settings" data-scope="manager"/, "业务员视图中必须隐藏系统设置页面");
-assert.match(prototype, /data-view="database-maintenance" data-scope="admin"/, "数据库维护导航必须只向管理员显示");
-assert.match(prototype, /id="database-maintenance" data-scope="admin"/, "数据库维护必须使用独立页面");
+const sidebarNavHtml = prototype.slice(prototype.indexOf('<nav class="nav"'), prototype.indexOf("</nav>"));
+assert.equal(sidebarNavHtml.includes('data-view="database-maintenance"'), false, "精简后侧栏不再展示数据库维护入口");
+assert.equal(sidebarNavHtml.includes('data-view="whatsapp"'), false, "即刻沟通废弃后侧栏不再展示该入口");
+assert.match(sidebarNavHtml, /data-view="business-hub" title="企业与产品"/, "侧栏顶层必须提供「企业与产品」统一业务基座入口");
+assert.match(prototype, /id="dashboardSetupChecklist"/, "工作台必须提供新手启动就绪清单容器");
+assert.match(prototype, /id="database-maintenance" data-scope="admin"/, "数据库维护底层视图保留管理员限制");
 assert.equal(prototype.includes("id=\"mysqlImportPanel\""), false, "数据库迁移不能继续嵌在账号管理页");
 assert.match(apiLayer, /"database-maintenance": "database\.maintain"/, "数据库维护页面必须绑定数据库维护能力");
 assert.match(apiLayer, /"member-management": "member\.read"/, "成员管理页面必须绑定成员查看能力");
@@ -536,10 +541,12 @@ assert.equal(apiLayer.includes("lead-job-card is-openable"), false, "任务卡�
 assert.equal(apiLayer.includes("同步本任务结果"), false, "任务结果操作必须使用明确的候选与线索语义");
 assert.match(apiLayer, /data-lead-job-open[\s\S]*查看详情/, "只有查看详情按钮可以进入任务详情页");
 const customerSectionIndex = prototype.indexOf('aria-label="客户管理"');
-const customerOpenNavIndex = prototype.indexOf('data-view="customers" data-customer-outcome="open" title="未成交客户"');
-const customerWonNavIndex = prototype.indexOf('data-view="customers" data-customer-outcome="won" title="已成交客户"');
-const customerPoolNavIndex = prototype.indexOf('data-view="customer-pool" title="客户公池"');
-assert.ok(customerSectionIndex >= 0 && customerSectionIndex < customerOpenNavIndex && customerOpenNavIndex < customerWonNavIndex && customerWonNavIndex < customerPoolNavIndex, "customers and customer pool must share one navigation group");
+const customerNavIndex = prototype.indexOf('data-view="customers" title="客户管理"');
+const customerOpenTabIndex = prototype.indexOf('data-customer-outcome-tab="open"');
+const customerWonTabIndex = prototype.indexOf('data-customer-outcome-tab="won"');
+const customerPoolTabIndex = prototype.indexOf('data-open-view="customer-pool"');
+assert.ok(customerSectionIndex >= 0 && customerNavIndex > customerSectionIndex, "客户与沟通分组必须包含统一的客户管理入口");
+assert.ok(customerOpenTabIndex >= 0 && customerWonTabIndex > customerOpenTabIndex && customerPoolTabIndex > customerWonTabIndex, "客户页内必须提供未成交 / 已成交 / 客户公池页签切换");
 assert.match(prototype, /id="customerPageTitle">未成交客户/, "customer page must expose the default outcome context");
 assert.match(apiLayer, /customerOutcomeFilter: "open" \| "won"/, "customer outcome filter must be explicit in app state");
 assert.match(apiLayer, /state\.customerOutcomeFilter === "won" \? customer\.hasWonDeal === true : customer\.hasWonDeal !== true/, "customer navigation must filter won and open customers from real data");
@@ -552,8 +559,7 @@ assert.doesNotMatch(apiLayer, /wonDealCount \|\| 1/, "customer UI must not fabri
 assert.match(apiLayer, /class="deal-items-list" id="dealItemsList"/, "deal editor must support multiple product rows");
 assert.match(apiLayer, /items\.reduce\(\(sum, item\) => sum \+ item\.quantity \* item\.unitPrice/, "deal amount must be calculated from all product rows");
 assert.match(apiLayer, /items: documentItems/, "PI and CI generation must carry every deal product row");
-assert.match(prototype, /id="instantCommunicationState"/, "即刻沟通必须有明确的服务加载状态");
-assert.match(apiLayer, /function ensureInstantCommunicationLoaded/, "即刻沟通必须在进入页面时检查服务状态");
+assert.match(prototype, /id="instantCommunicationState"/, "底层即刻沟通降级容器结构保留兼容");
 assert.match(apiLayer, /联系方式备注 \/ 其它渠道/, "客户表单必须支持登记其它渠道联系方式");
 assert.match(apiLayer, /contactRemark/, "客户联系方式备注必须进入前端数据链路");
 assert.match(apiLayer, /closeOnBackdrop: false/, "客户新增弹窗点击背景不能自动关闭");
@@ -1943,7 +1949,7 @@ assert.ok(
   );
   assert.ok(
     /function syncSupplierStatusNav\(\)[\s\S]{0,700}?\[data-view="suppliers"\]/.test(apiLayer),
-    "侧栏「全部/合作中/考察中/已停用」与页内状态筛选必须共享同一份状态，否则两边会各说各话"
+    "侧栏入口与页内状态筛选必须共享同一份状态，保持同步高亮"
   );
   assert.ok(
     /setButtonPending\(saveButton, true/.test(apiLayer),

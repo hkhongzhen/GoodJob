@@ -147,7 +147,7 @@ export function resetSupplierFilters() {
   renderSuppliers();
 }
 
-/** 侧边栏「全部 / 合作中 / 考察中 / 已停用」四个入口与筛选器是同一份状态，两边要互相同步 */
+/** 侧边栏入口与页内状态筛选器共享同一份状态，保持同步 */
 function syncSupplierStatusNav() {
   const title = qs<HTMLElement>("#supplierPageTitle");
   if (title) {
@@ -156,7 +156,8 @@ function syncSupplierStatusNav() {
       : SUPPLIER_STATUS_META[state.supplierStatusFilter].label;
   }
   qsa<HTMLButtonElement>('.sidebar button[data-view="suppliers"]').forEach((button) => {
-    button.classList.toggle("active", (button.dataset.supplierStatus || "all") === state.supplierStatusFilter);
+    const btnStatus = button.dataset.supplierStatus || "all";
+    button.classList.toggle("active", btnStatus === "all" || btnStatus === state.supplierStatusFilter);
   });
   const select = qs<HTMLSelectElement>("#supplierStatusFilter");
   if (select && select.value !== state.supplierStatusFilter) select.value = state.supplierStatusFilter;

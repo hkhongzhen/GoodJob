@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { writeTeamBusinessAiContext } from "./business-context.js";
+import { getBackgroundResearchRepository, setBackgroundResearchRepository } from "./outreach-journey.js";
 import { normalizeInternationalPhone } from "./phone-normalization.js";
 import { app } from "./server.js";
 import { createLeadFromSource } from "./server-core.js";
@@ -41,6 +43,8 @@ const originalBindings = [...store.whatsappBindings];
 const originalMessages = [...store.whatsappMessages];
 const originalInternalMessages = [...store.internalMessages];
 const originalTodos = [...store.todos];
+const originalLogs = [...store.logs];
+const previousResearchRepo = getBackgroundResearchRepository();
 const originalCompanyProfiles = structuredClone(store.companyProfiles);
 const shirley = store.users.find((u) => u.id === "u_sales_shirley") as SessionUser;
 assert.ok(shirley);
@@ -98,6 +102,8 @@ try {
   });
   assert.equal(msgRes.response.ok, true, "线索记录 WhatsApp 消息应成功");
   assert.equal(msgRes.json.message.entityType, "lead");
+  assert.equal(created.lead.stage, "已联系", "通过 WhatsApp 发消息后线索阶段应自动推进为已联系");
+  assert.equal(created.lead.status, "following", "通过 WhatsApp 发消息后线索状态应自动推进为跟进中");
 
   const threadsRes = await request("/api/whatsapp/threads", { headers: { authorization } });
   assert.equal(threadsRes.response.ok, true);
@@ -265,6 +271,187 @@ try {
   assert.equal(customerCtxRes.json.entityType, "customer", "线索转客户后 crm-context 应自动切换为客户实体");
   assert.equal(customerCtxRes.json.customer?.id, newCustomerId);
 
+  // 5. 长英文产品线名 + 旧背调错误猜测过滤 + 破冰话术审计日志落库
+  await writeTeamBusinessAiContext(shirley.teamId, {
+    elevatorPitch: "FeiHong Color Powder Coating supplies architectural and industrial powder coatings.",
+    companyIntro: "",
+    coreAdvantages: ["ISO 9001", "CE & RoHS compliant"],
+    targetMarkets: "Egypt",
+    idealCustomerProfile: "Aluminum extrusion plants",
+    excludedIndustries: "",
+    tonePreference: "",
+    productLines: [
+      {
+        id: "pl_arch_poly",
+        nameZh: "建筑铝型材耐候聚酯粉（含木纹热转印）",
+        nameEn: "Architectural Weather-Resistant Polyester & Wood-Grain Powder Coating",
+        targetScenarios: "Aluminum profile extrusion plants, architectural windows, curtain walls",
+        keyStrengths: "TGIC & TGIC-Free UV resistance",
+        keywords: ["aluminum", "extrusion", "profile", "powder"],
+        linkedCategories: [],
+        enabled: true
+      }
+    ],
+    updatedBy: shirley.id,
+    updatedAt: new Date().toISOString()
+  });
+  const acrowLead = createLeadFromSource(shirley, {
+    company: "Acrow Alum Co",
+    contact: "Ismail Syam · Marketing Manager",
+    country: "Egypt",
+    email: "ismail@acrow-test.example",
+    phone: "",
+    whatsapp: "+201003957099",
+    wechat: "",
+    source: "官网探测",
+    intent: "中",
+    stage: "新线索",
+    estimatedAmount: 0,
+    nextFollowAt: "",
+    remark: "Aluminum profile extrusion plant",
+    inquiryContent: "",
+    sourceType: "outbound",
+    sourceChannel: "website",
+    sourceCampaign: "",
+    externalId: "",
+    sourceUrl: "https://acrow-test.example"
+  });
+  setBackgroundResearchRepository({
+    list: async (_teamId: string, _entityType: string, entityId: string) => entityId === acrowLead.lead.id ? [{
+      id: "bgr_test_stale_spec",
+      entityType: "lead",
+      entityId: acrowLead.lead.id,
+      teamId: shirley.teamId,
+      ownerId: shirley.id,
+      company: acrowLead.lead.company,
+      country: acrowLead.lead.country,
+      engine: "test",
+      crmOnly: false,
+      score: 73,
+      verdict: "可跟进",
+      summary: "该公司主营铝型材挤压。CRM 未提供我方产品规格，若我方供应可按图加工的钢制构件，可尝试切入。",
+      payloadJson: JSON.stringify({
+        facts: [{ label: "主营业务", value: "主营建筑铝型材。CRM 未提供我方产品规格，若我方供应支撑配件可推进。" }],
+        opportunities: [],
+        talkTracks: [],
+        risks: []
+      }),
+      createdAt: new Date().toISOString(),
+      createdBy: shirley.id
+    }] : []
+  } as never);
+  const longIceRes = await request(`/api/whatsapp/entities/lead/${encodeURIComponent(acrowLead.lead.id)}/icebreaker`, {
+    method: "POST",
+    headers: { authorization },
+    body: "{}"
+  });
+  assert.equal(longIceRes.response.ok, true);
+  const longIceMsg = String(longIceRes.json.message || "");
+  assert.equal(longIceMsg.endsWith("&"), false, `长产品名截断不能留悬空 &: ${longIceMsg}`);
+  assert.equal(/&\s+suited/i.test(longIceMsg), false, `产品名中不能残留未闭合 &: ${longIceMsg}`);
+  assert.equal(/^\s*[{[]/u.test(longIceMsg), false, `不能透出原始 JSON: ${longIceMsg}`);
+  assert.equal(/[\u0600-\u06FF\u4e00-\u9fff]/u.test(longIceMsg), false, `破冰话术不能含中文或阿拉伯文: ${longIceMsg}`);
+  const iceLog = store.logs.find(
+    (item) => item.action === "whatsapp_icebreaker" && item.meta?.entityId === acrowLead.lead.id
+  );
+  assert.ok(iceLog, "生成破冰话术必须写入系统审计日志以便后台排查");
+  assert.equal(iceLog?.meta?.generatedMessage, longIceMsg);
+
+  // 6. 线索阶段/状态与 WhatsApp 外联联动回归
+  // 6a. PATCH stage=已联系 时，status 必须同步为 following
+  const patchLead = createLeadFromSource(shirley, {
+    company: "Patch Sync Test Co",
+    contact: "Omar",
+    country: "Egypt",
+    email: "",
+    phone: "",
+    whatsapp: "+201003957082",
+    wechat: "",
+    source: "手动录入",
+    intent: "中",
+    stage: "新线索",
+    estimatedAmount: 0,
+    nextFollowAt: "",
+    remark: "",
+    inquiryContent: "",
+    sourceType: "outbound",
+    sourceChannel: "manual",
+    sourceCampaign: "",
+    externalId: "",
+    sourceUrl: ""
+  });
+  const patchRes = await request(`/api/leads/${encodeURIComponent(patchLead.lead.id)}`, {
+    method: "PATCH",
+    headers: { authorization },
+    body: JSON.stringify({ stage: "已联系" })
+  });
+  assert.equal(patchRes.response.ok, true);
+  assert.equal(patchRes.json.lead.stage, "已联系");
+  assert.equal(patchRes.json.lead.status, "following", "PATCH 推进阶段为已联系时 status 必须同步为 following");
+
+  // 6b. POST /activities (type=whatsapp) 时，stage 与 status 必须同步推进
+  const actLead = createLeadFromSource(shirley, {
+    company: "Activity Sync Test Co",
+    contact: "Karim",
+    country: "Egypt",
+    email: "",
+    phone: "",
+    whatsapp: "+201003957083",
+    wechat: "",
+    source: "手动录入",
+    intent: "中",
+    stage: "新线索",
+    estimatedAmount: 0,
+    nextFollowAt: "",
+    remark: "",
+    inquiryContent: "",
+    sourceType: "outbound",
+    sourceChannel: "manual",
+    sourceCampaign: "",
+    externalId: "",
+    sourceUrl: ""
+  });
+  const actRes = await request(`/api/leads/${encodeURIComponent(actLead.lead.id)}/activities`, {
+    method: "POST",
+    headers: { authorization },
+    body: JSON.stringify({ type: "whatsapp", content: "已发送破冰消息" })
+  });
+  assert.equal(actRes.response.ok, true);
+  assert.equal(actRes.json.lead.stage, "已联系", "写入 WhatsApp 跟进记录时 stage 应同步推进为已联系");
+  assert.equal(actRes.json.lead.status, "following");
+
+  // 6c. POST /social-touch (channel=whatsapp) 时，stage 与 status 必须同步推进
+  const touchLead = createLeadFromSource(shirley, {
+    company: "Social Touch Sync Co",
+    contact: "Nadia",
+    country: "Egypt",
+    email: "",
+    phone: "",
+    whatsapp: "+201003957084",
+    wechat: "",
+    source: "手动录入",
+    intent: "高",
+    stage: "新线索",
+    estimatedAmount: 0,
+    nextFollowAt: "",
+    remark: "",
+    inquiryContent: "",
+    sourceType: "outbound",
+    sourceChannel: "manual",
+    sourceCampaign: "",
+    externalId: "",
+    sourceUrl: ""
+  });
+  const touchRes = await request(`/api/leads/${encodeURIComponent(touchLead.lead.id)}/social-touch`, {
+    method: "POST",
+    headers: { authorization },
+    body: JSON.stringify({ channel: "whatsapp", message: "Hi Nadia, sent intro via WhatsApp Web" })
+  });
+  assert.equal(touchRes.response.ok, true);
+  assert.equal(touchRes.json.stageAdvanced, true);
+  assert.equal(touchRes.json.lead.stage, "已联系");
+  assert.equal(touchRes.json.lead.status, "following");
+
   console.log(JSON.stringify({ ok: true, leadId, newCustomerId }));
 } finally {
   store.leads = originalLeads;
@@ -276,8 +463,22 @@ try {
   store.whatsappMessages = originalMessages;
   store.internalMessages = originalInternalMessages;
   store.todos = originalTodos;
+  store.logs = originalLogs;
+  setBackgroundResearchRepository(previousResearchRepo);
   store.companyProfiles = originalCompanyProfiles;
   shirley.name = originalShirleyName;
   shirley.emailSenderName = originalShirleyEmailSenderName;
+  await writeTeamBusinessAiContext(shirley.teamId, {
+    elevatorPitch: "",
+    companyIntro: "",
+    coreAdvantages: [],
+    targetMarkets: "",
+    idealCustomerProfile: "",
+    excludedIndustries: "",
+    tonePreference: "",
+    productLines: [],
+    updatedBy: "",
+    updatedAt: ""
+  });
   await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
 }

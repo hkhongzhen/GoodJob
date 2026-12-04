@@ -31,6 +31,7 @@ import {
   createLeadFromSource,
   customerWithPipeline,
   dispatchOutboundEmail,
+  markLeadContactedByChannel,
   markLeadContactedByEmail,
   findDuplicateLead,
   findWritableCustomer,
@@ -41,6 +42,7 @@ import {
   requestCorrelationId,
   sendOutboundEmailFailure,
   sendProspectQualificationError,
+  syncLeadStatusWithStage,
   websiteLeadLimiter
 } from "../server-core.js";
 
@@ -445,6 +447,7 @@ export function registerLeadsRoutes(app: Express) {
       lead.sourceUrl = "";
     }
     lead.lastActivityAt = "刚刚";
+    syncLeadStatusWithStage(lead, body.stage, body.status);
     if (body.stage && body.stage !== previousStage) {
       store.leadActivities.unshift({
         id: `la_${Date.now()}`,
@@ -574,9 +577,13 @@ export function registerLeadsRoutes(app: Express) {
       createdAt: now
     };
     store.leadActivities.unshift(activity);
-    lead.lastActivityAt = "刚刚";
-    if (body.nextFollowAt) lead.nextFollowAt = body.nextFollowAt;
-    if (lead.status === "new") lead.status = "following";
+    if (["call", "wechat", "whatsapp", "linkedin", "email", "meeting"].includes(body.type)) {
+      markLeadContactedByChannel(lead, { nextFollowAt: body.nextFollowAt });
+    } else {
+      lead.lastActivityAt = "刚刚";
+      if (body.nextFollowAt) lead.nextFollowAt = body.nextFollowAt;
+      if (lead.status === "new") lead.status = "following";
+    }
     void store.persist().catch((err) => console.error("lead activity persist failed:", err));
     res.json({ activity, lead });
   }));
@@ -606,11 +613,9 @@ export function registerLeadsRoutes(app: Express) {
       createdAt: now
     };
     store.leadActivities.unshift(activity);
-    lead.lastActivityAt = "刚刚";
-    if (body.nextFollowAt) lead.nextFollowAt = body.nextFollowAt;
-    if (lead.status === "new") lead.status = "following";
-    void store.persist().catch((err) => console.error("lead social-touch persist failed:", err));
-    res.json({ activity, lead });
+    const { stageAdvanced } = markLeadContactedByChannel(lead, { nextFollowAt: body.nextFollowAt });
+    await store.persist();
+    res.json({ activity, lead, stageAdvanced });
   }));
 
   app.post("/api/leads/:id/send-email", requireAuth, asyncRoute(async (req, res) => {

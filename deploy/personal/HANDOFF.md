@@ -1,6 +1,6 @@
 # GoodJob 个人部署交接文档
 
-更新：2026-12-02。给下一次对话（或下一位维护者）接着调试用。
+更新：2026-12-04。给下一次对话（或下一位维护者）接着调试用。
 本文刻意不含服务器 IP、SSH 密钥路径、邮箱账号和任何密码；这些在维护者本机的私有笔记里。
 
 ## 1. 现状一览
@@ -8,12 +8,12 @@
 | 项目 | 状态 |
 |---|---|
 | 部署位置 | 新加坡 VPS，Docker compose 项目名 `goodjobcrm`，网关只监听 `127.0.0.1:4188`，前面由 Caddy 反代到 `https://goodjob.360sanit.com`（**未安装**宝塔面板，`baota-update.sh` 仅为占位） |
-| 线上版本 / 分支 | `gateway` / `backend` 热更版 `3.4.0-6200165-q20261202-204710`，`communication` `3.4.0-d1ee01c-20261202-083656`；已合并同步至 `master`（本仓库 fork：`hkhongzhen/GoodJob`，上游 `huangguojia/GoodJob`） |
+| 线上版本 / 分支 | `gateway` `3.4.0-77aa46d-q20261204-060426`，`backend` `3.4.0-77aa46d-q20261204-054930`，`communication` `3.4.0-d1ee01c-20261202-083656`；已合并同步至 `master`（本仓库 fork：`hkhongzhen/GoodJob`，上游 `huangguojia/GoodJob`） |
 | 镜像模式 | `GOODJOB_IMAGE_MODE=local`（在服务器上构建；官方 registry 镜像不含本 fork 的代码）；VPS 内存 3.6GB，完整升级需带 `GOODJOB_ALLOW_LOW_MEMORY=true`；日常纯前/后端改动走 `deploy/personal/quick-deploy.sh`（约 30–60 秒） |
 | 时区 | 所有容器统一 `America/Los_Angeles`（mysql 与 Node 容器必须同一时区，否则 `expires_at > NOW()` 类判断错位） |
 | 数据库规模 | MySQL 8.4.6，262 张表 / 3914 列（含 `leads.whatsapp`、`leads.extra_emails_json`、`customers.extra_emails_json`、`ai_model_configs.use_translation`、`app_settings`） |
 | Runner（双端并发） | ① **新加坡 VPS · Codex CLI**（systemd `goodjob-vps-codex-runner.service`，`arlo` 用户，`/home/arlo/.local/bin/codex` `0.171.0`，模型 `gpt-6.2-sol`，并发 `2`，已开 `GOODJOB_CODEX_WEB_SEARCH=live` + **无头 Chromium 152 + Playwright MCP `goodjob_browser`** `127.0.0.1:8931/mcp` / CDP `8933` + Ubuntu 24.04 AppArmor 配置 `/etc/apparmor.d/goodjob-playwright-chrome`，直连 `127.0.0.1:4188`）<br>② **Mac 本机 Runner**（`com.goodjob.local-runner.prod` LaunchAgent，指向本仓库 `goodjob-runner/dist/cli.js`，WorkBuddy CLI `2.185.0`，并发 `2`） |
-| WhatsApp | 除站内 Baileys 通道外，已新增官方 WhatsApp Web Chrome 插件（`whatsapp-chrome-extension/` v1.0.3），支持从线索/客户直接唤起并复用 `web.whatsapp.com` 单页签、AI 破冰预填及来信自动/手动翻译 |
+| WhatsApp | 除站内 Baileys 通道外，已新增官方 WhatsApp Web Chrome 插件（`whatsapp-chrome-extension/` v1.0.5），支持从线索/客户直接唤起并复用 `web.whatsapp.com` 单页签、真实发信自动同步触达、AI 破冰预填及来信自动/手动翻译 |
 
 ## 2. 目录与命令（在服务器上）
 
@@ -141,6 +141,20 @@
    - 新增 `POST /api/auto-flow/convert-leads`（[outreach.ts](backend/src/routes/outreach.ts)）与「开发方式」选择（`邮件开发流` vs `WhatsApp 线索流`，[auto-flow.ts](frontend/src/modules/auto-flow.ts)）：WhatsApp 模式下放宽邮箱淘汰门禁，背调完成后直接转入「线索管理」并自动从背调与官网探测联系人提取/保留 `whatsapp` 与电话字段，跳过第 3–5 步开发信流程（测试见 `backend/src/auto-flow-whatsapp-dedupe-test.ts`）。
 9. **热发布脚本加固**：
    - `deploy/personal/quick-deploy.sh` 增加临时 SSH ControlMaster 复用（`$TMP_DIR/ssh.sock`）与 `scp` 3 次重试，降低跨境 SSH 短时高频连接抖动失败率。
+
+## 3.9 2026-12-03 ~ 12-04 本轮已完成并上线功能
+
+1. **统一「企业与产品中心」AI 业务基座与侧边栏精简**：
+   - 新增 [business-context.ts](backend/src/business-context.ts) 与前端顶层视图 [business-hub.ts](frontend/src/modules/business-hub.ts)，复用 `app_settings`（`business_ai_context:<teamId>`，零 DDL）存储公司详介、定位、核心优势、目标/排除市场、话术偏好与结构化产品线矩阵，支持「AI 智能预加工」、分场景（`research: 2200`、`whatsapp: 320`、`email: 720`、`search: 600`、`tender: 380`）按需路由、全产品线 `allScoredLines` 点击预览、产品线重复 ID 自动去重与停用词/占位串清理；
+   - 接入全系统 6 条 AI 链路（CLI/API 背调、Lfind/CLI 获客、WhatsApp 破冰、开发信、招标日报），并在工作台新增新手配置清单；侧边栏由 56 项精简至 15 项核心入口 + 折叠「更多模块」，合并客户/供应商页内切页（测试见 `backend/src/business-context-test.ts`）。
+2. **修复 CLI 开发信阶段误判与流程编造**：
+   - 在 [development-email-skill.ts](backend/src/development-email-skill.ts)、[routes/mail.ts](backend/src/routes/mail.ts) 与 [server-core.ts](backend/src/server-core.ts) 新增 `resolveDevelopmentEmailWritingStage`，确保未曾联系过的已转线索/候选按 `not_contacted` 撰写首封冷开发信，并移除「已在正式流程里」误导模板与增加反编造规则。
+3. **AI WhatsApp 破冰话术加固与审计落库**：
+   - 修复 [routes/communication.ts](backend/src/routes/communication.ts) 中 `compactProductSummary()` 52 字符截断留下悬空 `&` / 截断词、旧背调中「CRM 未提供我方产品规格」猜测句污染我方产品定位、AI 非标准 JSON 输出透出以及非采购岗位（营销/投关/HR）误判；
+   - 每次调用 `/icebreaker` 均写入系统 `logs`（`action: "whatsapp_icebreaker"`）与结构化日志，方便后台追溯生成结果与降级原因。
+4. **打通线索管理 WhatsApp 联系状态自动更新 + 单页签复用根治**：
+   - 在 [server-core.ts](backend/src/server-core.ts)、[routes/leads.ts](backend/src/routes/leads.ts) 与 [routes/communication.ts](backend/src/routes/communication.ts) 新增 `syncLeadStatusWithStage` 与 `markLeadContactedByChannel`，统一联动 `PATCH /api/leads/:id`、`POST /activities`、`POST /social-touch` 与 `handlePostWhatsAppEntityMessage` 的 `stage` ↔ `status` 推进；
+   - Chrome 扩展升级至 `v1.0.5`（[background.js](whatsapp-chrome-extension/background.js)、[wa-content.js](whatsapp-chrome-extension/wa-content.js)、[crm-bridge.js](whatsapp-chrome-extension/crm-bridge.js)）：支持真实发信自动同步 `CRM_SOCIAL_TOUCH` 推进为「已联系 / 跟进中」，注入唯一 `BRIDGE_ID` 彻底消除扩展重载后的旧 isolated world 竞态，全量匹配 `tab.url || tab.pendingUrl` 复用已打开 WhatsApp Web 单页签，并在 [development-email.ts](frontend/src/modules/development-email.ts) / [prototype-api.ts](frontend/src/prototype-api.ts) 统一拦截裸外链、禁止已装扩展时静默降级 `window.open` 新开页，切回 `线索管理` 页自动节流刷新列表与抽屉。
 
 ## 4. Baileys（非官方 WhatsApp 通道）
 

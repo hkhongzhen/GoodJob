@@ -275,6 +275,7 @@ export let ocrBatchJobs: OcrJob[] = [];
 
 export const viewLabels: Record<string, string> = {
   dashboard: "工作台",
+  "business-hub": "企业与产品",
   todo: "待办中心",
   "lead-finder": "搜客",
   "auto-flow": "自动获客流",

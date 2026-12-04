@@ -23,7 +23,8 @@ export function workspaceViewStorageKey(user = state.user) {
 }
 
 export function rememberedWorkspaceView(user = state.user) {
-  const view = sessionStorage.getItem(workspaceViewStorageKey(user)) || "dashboard";
+  const raw = sessionStorage.getItem(workspaceViewStorageKey(user)) || "dashboard";
+  const view = raw === "whatsapp" || raw === "database-maintenance" ? "dashboard" : raw;
   if (!qs<HTMLElement>(`#${CSS.escape(view)}`) || !canAccessWorkspaceView(view, user)) return "dashboard";
   return view;
 }
@@ -246,6 +247,11 @@ export function resolveTopbarSearchView(rawValue: string) {
     ["个人设置", "profile"],
     ["邮箱", "profile"],
     ["profile", "profile"],
+    ["企业与产品", "business-hub"],
+    ["企业", "business-hub"],
+    ["公司资料", "business-hub"],
+    ["产品线", "business-hub"],
+    ["业务基座", "business-hub"],
     ["开发信回流", "email-return-flow"],
     ["回流", "email-return-flow"],
     ["邮件追踪", "email-return-flow"],
@@ -255,8 +261,6 @@ export function resolveTopbarSearchView(rawValue: string) {
     ["公池", "customer-pool"],
     ["客户", "customers"],
     ["customer", "customers"],
-    ["communication", "whatsapp"],
-    ["whatsapp", "whatsapp"],
     ["商机", "pipeline"],
     ["pipeline", "pipeline"],
     ["提醒", "reminders"],
@@ -264,10 +268,6 @@ export function resolveTopbarSearchView(rawValue: string) {
     ["导入", "imports"],
     ["导出", "imports"],
     ["import", "imports"],
-    ["数据库维护", "database-maintenance"],
-    ["数据库迁移", "database-maintenance"],
-    ["数据库备份", "database-maintenance"],
-    ["mysql备份", "database-maintenance"],
     ["单据", "documents"],
     ["发票", "documents"],
     ["pi", "documents"],
