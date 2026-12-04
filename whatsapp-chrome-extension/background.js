@@ -98,7 +98,7 @@ async function crmFetch(path, options = {}) {
   return data;
 }
 
-chrome.runtime.onInstalled.addListener(() => {
+function reinjectCrmBridge() {
   void chrome.tabs.query({ url: "https://goodjob.360sanit.com/*" }).then((tabs) => {
     for (const tab of tabs) {
       if (typeof tab.id !== "number") continue;
@@ -108,21 +108,53 @@ chrome.runtime.onInstalled.addListener(() => {
       }).catch(() => undefined);
     }
   }).catch(() => undefined);
-});
+}
 
-async function handleOpenWhatsAppChat({ phone, text }) {
+chrome.runtime.onInstalled.addListener(reinjectCrmBridge);
+chrome.runtime.onStartup.addListener(reinjectCrmBridge);
+
+function isWhatsAppWebTab(tab) {
+  const url = String(tab?.url || tab?.pendingUrl || "").toLowerCase();
+  return url.startsWith("https://web.whatsapp.com");
+}
+
+function tabQueryPhone(tab) {
+  try {
+    const raw = String(tab?.url || tab?.pendingUrl || "");
+    if (!raw) return "";
+    const parsed = new URL(raw);
+    return (parsed.searchParams.get("phone") || "").replace(/\D/gu, "");
+  } catch {
+    return "";
+  }
+}
+
+async function handleOpenWhatsAppChat({ phone, text }, senderTab) {
   const digits = String(phone || "").replace(/\D/gu, "");
   if (!digits || digits.length < 7) {
     return { ok: false, error: "WhatsApp 号码无效" };
   }
-  const encodedText = text ? `&text=${encodeURIComponent(String(text))}` : "";
+  const cleanText = String(text || "");
+  const encodedText = cleanText ? `&text=${encodeURIComponent(cleanText)}` : "";
   const directUrl = `https://web.whatsapp.com/send?phone=${digits}${encodedText}`;
-  const existingTabs = await chrome.tabs.query({ url: "https://web.whatsapp.com/*" });
+  const allTabs = await chrome.tabs.query({});
+  const existingTabs = allTabs.filter(isWhatsAppWebTab);
 
   if (existingTabs.length > 0) {
-    const targetTab = existingTabs.find((item) => item.active) || existingTabs[0];
+    const senderWindowId = typeof senderTab?.windowId === "number" ? senderTab.windowId : undefined;
+    const sameWindowTabs = senderWindowId !== undefined
+      ? existingTabs.filter((item) => item.windowId === senderWindowId)
+      : existingTabs;
+    const pool = sameWindowTabs.length > 0 ? sameWindowTabs : existingTabs;
+    const targetTab = pool.find((item) => item.active) || pool[0];
+
     if (typeof targetTab.windowId === "number") {
       await chrome.windows.update(targetTab.windowId, { focused: true }).catch(() => undefined);
+    }
+    const alreadySamePhoneNoText = !cleanText && tabQueryPhone(targetTab) === digits;
+    if (alreadySamePhoneNoText) {
+      await chrome.tabs.update(targetTab.id, { active: true });
+      return { ok: true, reusedTabId: targetTab.id, navigated: false };
     }
     await chrome.tabs.update(targetTab.id, { url: directUrl, active: true });
     return { ok: true, reusedTabId: targetTab.id, navigated: true };
@@ -132,7 +164,7 @@ async function handleOpenWhatsAppChat({ phone, text }) {
   return { ok: true, createdTabId: created.id };
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   void (async () => {
     try {
       switch (message?.type) {
@@ -258,6 +290,28 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           sendResponse({ ok: true, data });
           return;
         }
+        case "CRM_SOCIAL_TOUCH": {
+          const { entityType, entityId, message: touchMessage = "" } = message.payload || {};
+          const cleanMessage = String(touchMessage || "").trim().slice(0, 1200);
+          if (!entityId || !cleanMessage) {
+            sendResponse({ ok: false, error: "缺少触达内容" });
+            return;
+          }
+          if (entityType === "lead") {
+            const data = await crmFetch(`/api/leads/${encodeURIComponent(entityId)}/social-touch`, {
+              method: "POST",
+              body: { channel: "whatsapp", message: cleanMessage }
+            });
+            sendResponse({ ok: true, data });
+            return;
+          }
+          const data = await crmFetch(`/api/customers/${encodeURIComponent(entityId)}/activities`, {
+            method: "POST",
+            body: { type: "whatsapp", content: `[WhatsApp] ${cleanMessage}` }
+          });
+          sendResponse({ ok: true, data });
+          return;
+        }
         case "CRM_UPDATE_LEAD": {
           const { leadId, stage, intent } = message.payload || {};
           const data = await crmFetch(`/api/leads/${encodeURIComponent(leadId)}`, {
@@ -276,7 +330,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           return;
         }
         case "OPEN_WHATSAPP_CHAT": {
-          const result = await handleOpenWhatsAppChat(message.payload || {});
+          const result = await handleOpenWhatsAppChat(message.payload || {}, sender?.tab);
           sendResponse(result);
           return;
         }

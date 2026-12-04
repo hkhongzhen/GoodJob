@@ -689,6 +689,87 @@
     footer.insertBefore(bar, footer.firstChild);
   }
 
+  const recentSentSyncMap = new Map();
+  let sendTrackerBound = false;
+
+  function scheduleOutboundSendSync() {
+    if (!state.auth.authenticated) return;
+    const target = activeEntitySummary();
+    if (!target) return;
+    const draftText = getComposerText();
+    if (!draftText) return;
+    const main = document.getElementById("main");
+    if (!main) return;
+    const chatKeyAtTrigger = state.chatKey;
+    const priorStage = state.crmContext?.lead?.stage || "";
+    const outCountBefore = main.querySelectorAll(".message-out, [data-id^='true_']").length;
+
+    window.setTimeout(() => {
+      const stillSameChat = state.chatKey === chatKeyAtTrigger;
+      const currentMain = document.getElementById("main");
+      const currentOutCount = stillSameChat && currentMain
+        ? currentMain.querySelectorAll(".message-out, [data-id^='true_']").length
+        : outCountBefore;
+      const composerNow = stillSameChat ? getComposerText() : "";
+      const messageConsumed = stillSameChat
+        ? (!composerNow || currentOutCount > outCountBefore)
+        : false;
+      if (!messageConsumed) return;
+
+      const dedupeKey = `${target.entityType}:${target.entityId}|${draftText}`;
+      const now = Date.now();
+      for (const [k, ts] of recentSentSyncMap.entries()) {
+        if (now - ts > 15_000) recentSentSyncMap.delete(k);
+      }
+      const lastSyncedAt = recentSentSyncMap.get(dedupeKey) || 0;
+      if (now - lastSyncedAt < 15_000) return;
+      recentSentSyncMap.set(dedupeKey, now);
+
+      void sendRuntimeMessage({
+        type: "CRM_SOCIAL_TOUCH",
+        payload: {
+          entityType: target.entityType,
+          entityId: target.entityId,
+          message: draftText
+        }
+      }).then((res) => {
+        if (!res.ok) return;
+        void loadCrmContext();
+        if (target.entityType === "lead" && (res.data?.stageAdvanced || priorStage === "新线索")) {
+          showToast("已同步 WhatsApp 触达，线索自动更新为「已联系」", "ok");
+        } else {
+          showToast("已自动记录本次 WhatsApp 发送", "ok");
+        }
+      });
+    }, 520);
+  }
+
+  function installOutboundSendObserver() {
+    if (sendTrackerBound) return;
+    sendTrackerBound = true;
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey || event.isComposing) {
+        return;
+      }
+      const composer = activeComposerElement();
+      if (!composer) return;
+      const targetNode = event.target instanceof Node ? event.target : null;
+      if (!targetNode || (targetNode !== composer && !composer.contains(targetNode))) return;
+      scheduleOutboundSendSync();
+    }, true);
+
+    document.addEventListener("click", (event) => {
+      const targetEl = event.target instanceof Element ? event.target : null;
+      if (!targetEl) return;
+      const footer = document.querySelector("#main footer");
+      if (!footer || !footer.contains(targetEl)) return;
+      if (!targetEl.closest('[data-testid="send"], [data-icon="send"], button[aria-label*="Send" i], button[aria-label*="发送"]')) {
+        return;
+      }
+      scheduleOutboundSendSync();
+    }, true);
+  }
+
   let icebreakerInFlight = false;
 
   async function handleGenerateIcebreaker(triggerBtn) {
@@ -1199,6 +1280,7 @@
       state.settings = { ...state.settings, ...res.data };
     }
     mountSidebar();
+    installOutboundSendObserver();
     await refreshAuthStatus();
 
     const observer = new MutationObserver(() => scheduleDomScan());

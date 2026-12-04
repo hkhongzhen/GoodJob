@@ -60,9 +60,10 @@ import {
 } from "./modules/lead-finder";
 import { closeCustomerDrawer, hideContactDock, openCustomerDetailPage } from "./modules/customer-detail";
 import {
-  ensureInstantCommunicationLoaded, openDevelopmentEmail, openWebsiteInvestigateModal, openWhatsAppForContact,
-  renderBackgroundResearch, saveCompanyProfile, setBackgroundResearchSourceOverride
+  openDevelopmentEmail, openWebsiteInvestigateModal, openWhatsAppForContact,
+  openWhatsAppWebSmart, renderBackgroundResearch, setBackgroundResearchSourceOverride
 } from "./modules/development-email";
+import { bindBusinessHubEvents, loadBusinessHub, saveBusinessHub } from "./modules/business-hub";
 import {
   aiEngineSourceHint, awaitAiEngineJob, effectiveResearchSource, ensureAiEngineSettings, loadAiEngineSettings,
   renderAiEngineSettings, renderTeamSystemSettings, saveAiEngineSettings, stopCliWaitTicker
@@ -3013,6 +3014,7 @@ function installEvents() {
       void refreshInternalMessageBadge();
     }
  });
+  let lastLeadsVisibilityRefreshAt = 0;
   document.addEventListener("visibilitychange", refreshVisibleDashboard);
   document.addEventListener("visibilitychange", () => {
     const view = qs<HTMLElement>(".view.active")?.id || "";
@@ -3023,6 +3025,23 @@ function installEvents() {
     if (["lead-finder", "lead-task-detail"].includes(view)) {
       void loadProspectRuns(true);
       syncLeadFinderLiveTransport(view);
+      return;
+    }
+    if (view === "leads" && state.user && Date.now() - lastLeadsVisibilityRefreshAt > 3000) {
+      lastLeadsVisibilityRefreshAt = Date.now();
+      void reloadLeads().then(() => {
+        const drawer = qs<HTMLElement>("#leadDrawer");
+        const activeInDrawer = Boolean(
+          drawer?.classList.contains("open")
+          && document.activeElement
+          && drawer.contains(document.activeElement)
+          && ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)
+        );
+        const noteDirty = Boolean(qs<HTMLInputElement>("#leadNoteInput")?.value.trim());
+        if (drawer?.classList.contains("open") && state.selectedLeadId && !activeInDrawer && !noteDirty) {
+          void openLead(state.selectedLeadId);
+        }
+      }).catch(() => undefined);
     }
   });
   window.addEventListener("pagehide", () => {
@@ -3038,6 +3057,22 @@ function installEvents() {
     state.openTodoMenuId = null;
     renderTodos(state.todos);
   }, true);
+  document.addEventListener("click", (event) => {
+    const target = event.target as HTMLElement | null;
+    const waLink = target?.closest?.('a.wa-web-link[href^="https://web.whatsapp.com/send"], a.wa-open-link[href^="https://web.whatsapp.com/send"]') as HTMLAnchorElement | null;
+    if (!waLink) return;
+    try {
+      const parsed = new URL(waLink.href);
+      const phone = parsed.searchParams.get("phone") || "";
+      const text = parsed.searchParams.get("text") || "";
+      if (!phone) return;
+      event.preventDefault();
+      event.stopPropagation();
+      void openWhatsAppWebSmart(phone, text);
+    } catch {
+      // Ignore malformed URL
+    }
+  });
   const submitLoginForm = async () => {
     const emailInput = qs<HTMLInputElement>("#loginEmail");
     const passwordInput = qs<HTMLInputElement>("#loginPassword");
@@ -3120,7 +3155,18 @@ function installEvents() {
   qs<HTMLButtonElement>("#profileSaveButton")?.addEventListener("click", (event) => void saveProfileEmailBinding(event.currentTarget as HTMLButtonElement));
   qs<HTMLButtonElement>("#profileChangePasswordButton")?.addEventListener("click", (event) => void changeProfilePassword(event.currentTarget as HTMLButtonElement));
   qs<HTMLButtonElement>("#profileDomainAuthButton")?.addEventListener("click", (event) => void checkProfileEmailDomain(event.currentTarget as HTMLButtonElement));
-  qs<HTMLButtonElement>("#companyProfileSaveButton")?.addEventListener("click", () => void saveCompanyProfile());
+  qs<HTMLButtonElement>("#companyProfileSaveButton")?.addEventListener("click", (event) => void saveBusinessHub(event.currentTarget as HTMLButtonElement));
+  bindBusinessHubEvents();
+  qsa<HTMLButtonElement>("[data-open-view]").forEach((button) => {
+    button.addEventListener("click", () => activateNavView(button.dataset.openView || "dashboard"));
+  });
+  qsa<HTMLButtonElement>("[data-customer-outcome-tab]").forEach((button) => {
+    button.addEventListener("click", () => {
+      state.customerOutcomeFilter = button.dataset.customerOutcomeTab === "won" ? "won" : "open";
+      state.customerPage = 1;
+      renderCustomers(state.customers);
+    });
+  });
   qs<HTMLButtonElement>("#mailboxPoolAddButton")?.addEventListener("click", () => openSenderMailboxModal());
   qs<HTMLButtonElement>("#trackingSaveButton")?.addEventListener("click", (event) => void saveEmailTrackingConfig(event.currentTarget as HTMLButtonElement));
   qs<HTMLButtonElement>("#emailVerifySaveButton")?.addEventListener("click", (event) => void saveEmailVerificationConfig(event.currentTarget as HTMLButtonElement));
@@ -4702,10 +4748,18 @@ export function activateNavView(view: string, after?: () => void, aiSettings?: {
     const customerOutcome = button.dataset.customerOutcome;
     const supplierStatus = button.dataset.supplierStatus;
     const active = button.dataset.view === view
-      && (view !== "customers" || customerOutcome === state.customerOutcomeFilter)
-      && (view !== "suppliers" || (supplierStatus || "all") === state.supplierStatusFilter);
+      && (view !== "customers" || !customerOutcome || customerOutcome === state.customerOutcomeFilter)
+      && (view !== "suppliers" || !supplierStatus || supplierStatus === "all" || supplierStatus === state.supplierStatusFilter);
     button.classList.toggle("active", active);
   });
+  if (view === "products") {
+    qsa<HTMLElement>('.sidebar button[data-view="business-hub"]').forEach((button) => button.classList.add("active"));
+    qsa<HTMLButtonElement>("#products [data-business-tab]").forEach((btn) => {
+      const isCatalog = btn.dataset.businessTab === "catalog";
+      btn.classList.toggle("is-active", isCatalog);
+      btn.setAttribute("aria-selected", isCatalog ? "true" : "false");
+    });
+  }
   // 自动发信 / 发信明细 / 邮箱设置 都归到「邮件中心」这一节下了（侧栏没有各自的入口），
   // 侧栏必须停在高亮「邮件中心」，否则用户会以为走丢到了别的模块
   if (view !== "mail-center" && MAIL_SECTION_ITEMS.some((item) => item.view === view)) {
@@ -4824,6 +4878,9 @@ export function activateNavView(view: string, after?: () => void, aiSettings?: {
     // 静默加载：进入视图不弹提示（导航一次点击可能触发两次 activateNavView，弹两条一样的 toast 是噪音）。
     void loadKbTraining({ silent: true });
   }
+  if (view === "business-hub") {
+    void loadBusinessHub(true);
+  }
   if (view === "products") {
     renderProducts();
   }
@@ -4880,9 +4937,6 @@ export function activateNavView(view: string, after?: () => void, aiSettings?: {
   }
   if (view === "approval-workflows") {
     void refreshApprovalWorkflows();
-  }
-  if (view === "whatsapp") {
-    void ensureInstantCommunicationLoaded();
   }
   if (view === "email-return-flow") {
     void renderEmailReturnFlow();

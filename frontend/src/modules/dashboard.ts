@@ -46,6 +46,7 @@ import { type CliAcquirePayload, renderLeadFinder, renderLeadSourceChips, restor
 import { openTodoModal, renderPlanTasks, renderPlanTemplates } from "./plan-tasks";
 import { refreshDailyReports, refreshInternalMessages } from "./collaboration";
 import { renderTopbarStats } from "./navigation";
+import { loadBusinessHub } from "./business-hub";
 
 let dashboardLeadFunnelChart: ReturnType<typeof echarts.init> | null = null;
 /** 上一次成功渲染的漏斗：同一节点、数据与主题配色都没变时复用，见 renderLeadFunnel */
@@ -202,6 +203,7 @@ export async function refreshAll(user: User) {
   void loadIdentityConflicts(true);
   void loadProspectRuns(true);
   void restoreCliAcquireJobs();
+  void loadBusinessHub(true);
 }
 
 export async function loadLeadProviders(force = false) {

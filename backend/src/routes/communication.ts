@@ -24,8 +24,9 @@ import { isPublicCustomer } from "../customer-public-pool.js";
 import { assertCrmOutreachEligible } from "../prospect-outreach-eligibility.js";
 import { twilioManager, whatsappWebManager } from "../whatsapp-service.js";
 import { normalizeInternationalPhone } from "../phone-normalization.js";
+import { buildTeamBusinessContext } from "../business-context.js";
 import { PROSPECT_LEAD_CONVERSION_CONTRACT, PROSPECT_LEAD_SOURCE_CHANNEL } from "../prospect-lead-conversion.js";
-import { asyncRoute, companyProfileForTeam, createLeadFromSource, customerWithPipeline, developmentEmailResearchInput, getAiConfig, getTranslationAiConfig, latestBackgroundResearch, ownedCustomersFor, sendProspectQualificationError, twilioWebhookUrl } from "../server-core.js";
+import { asyncRoute, companyProfileForTeam, createLeadFromSource, customerWithPipeline, developmentEmailResearchInput, getAiConfig, getTranslationAiConfig, latestBackgroundResearch, markLeadContactedByChannel, ownedCustomersFor, sendProspectQualificationError, twilioWebhookUrl } from "../server-core.js";
 
 const weComCallbackLimiter = rateLimit({
   windowMs: 60_000,
@@ -843,7 +844,7 @@ export function registerCommunicationRoutes(app: Express) {
     };
     store.whatsappMessages.push(message);
     if (binding) binding.lastMessageAt = now;
-    if (entity.lead) entity.lead.lastActivityAt = "刚刚";
+    if (entity.lead) markLeadContactedByChannel(entity.lead);
     await store.persist();
     res.json({ message, delivery: { mode: deliveryMode, delivered } });
   };
@@ -1247,25 +1248,90 @@ export function registerCommunicationRoutes(app: Express) {
       .trim();
     if (!cleaned) return "industrial products";
     const clause = cleaned.split(/[.;，。]|\bacross\b|\bwith\b|\bfor\b/iu)[0]?.trim() || cleaned;
-    if (clause.length <= 55) return clause.replace(/[,;:\s]+$/u, "") || "industrial products";
-    return `${clause.slice(0, 52).replace(/\s+\S*$/u, "").trim() || clause.slice(0, 52)}`.trim();
+    const stripTrailingPunctuation = (value: string) => value.replace(/[&,;:/\-–—(\s]+$/u, "").trim();
+    if (clause.length <= 80) {
+      return stripTrailingPunctuation(clause) || "industrial products";
+    }
+    const splitCandidates = clause
+      .split(/\s*(?:\(|\band\b|&|,)\s*/iu)
+      .map((part) => stripTrailingPunctuation(part))
+      .filter(Boolean);
+    if (splitCandidates[0] && splitCandidates[0].length >= 12 && splitCandidates[0].length <= 80) {
+      return splitCandidates[0];
+    }
+    const sliced = clause.slice(0, 78).replace(/\s+\S*$/u, "").trim() || clause.slice(0, 78);
+    return stripTrailingPunctuation(sliced) || "industrial products";
+  };
+  const isNonSourcingRole = (contact?: string) =>
+    /\b(?:marketing|investor\s+relations?|hr|human\s+resources?|recruitment|recruiter|pr|public\s+relations?|finance|accountant|legal|it)\b/iu.test(String(contact || ""));
+  const sanitizeResearchTextForIcebreaker = (text: string) =>
+    String(text || "")
+      .split(/(?<=[。！？.!?;；])\s*/u)
+      .map((part) => part.trim())
+      .filter((part) => part && !/CRM\s*未提供我方产品|未提供我方产品规格|CRM\s*did\s+not\s+provide\s+our\s+product/iu.test(part))
+      .join(" ")
+      .trim();
+  const extractIcebreakerCandidate = (rawAiText: string): string => {
+    const cleanCandidate = (text: string) => {
+      let out = text.trim();
+      if (out && !out.includes("(") && out.endsWith(")")) {
+        out = out.slice(0, -1).trim();
+      }
+      return out;
+    };
+    const isAcceptable = (text: string) => Boolean(
+      text
+      && text.length >= 20
+      && !/^\s*[{[]/u.test(text)
+      && !/"message"\s*:/iu.test(text)
+      && !/[一-鿿\u0600-\u06FF]/u.test(text)
+    );
+    try {
+      const parsed = extractJsonObject(rawAiText) as { message?: unknown };
+      if (typeof parsed?.message === "string") {
+        const cleaned = cleanCandidate(parsed.message);
+        if (isAcceptable(cleaned)) return cleaned.slice(0, 420);
+      }
+    } catch {
+      // Fallback extraction below when strict JSON parse fails
+    }
+    const jsonFieldMatch = rawAiText.match(/"message"\s*:\s*"((?:[^"\\]|\\.)*)"/su);
+    if (jsonFieldMatch?.[1]) {
+      const unescaped = cleanCandidate(
+        jsonFieldMatch[1]
+          .replace(/\\"/gu, '"')
+          .replace(/\\n/gu, " ")
+          .replace(/\\\\/gu, "\\")
+      );
+      if (isAcceptable(unescaped)) return unescaped.slice(0, 420);
+    }
+    const plain = cleanCandidate(
+      rawAiText
+        .trim()
+        .replace(/^```(?:json|text)?\s*/iu, "")
+        .replace(/```$/iu, "")
+        .replace(/^(?:here(?:'s| is)\s+(?:your|the|a)\s+(?:whatsapp\s+)?(?:icebreaker|message)\s*:\s*|sure[,!.]?\s*)/iu, "")
+        .replace(/^["'`]+|["'`]+$/gu, "")
+    );
+    if (isAcceptable(plain)) return plain.slice(0, 420);
+    return "";
   };
   const ICEBREAKER_STYLES = [
     {
       name: "workshop_hook",
-      guidance: "Open with sender name + company, add a 3–6 word nod to what their plant/line actually produces, pair with 1 matching product line + 1 strength, and end with a casual question."
+      guidance: "Open with sender name + company, add a 3-6 word nod to what their business actually makes or sources, pair with our single matched product line + 1 strength, and end with a casual question."
     },
     {
       name: "direct_intro",
-      guidance: "Use a crisp conversational opener like 'Hi [Name], Bob Chen here from [Company].', give 1 concrete sentence on how your single best-fit product line suits their work, and offer a quick sample or color card."
+      guidance: "Use a crisp conversational opener introducing yourself and company, give 1 concrete sentence on how our single best-fit product line suits their business, and offer a quick spec sheet or sample."
     },
     {
       name: "quality_angle",
-      guidance: "Introduce yourself briefly, highlight 1 practical performance edge relevant to their industry (e.g. outdoor UV/weather resistance for architectural aluminum, tough finish & color match for racking/cabinets, or ISO/CE/RoHS consistency), and ask if they handle coating suppliers."
+      guidance: "Introduce yourself briefly, highlight 1 practical quality/performance advantage from our matched product line that fits their operation, and ask who handles supplier evaluation or purchasing."
     },
     {
       name: "quick_check",
-      guidance: "Keep it ultra-friendly and natural: introduce yourself + company, casually check if they handle coating materials/suppliers while tying in 1 specific fit for their production line."
+      guidance: "Keep it ultra-friendly and natural: introduce yourself + company, casually check if they handle supplier sourcing while tying in 1 specific fit from our matched product line."
     }
   ] as const;
   const inferEnglishIndustryNeed = (entity: { company?: string; remark?: string }, summary?: string) => {
@@ -1273,11 +1339,11 @@ export function registerCommunicationRoutes(app: Express) {
     if (/aluminum|aluminium|extrusion|profile|anodiz|铝型材|铝挤压/u.test(context)) {
       return "architectural aluminum profiles";
     }
-    if (/rack|shelv|storage|warehouse|cabinet|仓储|货架|铁柜/u.test(context)) {
-      return "metal racking and storage systems";
+    if (/scaffold|formwork|steel|rack|shelv|storage|warehouse|cabinet|模板|脚手架|仓储|货架|铁柜/u.test(context)) {
+      return /scaffold|formwork|模板|脚手架/u.test(context) ? "steel formwork and scaffolding" : "metal racking and storage systems";
     }
-    if (/coating|sheet metal|metal finishing|steel|铁件|钣金|粉末喷涂|涂装/u.test(context)) {
-      return "industrial metal finishing";
+    if (/coating|sheet metal|metal finishing|铁件|钣金|粉末喷涂|涂装/u.test(context)) {
+      return "industrial manufacturing";
     }
     return "your production line";
   };
@@ -1297,26 +1363,56 @@ export function registerCommunicationRoutes(app: Express) {
       && !String(rawPhone).trim().startsWith("+")
       && !String(rawPhone).replace(/\D/gu, "").startsWith("00")
     );
-    const profile = companyProfileForTeam(req.user!.teamId);
     const researchRecord = await latestBackgroundResearch(req.user!, entityType, entity.entityId);
     const research = developmentEmailResearchInput(researchRecord);
-    const researchUsed = Boolean(research && (research.summary || research.facts.length || research.opportunities.length || research.talkTracks.length));
+    const sanitizedResearch = research
+      ? {
+          summary: sanitizeResearchTextForIcebreaker(research.summary),
+          facts: research.facts
+            .map((f) => ({
+              label: f.label,
+              value: sanitizeResearchTextForIcebreaker(f.value)
+            }))
+            .filter((f) => Boolean(f.value))
+            .slice(0, 4),
+          opportunities: research.opportunities.map((o) => sanitizeResearchTextForIcebreaker(o)).filter(Boolean).slice(0, 3),
+          talkTracks: research.talkTracks.map((t) => sanitizeResearchTextForIcebreaker(t)).filter(Boolean).slice(0, 2)
+        }
+      : null;
+    const researchUsed = Boolean(
+      sanitizedResearch
+      && (sanitizedResearch.summary || sanitizedResearch.facts.length || sanitizedResearch.opportunities.length || sanitizedResearch.talkTracks.length)
+    );
+    const bizCtx = await buildTeamBusinessContext(req.user!.teamId, {
+      scene: "whatsapp",
+      target: {
+        company: entity.company,
+        country: entity.country,
+        business: entity.lead?.remark || "",
+        researchSummary: sanitizedResearch?.summary || ""
+      }
+    });
+    const profile = bizCtx.profile;
     const companyName = profile.companyName || "our company";
     const senderName = resolveWhatsAppSenderName(req.user!, companyName);
-    const productSummary = profile.productSummary || "industrial products";
+    const topMatchedLine = bizCtx.matchedLines[0]?.line;
+    const matchedLineName = topMatchedLine ? (topMatchedLine.nameEn || topMatchedLine.nameZh) : "";
+    const matchedStrength = topMatchedLine?.keyStrengths || bizCtx.aiContext.coreAdvantages[0] || "";
+    const productSummary = matchedLineName || bizCtx.matchedProductsEnglish || profile.productSummary || "industrial products";
     const shortProduct = compactProductSummary(productSummary);
     const greeting = resolveWhatsAppGreeting(entity.contact);
 
     const buildFallbackIcebreaker = () => {
       const industryNeed = inferEnglishIndustryNeed(
         { company: entity.company, remark: entity.lead?.remark },
-        research?.summary
+        sanitizedResearch?.summary
       );
-      const isDecisionMaker = /\b(?:ceo|owner|founder|president|director|chairman|gm|general manager|manager|purchasing|procurement|supply chain|buyer|head)\b/iu.test(entity.contact || "");
+      const isDecisionMaker = !isNonSourcingRole(entity.contact)
+        && /\b(?:ceo|owner|founder|president|director|chairman|gm|general manager|manager|purchasing|procurement|supply chain|buyer|head)\b/iu.test(entity.contact || "");
       const variants = [
-        `${greeting} I'm ${senderName} from ${companyName}. We supply ${shortProduct} suited for ${industryNeed}. ${isDecisionMaker ? "Would you like a quick color chart or spec sheet?" : "Do you handle coating supplier sourcing?"}`,
-        `${greeting} ${senderName} here from ${companyName}. We make ${shortProduct} with custom color matching for ${industryNeed}. Happy to send over a quick spec or sample?`,
-        `${greeting} I'm ${senderName} at ${companyName}. For ${industryNeed}, our weather-durable ${shortProduct} gives consistent batch color and finish. Are you the right contact for coating materials?`
+        `${greeting} I'm ${senderName} from ${companyName}. We supply ${shortProduct} suited for ${industryNeed}. ${isDecisionMaker ? "Would you like a quick catalog or spec sheet?" : "Do you handle supplier sourcing?"}`,
+        `${greeting} ${senderName} here from ${companyName}. We offer ${shortProduct} tailored for ${industryNeed}. Happy to send over a quick spec sheet or sample?`,
+        `${greeting} I'm ${senderName} at ${companyName}. For ${industryNeed}, our ${shortProduct} delivers consistent quality and reliable lead time. Are you the right contact for sourcing?`
       ];
       const seedText = `${entity.entityId}:${Date.now()}`;
       let hash = 0;
@@ -1328,68 +1424,111 @@ export function registerCommunicationRoutes(app: Express) {
 
     let message = "";
     let engine = researchUsed ? "通用破冰模板（含背调摘要）" : "通用破冰模板";
+    let usedFallback = true;
+    let aiError = "";
     const config = getAiConfig(req.user!, "emailDraft") || getAiConfig(req.user!);
     if (config?.enabled && config.apiKey) {
       const style = ICEBREAKER_STYLES[Math.floor(Math.random() * ICEBREAKER_STYLES.length)]!;
+      const nonSourcing = isNonSourcingRole(entity.contact);
       const prompt = [
         "Write one short, natural B2B WhatsApp icebreaker message in English (2 to 3 very short conversational sentences, strictly 25 to 42 words total).",
         `Return ONLY a valid JSON object: {"message": "<your English WhatsApp message>"}.`,
         "Rules:",
         `- Style angle (${style.name}): ${style.guidance}`,
         `- Sentence 1 MUST introduce the sender by personal name (${senderName}) and company (${companyName}) naturally starting with "${greeting}" (e.g. "${greeting} I'm ${senderName} from ${companyName}." or "${greeting} ${senderName} here from ${companyName}."). NEVER use the company name as the sender's personal name, and NEVER say "reaching out from".`,
-        "- Digest recipient.remark and research fields (even if written in Chinese or Arabic) to understand what the recipient actually manufactures, then write the output 100% in natural conversational English (ZERO Chinese or Arabic characters).",
-        "- Mention ONLY the SINGLE most relevant product/resin type + 1 supporting strength from sender.products for this recipient's actual work (e.g. outdoor weather-resistant polyester for architectural aluminum profiles; epoxy-polyester or durable industrial powder for racking/cabinets/sheet metal).",
-        "- Strictly FORBID listing multiple resin systems together just to fill space, and strictly FORBID mentioning unrelated example applications from sender.products (such as aluminum wheels, furniture, home appliances, agricultural equipment) unless this recipient actually makes them. Avoid brochure ad-copy like 'gives high-end exterior finishes'.",
-        "- Close with one natural, idiomatic, low-friction WhatsApp question matched to recipient.contact (if purchasing/owner/GM/decision-maker, lightly offer a spec sheet, color chart, or sample; otherwise ask if they handle coating materials/suppliers). Never write awkward phrases like 'sourcing for coating specs'.",
+        "- Use `recipient` and `research` ONLY to understand what the RECIPIENT makes or buys (even if written in Chinese or Arabic), then write 100% in natural conversational English (ZERO Chinese or Arabic characters). IGNORE any speculation in `research` about what OUR company supplies — our actual offering is strictly defined by `sender.matchedProductLine` and `sender.compactContext`.",
+        "- Mention ONLY sender.matchedProductLine and at most ONE supporting advantage from sender.keyEdge tailored to this recipient's actual work. Strictly FORBID listing unrelated product lines or applications.",
+        "- Avoid stiff brochure ad-copy. Keep tone natural like a real export manager messaging on WhatsApp.",
+        nonSourcing
+          ? "- The recipient's role is NOT purchasing (e.g. marketing/investor relations/HR), so close by politely asking who handles procurement or technical supplier evaluation."
+          : "- Close with one natural, idiomatic, low-friction question matched to recipient.contact (if purchasing/owner/GM/decision-maker, lightly offer a spec sheet, catalog, or sample; otherwise ask if they handle supplier sourcing).",
         "- NO email subject line, NO 'Dear', NO 'Best regards' sign-off, NO placeholders like [Company].",
         JSON.stringify({
           style: style.name,
           greeting,
-          sender: { name: senderName, company: companyName, products: productSummary },
+          sender: {
+            name: senderName,
+            company: companyName,
+            matchedProductLine: productSummary,
+            keyEdge: matchedStrength,
+            compactContext: bizCtx.promptBlock
+          },
           recipient: {
             company: entity.company,
             contact: entity.contact,
             country: entity.country,
             remark: entity.lead?.remark || ""
           },
-          research: research ? {
-            summary: research.summary,
-            facts: research.facts.slice(0, 4),
-            opportunities: research.opportunities.slice(0, 3),
-            talkTracks: research.talkTracks.slice(0, 2)
-          } : null
+          research: sanitizedResearch
         })
       ].join("\n");
       try {
         const aiConfig = { ...config, temperature: Math.max(config.temperature ?? 0.1, 0.75) };
         const rawAiText = await callAiModel(aiConfig, prompt, 6000);
-        let candidate = "";
-        try {
-          const parsed = extractJsonObject(rawAiText) as { message?: unknown };
-          if (typeof parsed?.message === "string") candidate = parsed.message.trim();
-        } catch {
-          candidate = rawAiText
-            .trim()
-            .replace(/^```(?:json|text)?\s*/iu, "")
-            .replace(/```$/iu, "")
-            .replace(/^["'`]+|["'`]+$/gu, "")
-            .trim();
-        }
-        if (candidate && !/[一-鿿\u0600-\u06FF]/u.test(candidate) && candidate.length >= 20) {
-          message = candidate.slice(0, 420);
+        const candidate = extractIcebreakerCandidate(rawAiText);
+        if (candidate) {
+          message = candidate;
           engine = researchUsed ? `${config.name || config.model}（含背调）` : (config.name || config.model || "AI");
+          usedFallback = false;
+        } else {
+          aiError = `invalid_ai_output:${rawAiText.trim().slice(0, 140)}`;
+          console.warn("[whatsapp-icebreaker] AI output rejected, using fallback:", aiError);
         }
       } catch (err) {
-        console.warn("[whatsapp-icebreaker] AI call failed, using fallback:", err instanceof Error ? err.message : String(err));
+        aiError = err instanceof Error ? err.message : String(err);
+        console.warn("[whatsapp-icebreaker] AI call failed, using fallback:", aiError);
       }
     }
     if (!message) message = buildFallbackIcebreaker();
+
+    const store = getStore();
+    store.logs.unshift({
+      id: `log_wa_ice_${Date.now()}_${randomUUID().slice(0, 6)}`,
+      level: usedFallback && aiError ? "warning" : "info",
+      category: "system",
+      action: "whatsapp_icebreaker",
+      message: `生成 WhatsApp 破冰话术：${entity.company}（${engine}）`,
+      actorId: req.user!.id,
+      actorName: req.user!.name || req.user!.email || req.user!.id,
+      meta: {
+        entityType,
+        entityId: entity.entityId,
+        company: entity.company,
+        contact: entity.contact,
+        engine,
+        usedFallback,
+        matchedLine: matchedLineName || productSummary,
+        researchUsed,
+        ...(aiError ? { aiError } : {}),
+        generatedMessage: message
+      },
+      createdAt: new Date().toISOString(),
+      ownerId: req.user!.id,
+      teamId: req.user!.teamId
+    });
+    if (store.logs.length > 5000) store.logs.length = 5000;
+    console.info(
+      "[whatsapp-icebreaker]",
+      JSON.stringify({
+        entityType,
+        entityId: entity.entityId,
+        company: entity.company,
+        engine,
+        usedFallback,
+        matchedLine: matchedLineName || productSummary,
+        aiError: aiError || undefined
+      })
+    );
+    void store.persist().catch((err) => console.error("whatsapp icebreaker log persist failed:", err));
+
     res.json({
       message,
       phone: normalizedPhone,
       inferredFromCountry,
       researchUsed,
-      engine
+      engine,
+      usedFallback,
+      matchedLine: matchedLineName || productSummary
     });
   }));
 

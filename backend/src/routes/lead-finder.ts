@@ -6,6 +6,7 @@
  */
 import { AI_ENGINE_ADAPTERS, aiEngineAdapterFallbacks, engineCliProfile, readTeamAiEngineSettings, type AiEngineAdapter } from "../ai-engine-settings.js";
 import { applyCliProfileToPrompt } from "../ai-engine-service.js";
+import { buildTeamBusinessContext } from "../business-context.js";
 import type { Express } from "express";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
@@ -719,7 +720,11 @@ export function lfindTargetCount(limit: number) {
   return Math.min(50, Math.max(1, Math.ceil(limit * 1.6)));
 }
 
-export function lfindPrompt(input: z.infer<typeof leadSearchSchema>, adapter: AiEngineAdapter = "workbuddy") {
+export function lfindPrompt(
+  input: z.infer<typeof leadSearchSchema>,
+  adapter: AiEngineAdapter = "workbuddy",
+  ourBusinessContext = ""
+) {
   const target = lfindTargetCount(input.limit);
   const claude = adapter === "claude";
   const codex = adapter === "codex";
@@ -763,8 +768,13 @@ export function lfindPrompt(input: z.infer<typeof leadSearchSchema>, adapter: Ai
       industry: input.industry,
       customerType: input.customerType,
       excludeKeywords: input.excludeKeywords,
-      limit: target
+      limit: target,
+      ...(ourBusinessContext ? { ourBusinessFoundation: ourBusinessContext } : {})
     }, null, 2),
+    "",
+    ourBusinessContext
+      ? "Our business foundation fallback: explicit search request fields above always take precedence; use `ourBusinessFoundation` to understand our exact products, target buyers, and excluded industries when any field above is brief."
+      : "",
     "",
     "Quality requirements:",
     "- Keep only overseas companies with credible public source evidence.",
@@ -1781,9 +1791,24 @@ export function registerLeadFinderRoutes(app: Express) {
     const preferredAdapter = engineSettings.cliAdapter;
     const adapter = [preferredAdapter, ...aiEngineAdapterFallbacks(preferredAdapter)]
       .find((item) => plan.runner.capabilities.includes(item)) ?? preferredAdapter;
+    const searchContext = await buildTeamBusinessContext(req.user!.teamId, {
+      scene: "search",
+      target: {
+        business: [body.goal, body.productKeywords, body.industry, body.customerType].filter(Boolean).join(" "),
+        country: body.countries
+      }
+    });
+    const effectiveBody = {
+      ...body,
+      countries: body.countries || searchContext.aiContext.targetMarkets || "",
+      excludeKeywords: body.excludeKeywords || searchContext.aiContext.excludedIndustries || ""
+    };
     const task = await plan.service.createTask(req.user!, {
       runnerId: plan.runner.id,
-      prompt: applyCliProfileToPrompt(lfindPrompt(body, adapter), engineCliProfile(engineSettings, adapter)),
+      prompt: applyCliProfileToPrompt(
+        lfindPrompt(effectiveBody, adapter, searchContext.promptBlock),
+        engineCliProfile(engineSettings, adapter)
+      ),
       workspace: plan.runner.workspaces[0],
       adapter,
       executionMode: "read_only",

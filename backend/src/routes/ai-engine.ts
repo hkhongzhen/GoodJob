@@ -9,6 +9,7 @@ import type { Express } from "express";
 import { z } from "zod";
 import { canSeeOwner, hasIamPermission, isPlatformIdentity, requireAuth } from "../auth.js";
 import { AI_ENGINE_ADAPTERS, AI_ENGINE_CLAUDE_EFFORTS, AI_ENGINE_CLAUDE_MODELS, AI_ENGINE_CLI_EFFORTS, AI_ENGINE_CLI_MODELS, AI_ENGINE_CLI_RESEARCH_MODES, AI_ENGINE_CODEX_EFFORTS, AI_ENGINE_CODEX_MODELS, EMAIL_ENGINE_SOURCES, readTeamAiEngineSettings, RESEARCH_ENGINE_SOURCES, sanitizeTeamAiEngineSettings, writeTeamAiEngineSettings } from "../ai-engine-settings.js";
+import { buildTeamBusinessContext } from "../business-context.js";
 import { buildAcquisitionCliPrompt, buildTenderDailyCliPrompt, collectReportedTenderLines, type TenderDailyReport } from "../ai-engine-prompts.js";
 import { type AiEngineJob } from "../ai-engine-jobs.js";
 import { listEngineRunners, readEngineCliQueueStatus, waitForEngineCliTask, type EngineCliQueueView } from "../ai-engine-service.js";
@@ -134,6 +135,13 @@ export function registerAiEngineRoutes(app: Express) {
       res.status(400).json({ message: "请至少填写获客目标、产品关键词或行业之一" });
       return;
     }
+    const searchBiz = await buildTeamBusinessContext(req.user!.teamId, {
+      scene: "search",
+      target: {
+        business: [body.goal, body.productKeywords, body.industry, body.customerType].filter(Boolean).join(" "),
+        country: body.countries
+      }
+    });
     const result = await runEngineCliJob(req.user!, {
       kind: "search",
       entityType: "prospect-acquisition",
@@ -141,12 +149,13 @@ export function registerAiEngineRoutes(app: Express) {
       request: { query: { ...body } },
       prompt: buildAcquisitionCliPrompt({
         goal: body.goal,
-        productKeywords: body.productKeywords,
-        countries: body.countries,
+        productKeywords: body.productKeywords || searchBiz.matchedProductsEnglish,
+        countries: body.countries || searchBiz.aiContext.targetMarkets,
         industry: body.industry,
         customerType: body.customerType,
-        excludeKeywords: body.excludeKeywords,
-        limit: body.limit
+        excludeKeywords: body.excludeKeywords || searchBiz.aiContext.excludedIndustries,
+        limit: body.limit,
+        ourBusinessContext: searchBiz.promptBlock
       }),
       runnerId: body.runnerId || undefined,
       waitMs: engineRequestWaitMs()
@@ -1306,8 +1315,11 @@ export function registerAiEngineRoutes(app: Express) {
         return;
       }
     }
-    const profile = companyProfileForTeam(req.user!.teamId);
-    const productKeywords = profile.productSummary.trim() || teamProductKeywordFallback(req.user!.teamId);
+    const tenderBiz = await buildTeamBusinessContext(req.user!.teamId, { scene: "tender" });
+    const profile = tenderBiz.profile;
+    const productKeywords = profile.productSummary.trim()
+      || tenderBiz.matchedProductsEnglish
+      || teamProductKeywordFallback(req.user!.teamId);
     // 跨期去重：把近 7 天已报过的条目指纹交给 CLI。日报检索窗口是 14 天且每天自动跑，
     // 不给历史清单它就会照着同一批公告天天重报一遍——同一份日报连续三天长得一样，
     // 等于把「今日新增情报」退化成了「本月存量清单」。
@@ -1320,9 +1332,10 @@ export function registerAiEngineRoutes(app: Express) {
       reportDate: today,
       companyName: profile.companyName,
       productSummary: productKeywords,
-      regions: body.regions || "",
+      regions: body.regions || tenderBiz.aiContext.targetMarkets || "",
       focusNote: body.note || "",
-      previouslyReported
+      previouslyReported,
+      ourBusinessContext: tenderBiz.promptBlock
     });
     const result = await runEngineCliJob(req.user!, {
       kind: "tender",

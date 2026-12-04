@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "GoodJob WhatsApp 外贸助手",
-  "version": "1.0.3",
+  "version": "1.0.5",
   "description": "官方 WhatsApp Web 页内侧边 CRM 栏、双向 AI 实时翻译、破冰话术预填，以及从 GoodJob 无刷新直达对应对话（不蹭掉登录态）。",
   "icons": {
     "16": "icons/icon16.png",

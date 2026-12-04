@@ -5,6 +5,7 @@ import {
   translationAiModelConfig
 } from "./ai-model-selection.js";
 import { formatPhoneForStorage, normalizeInternationalPhone } from "./phone-normalization.js";
+import { buildTeamBusinessContext, type BusinessContextTarget } from "./business-context.js";
 /**
  * GoodJob CRM API 共享内核：应用实例、全局中间件与权限闸、跨模块共享的辅助函数与运行时状态。
  * 各业务路由在 routes/*.ts，由 server.ts 按原顺序注册。
@@ -96,7 +97,7 @@ import { ProspectOutreachPlanRunner } from "./prospect-outreach-plan.js";
 import "./outreach-journey.js"; // 保持模块加载顺序与拆分前一致
 import { buildOutreachJourney, getBackgroundResearchRepository, type OutreachJourneyEntityType } from "./outreach-journey.js";
 import "./development-email-skill.js"; // 保持模块加载顺序与拆分前一致
-import { assembleDevelopmentEmailBrief, buildDevelopmentEmailFallback, buildDevelopmentEmailPrompt, checkDevelopmentEmailDraft, type DevelopmentEmailBrief, developmentEmailSignature, ensureDevelopmentEmailSignature, finalizePersonalization } from "./development-email-skill.js";
+import { assembleDevelopmentEmailBrief, buildDevelopmentEmailFallback, buildDevelopmentEmailPrompt, checkDevelopmentEmailDraft, type DevelopmentEmailBrief, developmentEmailSignature, ensureDevelopmentEmailSignature, finalizePersonalization, resolveDevelopmentEmailWritingStage } from "./development-email-skill.js";
 import {
   buildStageAwareSequence,
   OUTREACH_SEQUENCE_DEFAULT_STEPS,
@@ -1593,6 +1594,67 @@ export function markLeadContactedByEmail(
   return changed;
 }
 
+const LEAD_FOLLOWING_STAGES = new Set(["已联系", "已建联", "已报价"]);
+
+/**
+ * 线索阶段与总体跟进状态（status）联动：
+ * - 若调用方显式指定了 status，不覆盖；
+ * - 阶段推进到 已联系 / 已建联 / 已报价 且 status 为 new / invalid 时自动同步为 following；
+ * - 阶段设为 已转化 -> converted；已放弃 -> invalid（绝不把 converted 倒退）。
+ */
+export function syncLeadStatusWithStage(
+  lead: ReturnType<typeof getStore>["leads"][number] | null | undefined,
+  stage: string | undefined,
+  explicitStatus?: string
+): boolean {
+  if (!lead || lead.deletedAt || !stage || explicitStatus) return false;
+  let nextStatus = lead.status;
+  if (stage === "已转化") {
+    nextStatus = "converted";
+  } else if (stage === "已放弃") {
+    if (lead.status !== "converted") nextStatus = "invalid";
+  } else if (LEAD_FOLLOWING_STAGES.has(stage)) {
+    if (lead.status === "new" || lead.status === "invalid") nextStatus = "following";
+  }
+  if (nextStatus !== lead.status) {
+    lead.status = nextStatus;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 通过电话 / WhatsApp / 微信 / LinkedIn / 邮件 / 会面等外联跟进线索后，
+ * 同步推进状态（new -> following）与阶段（新线索 -> 已联系，绝不倒退）。
+ */
+export function markLeadContactedByChannel(
+  lead: ReturnType<typeof getStore>["leads"][number] | null | undefined,
+  options: { nextFollowAt?: string } = {}
+): { changed: boolean; stageAdvanced: boolean } {
+  if (!lead || lead.deletedAt) return { changed: false, stageAdvanced: false };
+  let changed = false;
+  let stageAdvanced = false;
+  if (lead.status === "new") {
+    lead.status = "following";
+    changed = true;
+  }
+  if (!lead.stage || lead.stage === "新线索") {
+    lead.stage = "已联系";
+    changed = true;
+    stageAdvanced = true;
+  }
+  const explicitNext = (options.nextFollowAt || "").trim();
+  if (explicitNext && lead.nextFollowAt !== explicitNext) {
+    lead.nextFollowAt = explicitNext;
+    changed = true;
+  }
+  if (lead.lastActivityAt !== "刚刚") {
+    lead.lastActivityAt = "刚刚";
+    changed = true;
+  }
+  return { changed, stageAdvanced };
+}
+
 /** 搜客候选发信后，若已关联或同团队存在相同收件邮箱的正式线索，同步更新该线索状态/阶段/下次跟进 */
 export function syncLinkedLeadAfterProspectEmail(
   store: ReturnType<typeof getStore>,
@@ -2453,6 +2515,7 @@ interface BackgroundResearchAngleContext {
   dealCount: number;
   website: string;
   knownContacts: string[];
+  ourBusinessPromptBlock?: string;
 }
 
 function backgroundResearchAnglePrompt(angle: { id: string; name: string; focus: string }, context: BackgroundResearchAngleContext) {
@@ -2460,7 +2523,8 @@ function backgroundResearchAnglePrompt(angle: { id: string; name: string; focus:
     `联网调研目标企业（调研角度：${angle.name}）：${context.company}`,
     `已知国家或地区：${context.country}`,
     context.website ? `已知官网：${context.website}` : "",
-    `我方业务背景：${context.business}${context.products && context.products !== "待核实" ? `；主推产品：${context.products}` : ""}${context.grade ? `；客户分级：${context.grade}` : ""}${context.dealCount ? `；历史商机 ${context.dealCount} 个` : ""}`,
+    `目标企业已知业务：${context.business}${context.products && context.products !== "待核实" ? `；关联产品线索：${context.products}` : ""}${context.grade ? `；客户分级：${context.grade}` : ""}${context.dealCount ? `；历史商机 ${context.dealCount} 个` : ""}`,
+    context.ourBusinessPromptBlock ? `我方企业与产品定位（仅用于判断匹配机会）：\n${context.ourBusinessPromptBlock}` : "",
     context.knownContacts.length ? `已掌握的联系方式（仅供消歧，勿重复调研）：${context.knownContacts.join("、")}` : "",
     `本角度调研重点：${angle.focus}`,
     "先判断搜索结果里的企业是否与目标企业为同一家（结合国家、业务背景判断）；同名但主体不符时不要采信其资料，并在 notes 里说明冲突。",
@@ -2606,11 +2670,12 @@ async function synthesizeBackgroundResearch(
 ): Promise<Record<string, unknown> | null> {
   const prompt = [
     "你是外贸企业尽调分析师。基于以下多角度联网调研结果、官网公开探测资料与 CRM 内部资料，输出一份高信息密度的综合背调结论。",
-    "硬性要求：summary 3~5 句，必须综合多个来源写出这个公司具体是做什么的、规模与贸易活跃度，不得写空话；verdict 一句话；score 为 0~100 整数，依据证据数量、质量与风险给出并说明理由；opportunities 2~4 条，结合我方业务背景写具体的生意机会；talkTracks 2~4 条首聊切入点，必须落到对方的具体业务细节上，禁止'请问您需要什么'式客套；risks 按证据写，没有就给一条 low；nextAction 一条可执行动作。",
+    "硬性要求：summary 3~5 句，必须综合多个来源写出这个公司具体是做什么的、规模与贸易活跃度，并结合我方公司与产品线说明合作切入点（不得写空话，若已提供 ourCompanyAndProducts 则不得说未提供我方产品目录）；verdict 一句话；score 为 0~100 整数，依据证据数量、质量与风险给出并说明理由；opportunities 2~4 条，结合我方对应产品线写具体的生意机会；talkTracks 2~4 条首聊切入点，必须落到对方的具体业务细节上，禁止'请问您需要什么'式客套；risks 按证据写，没有就给一条 low；nextAction 一条可执行动作。",
     "若提供的数据里能确认公司正式名称、总部国家、官网、主营业务或公开联系人，请一并填在 companyName / country / website / business / keyPeople 中；无法确认的留空，严禁编造或猜测邮箱。",
     "所有判断只能基于提供的事实、来源与 CRM 资料，不得编造。",
     "只返回一个 JSON 对象：{\"companyName\":\"\",\"country\":\"\",\"website\":\"\",\"business\":\"\",\"summary\":\"\",\"verdict\":\"\",\"score\":0,\"scoreReason\":\"\",\"opportunities\":[\"\"],\"talkTracks\":[\"\"],\"risks\":[{\"level\":\"high|medium|low\",\"title\":\"\",\"detail\":\"\"}],\"keyPeople\":[{\"name\":\"\",\"title\":\"\",\"email\":\"\",\"phone\":\"\",\"sourceUrl\":\"\"}],\"nextAction\":\"\"}",
     JSON.stringify({
+      ourCompanyAndProducts: context.ourBusinessPromptBlock || "",
       target: { company: context.company, country: context.country, website: context.website },
       crmFacts,
       websiteAndExternalFacts: extraEvidenceFacts.slice(0, 24),
@@ -3108,6 +3173,15 @@ export async function buildBackgroundResearch(
     customer?.website || prospect?.website || candidate?.website || resolveLeadWebsite(lead),
     ""
   );
+  const researchBusinessContext = await buildTeamBusinessContext(teamId, {
+    scene: "research",
+    target: {
+      company,
+      country,
+      business,
+      remark: lead?.remark || ""
+    }
+  });
   const researchContext: BackgroundResearchAngleContext = {
     entityType,
     company,
@@ -3117,7 +3191,8 @@ export async function buildBackgroundResearch(
     grade: customer ? String(customer.grade || customerGradeFromHealth(customer.health)) : "",
     dealCount: deals.length,
     website: resolvedWebsite,
-    knownContacts: [lead?.email, lead?.phone, customer?.email, customer?.phone].filter(Boolean).map(String).slice(0, 4)
+    knownContacts: [lead?.email, lead?.phone, customer?.email, customer?.phone].filter(Boolean).map(String).slice(0, 4),
+    ourBusinessPromptBlock: researchBusinessContext.promptBlock
   };
   const engineSettings = await readTeamAiEngineSettings(user.teamId);
   const researchSource = resolveEngineSource(body.source, engineSettings.researchSource, RESEARCH_ENGINE_SOURCES);
@@ -3341,9 +3416,19 @@ export async function buildBackgroundResearch(
     }
   } else if (researchSource === "ai" && config?.enabled && config.apiKey) {
     const prompt = [
-      "根据以下 CRM 事实与来源证据生成企业背调结论。只使用提供的数据，不得补充或猜测外部事实。",
+      "根据以下 CRM 事实、我方公司产品基座与来源证据生成企业背调结论。只使用提供的数据，不得补充或猜测外部事实。",
       "只返回 JSON：{\"summary\":\"\",\"verdict\":\"\",\"opportunities\":[\"\"],\"risks\":[{\"level\":\"high|medium|low\",\"title\":\"\",\"detail\":\"\"}],\"nextAction\":\"\"}",
-      JSON.stringify({ entityType, company, country, facts, contacts: usefulContacts, sources, activities: activities.slice(0, 6), deals: deals.slice(0, 5) })
+      JSON.stringify({
+        ourCompanyAndProducts: researchBusinessContext.promptBlock || "",
+        entityType,
+        company,
+        country,
+        facts,
+        contacts: usefulContacts,
+        sources,
+        activities: activities.slice(0, 6),
+        deals: deals.slice(0, 5)
+      })
     ].join("\n");
     try {
       const parsed = extractJsonObject(await callAiModel(config, prompt, 10000)) as Record<string, unknown>;
@@ -3428,7 +3513,18 @@ export async function buildBackgroundResearch(
           ...activities.slice(0, 4).map((item) => `${String((item as { type?: unknown }).type || "互动")}：${String(item.content || "").slice(0, 120)}`),
           ...deals.slice(0, 3).map((deal) => `商机：${deal.product || "未填写产品"} / ${deal.stage || "未填写阶段"}`)
         ],
-        mode: engineSettings.cliResearchMode
+        mode: engineSettings.cliResearchMode,
+        ourBusinessContext: {
+          companyName: researchBusinessContext.profile.companyName,
+          website: researchBusinessContext.profile.website,
+          elevatorPitch: researchBusinessContext.aiContext.elevatorPitch,
+          coreAdvantages: researchBusinessContext.aiContext.coreAdvantages,
+          productCatalogLines: researchBusinessContext.catalogIndexLines,
+          matchedLineSummary: researchBusinessContext.matchedLineSummary,
+          idealCustomerProfile: researchBusinessContext.aiContext.idealCustomerProfile,
+          excludedIndustries: researchBusinessContext.aiContext.excludedIndustries,
+          promptBlock: researchBusinessContext.promptBlock
+        }
       })
     };
   }
@@ -4785,6 +4881,26 @@ function outreachWritingSenderFor(user: SessionUser): OutreachWritingSender {
   };
 }
 
+/** 按收件客户特征动态路由的我方写信身份（优先注入 Top 1-2 最匹配英文产品线与核心优势，控制篇幅不膨胀） */
+export async function outreachWritingSenderForTarget(
+  user: SessionUser,
+  target?: BusinessContextTarget
+): Promise<OutreachWritingSender> {
+  const base = outreachWritingSenderFor(user);
+  const routed = await buildTeamBusinessContext(user.teamId, { scene: "email", target });
+  const adv = routed.aiContext.coreAdvantages.filter((item) => /[a-zA-Z]{2,}/u.test(item)).slice(0, 2);
+  const matched = routed.matchedProductsEnglish || base.products;
+  const products = adv.length && matched && !matched.includes(adv[0]!)
+    ? `${matched} (${adv.join("; ")})`.slice(0, 420)
+    : matched;
+  return {
+    ...base,
+    company: routed.profile.companyName || base.company,
+    website: routed.profile.website || base.website,
+    products: products || base.products
+  };
+}
+
 function outreachLetterEnrichmentEnabled() {
   return process.env.OUTREACH_LETTER_ENRICH !== "false";
 }
@@ -4944,8 +5060,13 @@ export function createOutreachWritingRuntime(actor: { id: string; teamId: string
       if (emailSource === null) {
         emailSource = await readTeamAiEngineSettings(actor.teamId).then((settings) => settings.emailSource).catch(() => "template");
       }
+      const effectiveOutboundCount = (journey?.emails || []).filter((item) => !item.bouncedAt).length;
+      const resolvedStageKey = resolveDevelopmentEmailWritingStage(journey?.stage.key, {
+        effectiveOutboundCount,
+        hasReply: Boolean(journey?.stage.lastReplyAt)
+      });
       return {
-        stageKey: journey?.stage.key || "not_contacted",
+        stageKey: resolvedStageKey,
         stageSource: "derived" as const,
         research: developmentEmailResearchInput(record),
         researchId: record?.id || "",
@@ -5046,7 +5167,12 @@ async function enrichOutreachDraftLetters(reason: string) {
         }
 
         const research = developmentEmailResearchInput(record);
-        const sender = outreachWritingSenderFor(session);
+        const sender = await outreachWritingSenderForTarget(session, {
+          company: target.company,
+          country: target.country,
+          business: target.context,
+          researchSummary: research?.summary || ""
+        });
         const recipient: OutreachWritingRecipient = {
           company: target.company,
           contactName: target.contactName,
@@ -5220,8 +5346,13 @@ async function buildAgentDevelopmentEmail(actor: { id: string }, input: Record<s
   const entityId = agentInputText(input, "entityId");
   const entity = developmentEmailEntity(session, entityType, entityId);
   if (!entity) throw new Error("开发信对象不存在或当前账号无权访问");
-  const profile = companyProfileForTeam(session.teamId);
-  const readiness = developmentEmailReadiness(stored, profile);
+  const routedBiz = await buildTeamBusinessContext(session.teamId, {
+    scene: "email",
+    target: { company: entity.company, country: entity.country, business: entity.context }
+  });
+  const profile = routedBiz.profile;
+  const routedProducts = routedBiz.matchedProductsEnglish || profile.productSummary;
+  const readiness = developmentEmailReadiness(stored, { ...profile, productSummary: routedProducts || profile.productSummary });
   const senderName = stored.emailSenderName || stored.name;
   const signature = stored.emailSignature?.trim() || `Best regards,\n${senderName}`;
   const requestedSubject = agentInputText(input, "subject");
@@ -5231,7 +5362,7 @@ async function buildAgentDevelopmentEmail(actor: { id: string }, input: Record<s
   let body = requestedBody || [
     `Dear ${entity.contactName},`,
     "",
-    `I am ${senderName} from ${profile.companyName || "our company"}. We specialize in ${profile.productSummary || "products for international buyers"}.`,
+    `I am ${senderName} from ${profile.companyName || "our company"}. We specialize in ${routedProducts || "products for international buyers"}.`,
     "",
     `I am reaching out to ${entity.company} regarding ${developmentEmailEnglishContext(entity.context)}. Would you be available for a brief conversation this week?`,
     "",
@@ -5249,7 +5380,7 @@ async function buildAgentDevelopmentEmail(actor: { id: string }, input: Record<s
           instruction: agentInputText(input, "instruction"),
           tone: agentInputText(input, "tone", "professional"),
           recipient: { company: entity.company, contact: entity.contactName, country: entity.country, context: entity.context },
-          sender: { name: senderName, company: profile.companyName, products: profile.productSummary, website: profile.website },
+          sender: { name: senderName, company: profile.companyName, products: routedProducts, businessContext: routedBiz.promptBlock, website: profile.website },
           signature
         })
       ].join("\n");

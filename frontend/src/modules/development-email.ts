@@ -167,28 +167,36 @@ export async function openWhatsAppWebSmart(phoneInput: string, text = "", countr
     const requestId = `gjwa_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const result = await new Promise<{ ok: boolean; error?: string }>((resolve) => {
       let settled = false;
+      let lastError = "";
+      let graceTimer = 0;
       const finish = (ok: boolean, error = "") => {
         if (settled) return;
         settled = true;
         window.removeEventListener("message", onMessage);
         window.clearTimeout(timer);
+        if (graceTimer) window.clearTimeout(graceTimer);
         resolve({ ok, error });
       };
       const onMessage = (event: MessageEvent) => {
         if (event.origin !== window.location.origin) return;
         const data = event.data as { type?: string; requestId?: string; ok?: boolean; error?: string } | null;
         if (!data || data.type !== "goodjob:ext-open-whatsapp-ack" || data.requestId !== requestId) return;
-        finish(Boolean(data.ok), String(data.error || ""));
+        if (data.ok) {
+          finish(true, "");
+          return;
+        }
+        lastError = String(data.error || "");
+        if (!graceTimer) {
+          graceTimer = window.setTimeout(() => finish(false, lastError), 400);
+        }
       };
-      const timer = window.setTimeout(() => finish(false, "TIMEOUT"), 2500);
+      const timer = window.setTimeout(() => finish(false, lastError || "TIMEOUT"), 5000);
       window.addEventListener("message", onMessage);
       window.postMessage({ type: "goodjob:ext-open-whatsapp", requestId, phone, text }, window.location.origin);
     });
     if (result.ok) return true;
-    if (result.error === "EXTENSION_INVALIDATED") {
-      toast("Chrome 扩展刚更新，请先按 Cmd+R 刷新当前 GoodJob 页面再点击 WhatsApp", "error");
-      return false;
-    }
+    toast("Chrome 扩展刚更新或未就绪，请先按 Cmd+R 刷新当前 GoodJob 页面后再点 WhatsApp（避免新开重复标签页）", "error");
+    return false;
   }
   // 未安装 Chrome 扩展时复用固定窗口名，尽量减少重复打开多个官方标签页
   window.open(url, "goodjob-whatsapp-web");
@@ -1221,7 +1229,7 @@ function renderDevelopmentEmailPage() {
         <section class="mail-readiness ${readiness.companyReady ? "ready" : "missing"}">
           <div><i></i><h2>公司资料</h2></div>
           <b>${readiness.companyReady ? `${escapeHtml(profile?.companyName || "")} · ${escapeHtml(profile?.website || "")}` : escapeHtml(readiness.companyMissing.join("、"))}</b>
-          ${readiness.companyReady ? "" : companyProfileCanManage ? `<button class="btn" type="button" data-mail-config="settings">维护公司资料</button>` : `<span>管理员维护</span>`}
+          ${readiness.companyReady ? "" : companyProfileCanManage ? `<button class="btn" type="button" data-mail-config="business-hub">维护公司资料</button>` : `<span>管理员维护</span>`}
         </section>
         <section class="mail-readiness ${readiness.aiReady ? "ready" : "missing"}">
           <div><i></i><h2>AI 写作模型</h2></div>
@@ -1612,12 +1620,16 @@ export function renderEmailConfigurationReminders() {
   }
 }
 
+export function syncDevelopmentEmailCompanyProfile(profile: CompanyProfile, canManage?: boolean) {
+  developmentEmailCompanyProfile = profile;
+  if (typeof canManage === "boolean") companyProfileCanManage = canManage;
+  renderEmailConfigurationReminders();
+}
+
 export async function loadCompanyProfile() {
   try {
     const result = await api<{ profile: CompanyProfile; canManage: boolean }>("/api/company-profile");
-    developmentEmailCompanyProfile = result.profile;
-    companyProfileCanManage = result.canManage;
-    renderEmailConfigurationReminders();
+    syncDevelopmentEmailCompanyProfile(result.profile, result.canManage);
   } catch {
   }
 }
